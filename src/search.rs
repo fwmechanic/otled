@@ -1,7 +1,8 @@
-//! What SKPlus's Search Find takes for a match in a headline's text, and the
-//! Search Options: those of SKPlus's that otled offers, and one of its own,
-//! whether notes are searched. Taken from recordings of the real program (the `search-`
-//! and `replace-` cases; about_skplus/outliner_behavior.md, "Searching").
+//! Literal and regular expression matching within a headline or a note line,
+//! and the Search Options.
+
+use crate::format::decode_bytes;
+use regex_lite::{Error as RegexError, Regex, RegexBuilder};
 
 /// The Search Options. otled's menu has six: five of SKPlus's eight, and one
 /// of its own, *Notes*. The three that it leaves out are *Sound alike Words*,
@@ -107,6 +108,12 @@ fn in_word(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
+fn whole_word(text: &[u8], start: usize, end: usize) -> bool {
+    // As in SKPlus, a match at the end of a line counts whatever is before it.
+    text.get(end)
+        .is_none_or(|&after| !in_word(after) && (start == 0 || !in_word(text[start - 1])))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Forward,
@@ -125,7 +132,6 @@ impl Direction {
 pub(crate) struct Matcher<'a> {
     pub what: &'a [u8],
     pub options: &'a Options,
-    pub wildcards: bool,
 }
 
 impl Matcher<'_> {
@@ -141,17 +147,12 @@ impl Matcher<'_> {
             Direction::Backward => 0..at.min(limit),
         };
         let same = |t: u8, w: u8| match self.options.ignore_case {
-            _ if self.wildcards && w == b'?' => true,
             true => t.eq_ignore_ascii_case(&w),
             false => t == w,
         };
         direction.first(starts.filter(|&at| {
             let end = at + len;
-            let whole = match text.get(end) {
-                None => true,
-                Some(&after) => !in_word(after) && (at == 0 || !in_word(text[at - 1])),
-            };
-            (whole || !self.options.whole_words)
+            (!self.options.whole_words || whole_word(text, at, end))
                 && text[at..end]
                     .iter()
                     .zip(self.what)
@@ -160,19 +161,88 @@ impl Matcher<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RegexTerm {
+    pattern: String,
+    expression: Regex,
+    ignore_case: bool,
+    whole_words: bool,
+}
+
+impl RegexTerm {
+    pub(crate) fn new(pattern: &[u8], options: &Options) -> Result<Self, RegexError> {
+        let pattern = decode_bytes(pattern, "cp437");
+        let expression = Self::compile(&pattern, options)?;
+        Ok(Self {
+            pattern,
+            expression,
+            ignore_case: options.ignore_case,
+            whole_words: options.whole_words,
+        })
+    }
+
+    fn compile(pattern: &str, options: &Options) -> Result<Regex, RegexError> {
+        let build = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(options.ignore_case)
+                .build()
+        };
+        let expression = build(pattern)?;
+        if !options.whole_words {
+            return Ok(expression);
+        }
+        // Put the boundaries inside the regex so it can try another alternative
+        // at the same start. Validate the user's pattern before wrapping it.
+        let wrap = |pattern: &str| format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+        let wrapped = wrap(pattern);
+        build(&wrapped).or_else(|_| {
+            // In verbose mode a trailing comment can hide the closing group.
+            build(&wrap(&format!("{pattern}\n")))
+        })
+    }
+
+    pub(crate) fn update_options(&mut self, options: &Options) -> Result<(), RegexError> {
+        if self.ignore_case != options.ignore_case || self.whole_words != options.whole_words {
+            self.expression = Self::compile(&self.pattern, options)?;
+            self.ignore_case = options.ignore_case;
+            self.whole_words = options.whole_words;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn find(&self, text: &[u8], at: usize, direction: Direction) -> Option<usize> {
+        let decoded = decode_bytes(text, "cp437");
+        // Each CP437 byte becomes one character, which may occupy several UTF-8 bytes.
+        let offsets: Vec<_> = decoded
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(decoded.len()))
+            .collect();
+        if direction == Direction::Forward {
+            let found = self.expression.find_at(&decoded, *offsets.get(at)?)?;
+            return offsets.binary_search(&found.start()).ok();
+        }
+
+        let end = offsets.get(at).copied().unwrap_or(decoded.len() + 1);
+        // Starting at or before the rightmost eligible match can find one
+        // before end. Starting later cannot. This also finds overlapping
+        // matches without scanning each remaining suffix of a long line.
+        offsets[..at.min(offsets.len())]
+            .partition_point(|&offset| {
+                self.expression
+                    .find_at(&decoded, offset)
+                    .is_some_and(|found| found.start() < end)
+            })
+            .checked_sub(1)
+    }
+}
+
 /// Where `what` is in a headline's text, at `from` or after it.
 ///
-/// A `?` in `what` stands for any one character. With *Whole Words Only* a
-/// match does not count if a letter or a digit is right before it or right
-/// behind it; a match that ends where the text ends counts whatever is before
-/// it, as in SKPlus (about_skplus/otled_differences.md, "Copied for now").
+/// With *Whole Words Only*, a letter or digit before or after the match
+/// excludes it, except at the end of a line as in SKPlus.
 pub fn find(text: &[u8], what: &[u8], from: usize, options: &Options) -> Option<usize> {
-    Matcher {
-        what,
-        options,
-        wildcards: true,
-    }
-    .find(text, from, Direction::Forward)
+    Matcher { what, options }.find(text, from, Direction::Forward)
 }
 
 #[cfg(test)]
@@ -204,12 +274,39 @@ mod tests {
     }
 
     #[test]
-    fn a_question_mark_is_any_one_character() {
+    fn a_question_mark_is_literal() {
         let plain = Options::default();
-        assert_eq!(find(b"apple pie", b"a?ple", 0, &plain), Some(0));
-        assert_eq!(find(b"apple pie", b"e?p", 0, &plain), Some(4));
-        // It needs a character to stand for.
-        assert_eq!(find(b"apple pie", b"pie?", 0, &plain), None);
+        assert_eq!(find(b"apple a?ple", b"a?ple", 0, &plain), Some(6));
+        assert_eq!(find(b"apple pie", b"e?p", 0, &plain), None);
+    }
+
+    #[test]
+    fn regex_matches_use_cp437_columns_and_keep_line_context() {
+        let options = Options::default();
+        let text = b"\x82abc abc";
+        let start = RegexTerm::new(b"^.", &options).unwrap();
+        assert_eq!(start.find(text, 1, Direction::Forward), None);
+        let end = RegexTerm::new(b"$", &options).unwrap();
+        assert_eq!(end.find(text, 1, Direction::Forward), Some(8));
+        assert_eq!(end.find(text, 9, Direction::Forward), None);
+        assert_eq!(end.find(text, 8, Direction::Backward), None);
+        assert_eq!(end.find(text, 9, Direction::Backward), Some(8));
+
+        let repeated = RegexTerm::new(b"a+", &options).unwrap();
+        let long_line = vec![b'a'; 65_535];
+        assert_eq!(
+            repeated.find(&long_line, 65_535, Direction::Backward),
+            Some(65_534)
+        );
+    }
+
+    #[test]
+    fn whole_word_regex_can_try_an_alternative_at_the_same_start() {
+        let options = with(|options| options.whole_words = true);
+        let term = RegexTerm::new(b"(?x) foo | foobar # Comment", &options).unwrap();
+        let text = b"xfoo foobar! foo_bar";
+        assert_eq!(term.find(text, 0, Direction::Forward), Some(5));
+        assert_eq!(term.find(text, text.len(), Direction::Backward), Some(5));
     }
 
     #[test]

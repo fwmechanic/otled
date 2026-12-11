@@ -458,14 +458,14 @@ the window shows the outline's own headlines, not copies.
 `f3` and `f4` find forward and backward from the cursor. They use the
 last find term or the argument given with `kp-center` or `f10`. An
 argument can be typed, selected with the arrow keys, or taken from the
-word at the cursor. Arguments match a question mark literally. These keys
-apply the search options to headlines and notes and perform only a find.
+word at the cursor. A single Arg searches literally. Press Arg twice for
+a regular expression. Repeating `f3` or `f4` keeps the term and its matching
+mode. These keys apply the search options to headlines and notes.
 
-*Search Find*, *Search Again* and *Search Replace* find in the headlines what
-SKPlus's find, in the same order. What is different: they look in the notes
-too; *Search Replace* always asks, at each place to the outline's end, with
-two answers more to its question; the Search Options are six, not SKPlus's
-eight; and where otled asks.
+*Search Find*, *Search Again* and *Search Replace* look through the outline
+in the same order as SKPlus. They also look in the notes. *Search Replace*
+asks at each place through the end of the outline and offers two more
+answers. The Search Options menu has six rows.
 
 - The three commands look in the notes too, unless the Search Option *Notes*
   says NO. SKPlus's look in the text of headlines only, and its Notepad has
@@ -571,8 +571,10 @@ eight; and where otled asks.
   that did not ask, the rows under its box "Search string not found" still
   show the old text until the box is gone (`replace-all-local`,
   `replace-all-local-box-gone`).
-- `c-p a`, the handbook's other way to type the wildcard, is not a key in
-  the text asked for; in a run of SKPlus it did not make a wildcard either.
+- The search prompts treat `?` as a literal question mark. SKPlus treats it
+  as a single-character wildcard (`search-wildcard`, `search-wildcard-space`,
+  `replace-wildcard`). Use `.` in an Arg Arg regular expression to match one
+  character.
 
 ## The clipboards
 

@@ -1397,6 +1397,7 @@ impl App {
             Outcome::EmptyClipboard => self.refuse("The internal clipboard is empty"),
             Outcome::NoSearchText => self.refuse("No search text"),
             Outcome::NoMatch => self.refuse("Search string not found"),
+            Outcome::InvalidRegex(error) => self.refuse(format!("Invalid regex: {error}")),
             Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::Url => self.url(),
@@ -2010,7 +2011,14 @@ impl App {
             }) => Some(("Replace with:", field)),
             Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
             Some(Prompt::Options { .. }) => None,
-            None if self.help.is_none() => self.ed.argument_field().map(|field| ("Arg:", field)),
+            None if self.help.is_none() => {
+                let asks = if self.ed.argument_regex() {
+                    "Regex:"
+                } else {
+                    "Arg:"
+                };
+                self.ed.argument_field().map(|field| (asks, field))
+            }
             None => None,
         };
         let boxed = field.is_some();
@@ -2113,7 +2121,12 @@ impl App {
                 (FILTER_KEYS.to_string(), false)
             }
             (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
-                ("Arg: select or type".to_string(), false)
+                let text = if self.ed.argument_regex() {
+                    "Regex: select or type"
+                } else {
+                    "Arg: select or type"
+                };
+                (text.to_string(), false)
             }
             // With nothing else to say, what the time tag at the cursor is
             // worth at this moment.

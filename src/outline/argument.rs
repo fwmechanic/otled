@@ -2,11 +2,13 @@
 
 use super::{screen_char, Base, Direction, Editor, Field, FindTerm, Key, Outcome, Place, Step};
 use crate::format::MAX_TEXT_CHARS;
+use crate::search::{Matcher, RegexTerm};
 use std::ops::Range;
 
 pub(super) struct Argument {
     anchor: Place,
     literal: Option<Field>,
+    regex: bool,
 }
 
 impl Editor {
@@ -20,6 +22,10 @@ impl Editor {
 
     pub fn argument_field(&self) -> Option<&Field> {
         self.argument.as_ref()?.literal.as_ref()
+    }
+
+    pub fn argument_regex(&self) -> bool {
+        self.argument.as_ref().is_some_and(|arg| arg.regex)
     }
 
     pub(super) fn argument_selection(&self) -> Option<Range<Place>> {
@@ -59,13 +65,16 @@ impl Editor {
         if plain {
             match key.base {
                 Base::KeypadCenter | Base::F(10) => {
-                    if self.argument.is_none() {
+                    if let Some(argument) = &mut self.argument {
+                        argument.regex = true;
+                    } else {
                         let Some(anchor) = self.argument_place() else {
                             return Some(Outcome::NoSearchText);
                         };
                         self.argument = Some(Argument {
                             anchor,
                             literal: None,
+                            regex: false,
                         });
                     }
                     return Some(Outcome::Done);
@@ -183,7 +192,7 @@ impl Editor {
             .map(|range| range.start)
             .or_else(|| self.search.resume.filter(|_| self.note.is_none()))
             .unwrap_or_else(|| self.cursor_place());
-        if self.argument.is_some() {
+        if let Some(argument) = &self.argument {
             let text = if let Some(range) = selected {
                 let parts = self.selected_text(range);
                 let [part] = parts.as_slice() else {
@@ -201,13 +210,23 @@ impl Editor {
             if text.is_empty() {
                 return Outcome::NoSearchText;
             }
-            self.search.last_find = Some(FindTerm {
-                text,
-                wildcards: false,
-            });
+            let term = if argument.regex {
+                match RegexTerm::new(&text, &self.search.options) {
+                    Ok(term) => FindTerm::Regex(term),
+                    Err(error) => return Outcome::InvalidRegex(error.to_string()),
+                }
+            } else {
+                FindTerm::Literal(text)
+            };
+            self.search.last_find = Some(term);
             self.argument = None;
         }
-        let Some(FindTerm { text, wildcards }) = &self.search.last_find else {
+        if let Some(FindTerm::Regex(term)) = &mut self.search.last_find {
+            if let Err(error) = term.update_options(&self.search.options) {
+                return Outcome::InvalidRegex(error.to_string());
+            }
+        }
+        let Some(term) = &self.search.last_find else {
             return Outcome::NoSearchText;
         };
         let source = if direction == Direction::Forward {
@@ -216,7 +235,12 @@ impl Editor {
             source
         };
         self.search.resume = None;
-        let Some(found) = self.find_in(source, direction, text, *wildcards) else {
+        let options = &self.search.options;
+        let found = self.find_in(source, direction, |line, at| match term {
+            FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
+            FindTerm::Regex(term) => term.find(line, at, direction),
+        });
+        let Some(found) = found else {
             return Outcome::NoMatch;
         };
         self.land(found);

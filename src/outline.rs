@@ -24,7 +24,7 @@ use std::io;
 use std::ops::Range;
 
 mod argument;
-use crate::search::{Direction, Matcher};
+use crate::search::{Direction, RegexTerm};
 use argument::Argument;
 
 /// Where a headline went that was brought back (`Editor::bring_back`).
@@ -252,9 +252,9 @@ struct Search {
 }
 
 #[derive(Debug, Clone)]
-struct FindTerm {
-    text: Vec<u8>,
-    wildcards: bool,
+enum FindTerm {
+    Literal(Vec<u8>),
+    Regex(RegexTerm),
 }
 
 /// What a *Search Replace* that has ended says: in how many places it
@@ -373,6 +373,7 @@ pub enum Outcome {
     EmptyClipboard,
     NoSearchText,
     NoMatch,
+    InvalidRegex(String),
     MultilineSearch,
     MultilineInHeadline,
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
@@ -561,7 +562,7 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Clipboard",
         commands: &[
-            ("kp-center, F10", "Arg: type or select text"),
+            ("kp-center, F10", "Arg (twice for regex)"),
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste from the internal clipboard"),
             ("c-c", "Copy headline to the clipboard"),
@@ -3676,10 +3677,7 @@ impl Editor {
                 // Without a text there is nothing to find, or to repeat.
                 if !field.text.is_empty() {
                     self.search.text = std::mem::take(&mut field.text);
-                    self.search.last_find = Some(FindTerm {
-                        text: self.search.text.clone(),
-                        wildcards: true,
-                    });
+                    self.search.last_find = Some(FindTerm::Literal(self.search.text.clone()));
                     self.search.again = Some(false);
                     self.find();
                     self.keep_last_column_clear();
@@ -3756,22 +3754,18 @@ impl Editor {
     /// Headlines*. With *Notes*, a headline's note comes after its text, line
     /// by line; a place does not run over a line's end.
     fn find_from(&self, from: Place) -> Option<Place> {
-        self.find_in(from, Direction::Forward, &self.search.text, true)
+        self.find_in(from, Direction::Forward, |line, at| {
+            search::find(line, &self.search.text, at, &self.search.options)
+        })
     }
 
     fn find_in(
         &self,
         from: Place,
         direction: Direction,
-        what: &[u8],
-        wildcards: bool,
+        find: impl Fn(&[u8], usize) -> Option<usize>,
     ) -> Option<Place> {
         let options = &self.search.options;
-        let matcher = Matcher {
-            what,
-            options,
-            wildcards,
-        };
         let forward = direction == Direction::Forward;
         let showing = self.showing();
         let heads = if forward {
@@ -3794,9 +3788,7 @@ impl Editor {
                     Some(_) if forward => return None,
                     _ => edge,
                 };
-                matcher
-                    .find(&h.text, at, direction)
-                    .map(|at| Place::text(i, at))
+                find(&h.text, at).map(|at| Place::text(i, at))
             };
             let note = || {
                 let note = h.note.as_deref().filter(|_| options.notes)?;
@@ -3818,7 +3810,7 @@ impl Editor {
                     let col = at
                         .filter(|&(row, _)| row == line)
                         .map_or(edge, |(_, col)| col);
-                    let at = matcher.find(lines[line], col, direction)?;
+                    let at = find(lines[line], col)?;
                     Some(Place {
                         head: i,
                         note: Some(line),
@@ -8738,6 +8730,39 @@ mod tests {
     }
 
     #[test]
+    fn doubled_arg_saves_a_regex_for_find_in_both_directions() {
+        let mut ed = Editor::new();
+        ed.paste("é AC a?").unwrap();
+        keys(&mut ed, "f9 text:ad esc end enter");
+        ed.paste("last ab").unwrap();
+        keys(&mut ed, "end f10 kp-center text:a[b-d] f4");
+        assert_eq!(ed.cursor_place(), Place::text(1, 5));
+        keys(&mut ed, "f4");
+        assert_eq!(ed.note().unwrap().place(), (0, 0));
+        keys(&mut ed, "f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 2));
+        keys(&mut ed, "f3 esc f3");
+        assert_eq!(ed.cursor_place(), Place::text(1, 5));
+
+        // A repeated regex sees changes to the search options.
+        ed.search.options.ignore_case = false;
+        keys(&mut ed, "f4");
+        assert_eq!(ed.note().unwrap().place(), (0, 0));
+        assert_eq!(keys(&mut ed, "f4"), [Outcome::NoMatch]);
+
+        // An invalid pattern leaves its Arg available for correction and
+        // preserves the last valid search when the user cancels the Arg.
+        keys(&mut ed, "f10 f10 text:[");
+        assert!(matches!(keys(&mut ed, "f3")[0], Outcome::InvalidRegex(_)));
+        assert_eq!(ed.argument_field().unwrap().text, b"[");
+        keys(&mut ed, "esc f3");
+        assert_eq!(ed.cursor_place(), Place::text(1, 5));
+
+        keys(&mut ed, "f10 text:a? f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 5));
+    }
+
+    #[test]
     fn internal_paste_leaves_an_overfull_note_or_a_read_only_outline_alone() {
         let mut ed = Editor::new();
         ed.paste("source").unwrap();
@@ -8949,6 +8974,16 @@ mod tests {
         // replacement that the headline has no room for is not made.
         ("replace-too-long", &["file", "cursor"]),
         ("replace-too-long-full", &["file", "changed", "cursor"]),
+        // SKPlus uses ? as a wildcard. Here these commands take it literally.
+        (
+            "replace-wildcard",
+            &["box", "file", "rows", "changed", "cursor"],
+        ),
+        (
+            "search-wildcard",
+            &["file", "line and level", "rows", "bar", "cursor"],
+        ),
+        ("search-wildcard-space", &["box", "cursor"]),
         // SKPlus's question of Search Replace takes no A and no Q: it stands.
         // Here A replaces at this place and at all after it, and Q ends the
         // command (`the_replace_question_takes_a_and_q_and_tells_its_place`).

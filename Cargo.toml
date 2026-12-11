@@ -11,6 +11,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 # For the color of an underline; ratatui brings it in anyway. (ratatui's own
 # feature of that name would put every other backend into Cargo.lock.)
 ratatui-crossterm = { version = "0.1", default-features = false, features = ["underline-color"] }
+regex-lite = "0.1"
 # For the local time in an old version's name, which it asks the C library
 # for, so that no code here is unsafe. Cargo.lock had it already, for ratatui.
 time = { version = "0.3", default-features = false, features = ["local-offset"] }

@@ -149,7 +149,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("esc", "Close the note"),
             ("c-c", "Copy note to the clipboard"),
             ("c-v", "Paste from the clipboard"),
-            ("kp-center, F10", "Arg: type or select text"),
+            ("kp-center, F10", "Arg (twice for regex)"),
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste from the internal clipboard"),
             ("a-u", "Open a URL, or follow a WikiWord"),
