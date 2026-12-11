@@ -364,10 +364,13 @@ pub enum Outcome {
     NoMatch,
     InvalidRegex(String),
     MultilineSearch,
+    MultilineArgument,
     MultilineInHeadline,
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
     /// `Editor::urls`.
     Url,
+    /// Open or follow the exact target given by Arg.
+    Follow(String),
     /// `a-h`: list what the saves took away; `Editor::bring_back` puts one of
     /// them back.
     Lost,
@@ -519,7 +522,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("F9, kp*", "Insert Attached Note"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
-            ("a-u", "Follow a WikiWord, or open a URL"),
+            ("a-u", "Open URL or WikiWord (Arg)"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
         ],
@@ -567,7 +570,7 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "File",
         commands: &[
-            ("F2, c-k d", "Save Outline to File"),
+            ("F2, c-k d", "Save (Arg+F2 opens, 3 Args save)"),
             ("a-h", "Bring back what a save took away"),
             ("esc", "Leave, saving a changed outline"),
             ("c-k q", "Leave without saving"),
@@ -1387,6 +1390,12 @@ impl Editor {
     /// The outline is then what the file holds, and is so again whenever
     /// `a-bksp` and `as-bksp` bring it back to this.
     pub fn set_changed(&mut self, changed: bool) {
+        if let Some(note) = self.note.as_mut().filter(|_| !changed) {
+            note.end_typing();
+            // An open note normally enters the outline's history on close.
+            // A save in the middle of a visit needs a history position now.
+            self.keep();
+        }
         self.changed = changed;
         self.saved = (!changed).then(|| self.history.count());
         // What is typed from here on is a change of its own.
@@ -2093,7 +2102,8 @@ impl Editor {
         // undo makes none: it leaves the word as it brought it back.
         // Selection and internal paste work on the original text. A rejected
         // paste must leave even an unexpanded date word where it was.
-        let text_edit = self.argument.is_some()
+        let saving = Self::plain_f2(key) && self.argument_count() >= 3;
+        let text_edit = (self.argument.is_some() && !saving)
             || Self::starts_argument(key)
             || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift));
         let here = (!text_edit).then(|| self.word_here()).flatten();
@@ -2474,17 +2484,27 @@ impl Editor {
             Some(note) => note.wiki_at_cursor()?,
             None => self.wiki_in_text()?,
         };
+        Some(self.wiki_targets(&word))
+    }
+
+    /// Resolve an explicit WikiWord, including the current headline's name.
+    pub fn wiki_named(&self, text: &str) -> Option<Wiki> {
+        let word: Vec<u8> = text.chars().map(cp437_byte).collect::<Option<_>>()?;
+        (wiki::name(&word) == Some(&word)).then(|| self.wiki_targets(&word))
+    }
+
+    fn wiki_targets(&self, word: &[u8]) -> Wiki {
         let shown = |bytes: &[u8]| -> String { bytes.iter().map(|&b| screen_char(b)).collect() };
-        let begins = |h: &&Headline| wiki::name(&h.text) == Some(&word[..]);
+        let begins = |h: &&Headline| wiki::name(&h.text) == Some(word);
         let headlines = self.everywhere().into_iter().enumerate();
         let headlines = headlines
             .filter(|(_, h)| begins(h))
             .map(|(i, h)| (i, shown(&h.text)))
             .collect();
-        Some(Wiki {
-            word: shown(&word),
+        Wiki {
+            word: shown(word),
             headlines,
-        })
+        }
     }
 
     /// The WikiWord that the cursor is in or right behind in its headline's
@@ -6056,7 +6076,7 @@ mod tests {
             other => format!("{other:?}"),
         };
         let argument = |ed: &Editor| ed.argument_field().unwrap().text.clone();
-        keys(&mut ed, "f10 text:tw down f2 c-y text:x bksp text:o");
+        keys(&mut ed, "f10 text:tw down f6 c-y text:x bksp text:o");
         assert_eq!(argument(&ed), b"two");
         assert_eq!(
             ed.key(Key::new(Base::Char('€'), false, false, false)),
@@ -7488,7 +7508,7 @@ mod tests {
         assert_eq!(tags[..], [(start + 3..start + 17, tag::Show::Known)]);
         // A save has the date.
         let mut ed = typed_on_monday("@wed");
-        assert_eq!(keys(&mut ed, "f2"), [Outcome::Save]);
+        assert_eq!(keys(&mut ed, "f10 f10 f10 f2").last(), Some(&Outcome::Save));
         assert_eq!(text_of(&ed, 0), "@261209");
     }
 

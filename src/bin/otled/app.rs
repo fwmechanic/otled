@@ -8,7 +8,7 @@ use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
     cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Outcome, Pasted, Portion,
-    Prompt, MARK_CLOSED, MARK_NOTE,
+    Prompt, Wiki, MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
 use otl::tag::{self, Clock, Filter};
@@ -1402,8 +1402,10 @@ impl App {
             Outcome::NoMatch => self.refuse("Search string not found"),
             Outcome::InvalidRegex(error) => self.refuse(format!("Invalid regex: {error}")),
             Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
+            Outcome::MultilineArgument => self.refuse("Select one line of text to open"),
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::Url => self.url(),
+            Outcome::Follow(target) => self.follow(&target),
             Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
@@ -1612,28 +1614,60 @@ impl App {
         // the note's URLs: the cursor goes to that headline, or to one chosen
         // from a list if several begin with the word. A WikiWord without a
         // headline comes after them.
-        let wiki = self.ed.wiki_at_cursor();
-        if let Some(wiki) = wiki.as_ref().filter(|wiki| !wiki.headlines.is_empty()) {
-            let mut headlines = wiki.headlines.clone();
-            if headlines.len() == 1 {
-                self.ed.go_to_headline(headlines.remove(0).0);
-            } else {
-                let listed = |(at, text)| Listed::Headline(at, text);
-                self.urls = Some((headlines.into_iter().map(listed).collect(), 0));
-            }
-            return;
-        }
+        let wiki = match self.ed.wiki_at_cursor() {
+            Some(wiki) if !wiki.headlines.is_empty() => return self.follow_wiki(wiki),
+            wiki => wiki,
+        };
         let mut urls = self.ed.urls();
         match (urls.len(), wiki) {
-            (0, Some(_)) if self.file.read_only_reason().is_some() => self.refuse_read_only(),
-            (0, Some(wiki)) => {
-                self.wiki_word = Some(wiki.word);
-                self.asking = Some(Asking::MakeHeadline);
-            }
+            (0, Some(wiki)) => self.follow_wiki(wiki),
             (0, None) if self.ed.note().is_some() => self.refuse("No URL in this note"),
             (0, None) => self.refuse("No URL in this headline's note"),
             (1, _) => self.open(&urls.remove(0)),
             _ => self.urls = Some((urls.into_iter().map(Listed::Url).collect(), 0)),
+        }
+    }
+
+    fn follow_wiki(&mut self, wiki: Wiki) {
+        match wiki.headlines.as_slice() {
+            [(at, _)] => {
+                self.ed.go_to_headline(*at);
+            }
+            [] if self.file.read_only_reason().is_some() => self.refuse_read_only(),
+            [] => {
+                self.wiki_word = Some(wiki.word);
+                self.asking = Some(Asking::MakeHeadline);
+            }
+            _ => {
+                let listed = |(at, text)| Listed::Headline(at, text);
+                self.urls = Some((wiki.headlines.into_iter().map(listed).collect(), 0));
+            }
+        }
+    }
+
+    /// Arg names the target directly. Relative paths are beside the outline.
+    fn follow(&mut self, target: &str) {
+        let target = target.trim();
+        if is_url(target) {
+            return self.open(target);
+        }
+        if target.is_empty() || target.contains("://") || target.chars().any(char::is_control) {
+            return self.refuse("Not opened: expected a URL, path, or WikiWord");
+        }
+        let wiki = match self.ed.wiki_named(target) {
+            Some(wiki) if !wiki.headlines.is_empty() => return self.follow_wiki(wiki),
+            wiki => wiki,
+        };
+        let path = match target.strip_prefix("~/") {
+            Some(rest) => Path::new(&self.home).join(rest),
+            None => self.file.folder().join(target),
+        };
+        if path.exists() {
+            self.open_target(target, &path.to_string_lossy());
+        } else if let Some(wiki) = wiki {
+            self.follow_wiki(wiki);
+        } else {
+            self.refuse(format!("No such file: {target}"));
         }
     }
 
@@ -1658,7 +1692,11 @@ impl App {
             Some(file) if kind(url) == "path" => file,
             _ => url.to_string(),
         };
-        match (self.opener)(&handed) {
+        self.open_target(url, &handed);
+    }
+
+    fn open_target(&mut self, url: &str, handed: &str) {
+        match (self.opener)(handed) {
             Ok(()) => self.say(format!("Opened {url}")),
             Err(e) => self.refuse(format!("Not opened: xdg-open: {e}")),
         }
@@ -2016,10 +2054,10 @@ impl App {
             Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
             Some(Prompt::Options { .. }) => None,
             None if self.help.is_none() => {
-                let asks = if self.ed.argument_regex() {
-                    "Regex:"
-                } else {
-                    "Arg:"
+                let asks = match self.ed.argument_count() {
+                    2 => "Regex:",
+                    3.. => "Arg x3:",
+                    _ => "Arg:",
                 };
                 self.ed.argument_field().map(|field| (asks, field))
             }
@@ -2125,10 +2163,10 @@ impl App {
                 (FILTER_KEYS.to_string(), false)
             }
             (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
-                let text = if self.ed.argument_regex() {
-                    "Regex: select or type"
-                } else {
-                    "Arg: select or type"
+                let text = match self.ed.argument_count() {
+                    2 => "Regex: select or type",
+                    3.. => "Arg x3: F2 saves the outline",
+                    _ => "Arg: select or type",
                 };
                 (text.to_string(), false)
             }
@@ -5349,6 +5387,50 @@ mod tests {
     }
 
     #[test]
+    fn arg_opens_explicit_urls_paths_and_wiki_words() {
+        let (mut app, scratch) = app("arg-link");
+        let opened = opened(&mut app);
+        app.ed.paste_url("https://note.example").unwrap();
+        keys(&mut app, "kp-center");
+        app.paste("https://other.example/?x=1");
+        keys(&mut app, "a-u");
+        assert_eq!(*opened.borrow(), ["https://other.example/?x=1"]);
+        assert!(!app.ed.argument_active());
+
+        let extensionless = scratch.dir.join("README");
+        fs::write(&extensionless, "Read me").unwrap();
+        keys(&mut app, "f10 R E A D M E f2");
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            extensionless.to_str().unwrap()
+        );
+        assert!(app.asking.is_none());
+
+        keys(&mut app, "down f9");
+        app.paste("https://wrapped.example/path, see below");
+        keys(&mut app, "home f10 f2 esc");
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            "https://wrapped.example/path"
+        );
+
+        let path = scratch.dir.join("named file.OTL");
+        fs::write(&path, OUTLINE).unwrap();
+        keys(&mut app, "down f9");
+        app.paste("see \"named file.OTL\" for details");
+        keys(&mut app, "home right right right right f10 f2");
+        assert_eq!(opened.borrow().last().unwrap(), path.to_str().unwrap());
+        assert!(app.ed.note().is_some());
+        assert_eq!(app.name, "T.OTL");
+
+        keys(&mut app, "esc c-pgup W i k i W o r d space down home");
+        app.ed.paste("WikiWord").unwrap();
+        keys(&mut app, "f10 left left left left left left left left a-u");
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
+        assert_eq!(opened.borrow().len(), 4);
+    }
+
+    #[test]
     fn f2_saves_and_keeps_the_file_from_before() {
         let (mut app, scratch) = app("save");
         keys(&mut app, "c-kp- f2");
@@ -5363,10 +5445,29 @@ mod tests {
         keys(&mut app, "down c-k d");
         assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
         assert_eq!(scratch.kept(), [OUTLINE.to_vec(), first.clone()]);
-        // A save of what the file holds already has no version to keep.
-        keys(&mut app, "f2");
+        // Triple Arg + F2 also saves. Identical bytes do not create a backup.
+        keys(&mut app, "kp-center kp-center kp-center f2");
         assert_eq!(app.message, "Saved");
         assert_eq!(scratch.kept(), [OUTLINE.to_vec(), first]);
+    }
+
+    #[test]
+    fn triple_arg_f2_saves_an_open_note_at_its_undo_position() {
+        let (mut app, scratch) = app("save-open-note");
+        keys(&mut app, "f9 x f10 f10 f10 f2");
+        let saved = fs::read(&scratch.path).unwrap();
+        assert_ne!(saved, OUTLINE);
+        assert_eq!(saved, app.ed.to_otl());
+        assert!(!app.ed.changed() && app.ed.note().is_some());
+
+        keys(&mut app, "y a-bksp");
+        assert_eq!(app.ed.headlines()[0].note.as_deref(), Some(&b"x"[..]));
+        keys(&mut app, "esc a-bksp");
+        assert!(app.ed.headlines()[0].note.is_none());
+        assert!(app.ed.changed());
+        keys(&mut app, "as-bksp");
+        assert_eq!(app.ed.to_otl(), saved);
+        assert!(!app.ed.changed());
     }
 
     #[test]

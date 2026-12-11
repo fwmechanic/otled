@@ -1,4 +1,4 @@
-//! Text arguments for directional find and the session clipboard.
+//! Text arguments for editor commands and the session clipboard.
 
 use super::{screen_char, Base, Direction, Editor, Field, FindTerm, Key, Outcome, Place, Step};
 use crate::format::MAX_TEXT_CHARS;
@@ -6,14 +6,18 @@ use crate::search::{Matcher, RegexTerm};
 use std::ops::Range;
 
 pub(super) struct Argument {
-    anchor: Place,
+    anchor: Option<Place>,
     literal: Option<Field>,
-    regex: bool,
+    count: u8,
 }
 
 impl Editor {
     pub(super) fn starts_argument(key: Key) -> bool {
         matches!(key.base, Base::F(10) | Base::KeypadCenter) && !(key.alt || key.ctrl || key.shift)
+    }
+
+    pub(super) fn plain_f2(key: Key) -> bool {
+        key.base == Base::F(2) && !(key.alt || key.ctrl || key.shift)
     }
 
     pub fn argument_active(&self) -> bool {
@@ -25,13 +29,17 @@ impl Editor {
     }
 
     pub fn argument_regex(&self) -> bool {
-        self.argument.as_ref().is_some_and(|arg| arg.regex)
+        self.argument_count() >= 2
+    }
+
+    pub fn argument_count(&self) -> u8 {
+        self.argument.as_ref().map_or(0, |arg| arg.count)
     }
 
     pub(super) fn argument_selection(&self) -> Option<Range<Place>> {
         let argument = self.argument.as_ref()?;
         let cursor = self.argument_place()?;
-        let anchor = argument.anchor;
+        let anchor = argument.anchor?;
         (argument.literal.is_none()
             && (anchor.head, anchor.note.is_some()) == (cursor.head, cursor.note.is_some())
             && anchor != cursor)
@@ -66,26 +74,31 @@ impl Editor {
             match key.base {
                 Base::KeypadCenter | Base::F(10) => {
                     if let Some(argument) = &mut self.argument {
-                        argument.regex = true;
+                        argument.count = argument.count.saturating_add(1);
                     } else {
-                        let Some(anchor) = self.argument_place() else {
-                            return Some(Outcome::NoSearchText);
-                        };
                         self.argument = Some(Argument {
-                            anchor,
+                            anchor: self.argument_place(),
                             literal: None,
-                            regex: false,
+                            count: 1,
                         });
                     }
                     return Some(Outcome::Done);
                 }
                 Base::F(3) => return Some(self.find_direction(Direction::Forward)),
                 Base::F(4) => return Some(self.find_direction(Direction::Backward)),
+                Base::F(2) if self.argument_count() >= 3 => {
+                    self.argument = None;
+                    return Some(Outcome::Save);
+                }
+                Base::F(2) if self.argument_active() => return Some(self.follow_argument()),
                 Base::Insert => return Some(self.insert_text()),
                 _ => {}
             }
         }
         let argument = self.argument.as_mut()?;
+        if key.alt && !key.ctrl && matches!(key.base, Base::Char('u' | 'U')) {
+            return Some(self.follow_argument());
+        }
         let copy = plain && key.base == Base::Keypad('+')
             || key.alt && key.shift && !key.ctrl && key.base == Base::Char('c');
         if copy {
@@ -127,6 +140,44 @@ impl Editor {
             .expect("Arg is active")
             .literal
             .get_or_insert_with(|| Field::with(Vec::new()))
+    }
+
+    fn follow_argument(&mut self) -> Outcome {
+        let target = if let Some(range) = self.argument_selection() {
+            let lines = self.selected_text(range);
+            let [line] = lines.as_slice() else {
+                return Outcome::MultilineArgument;
+            };
+            Some(line.iter().copied().map(screen_char).collect())
+        } else if let Some(field) = self.argument_field() {
+            Some(field.text.iter().copied().map(screen_char).collect())
+        } else {
+            self.target_at_cursor()
+        };
+        self.argument = None;
+        target.map_or(Outcome::Url, Outcome::Follow)
+    }
+
+    /// A bare Arg names the next token from the cursor. Quotes can group a
+    /// path that contains spaces. Keep punctuation in filenames and URLs.
+    fn target_at_cursor(&self) -> Option<String> {
+        let at = self.argument_place()?;
+        let bytes = &self.argument_line(at)[at.at..];
+        let tail: String = bytes.iter().copied().map(screen_char).collect();
+        let tail = tail.trim_start();
+        if let Some(quote @ ('\'' | '"')) = tail.chars().next() {
+            if let Some((quoted, _)) = tail[1..].split_once(quote) {
+                return Some(quoted.to_owned());
+            }
+        }
+        self.url_at_cursor()
+            .or_else(|| {
+                crate::url::urls(&[bytes.trim_ascii_start()])
+                    .into_iter()
+                    .find(|url| url.parts[0].1.start == 0)
+                    .map(|url| url.text)
+            })
+            .or_else(|| tail.split_whitespace().next().map(str::to_owned))
     }
 
     fn argument_place(&self) -> Option<Place> {
@@ -192,7 +243,7 @@ impl Editor {
             .map(|range| range.start)
             .or_else(|| self.search.resume.filter(|_| self.note.is_none()))
             .unwrap_or_else(|| self.cursor_place());
-        if let Some(argument) = &self.argument {
+        if self.argument.is_some() {
             let text = if let Some(range) = selected {
                 let parts = self.selected_text(range);
                 let [part] = parts.as_slice() else {
@@ -210,7 +261,7 @@ impl Editor {
             if text.is_empty() {
                 return Outcome::NoSearchText;
             }
-            let term = if argument.regex {
+            let term = if self.argument_regex() {
                 match RegexTerm::new(&text, &self.search.options) {
                     Ok(term) => FindTerm::Regex(term),
                     Err(error) => return Outcome::InvalidRegex(error.to_string()),
@@ -253,10 +304,7 @@ impl Editor {
 
     fn word_for_find(&self) -> Option<(Place, &[u8])> {
         let at = self.argument_place()?;
-        let line = match self.note.as_ref().zip(at.note) {
-            Some((note, row)) => &note.lines()[row],
-            None => self.text(),
-        };
+        let line = self.argument_line(at);
         let in_word = |&byte: &u8| byte == b'_' || screen_char(byte).is_alphanumeric();
         let left = line[..at.at]
             .iter()
@@ -270,6 +318,13 @@ impl Editor {
         let start = at.at - left;
         let end = at.at + right;
         (start < end).then_some((Place { at: start, ..at }, &line[start..end]))
+    }
+
+    fn argument_line(&self, at: Place) -> &[u8] {
+        match self.note.as_ref().zip(at.note) {
+            Some((note, row)) => &note.lines()[row],
+            None => self.text(),
+        }
     }
 
     fn insert_text(&mut self) -> Outcome {

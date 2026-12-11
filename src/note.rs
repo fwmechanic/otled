@@ -147,7 +147,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("kp-center, F10", "Arg (twice for regex)"),
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste from the internal clipboard"),
-            ("a-u", "Open a URL, or follow a WikiWord"),
+            ("a-u", "Open URL or WikiWord (Arg)"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
             ("c-q w", "Go to Previous Attached Note"),
@@ -305,6 +305,10 @@ impl Note {
 
     pub(crate) fn set_history(&mut self, history: History<Vec<u8>>) {
         self.history = history;
+    }
+
+    pub(crate) fn end_typing(&mut self) {
+        self.history.key();
     }
 
     /// The changes are this note's: the latest left the lines that are there,

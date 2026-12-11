@@ -28,7 +28,7 @@ and make, cut, join, delete, promote, demote or move headlines.
 == Text selection and the internal clipboard
 
 * Keypad center (`kp-center`, keypad 5 with Num Lock off) or `f10` starts
-  Arg. Use `left` and `right` to select text or type a search argument.
+  Arg. Use `left` and `right` to select text or type an argument.
   A selection can cross lines in the open note. `esc` cancels Arg.
 * With text selected, `kp+` or `as-c` copies it into the current session's
   clipboard. `ins` pastes at the cursor or replaces the current selection.
@@ -54,8 +54,10 @@ With Num Lock on, the key types `5`.
 
 == Saving and recovery
 
-* `f2` saves the whole outline. In the headline view, `esc` saves any
-  unsaved changes and exits. In an open note, `esc` closes the note.
+* `f2` saves the whole outline from the headline view. Press Arg three
+  times and then `f2` to save from either the outline or an open note.
+  In the headline view, `esc` saves any unsaved changes and exits.
+  In an open note, `esc` closes the note.
   Each save keeps the version it replaces beside the file as
   `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
 * `a-h` lists what saves removed, newest first. Use Arg to type a literal
@@ -111,6 +113,11 @@ releases the lock when the writer exits, even after a crash.
 * Pressing `a-u` will open the site or file using `xdg-open`.
 * Pressing `a-u` when the headline's note contains multiple URL/or local file
   references will cause a menu from which one can be chosen, to be offered.
+* Arg followed by `a-u` or `f2` opens the URL, path, or WikiWord you type
+  or select. An empty Arg uses the URL under the cursor in a note or reads
+  the target starting at the cursor. Quote a path containing spaces.
+  Relative paths are resolved beside the current outline. Local files,
+  including `.OTL` files, go to `xdg-open`.
 * When a paste into a headline or note includes a web URL with a query,
   `S` strips the query and `K` or `enter` keeps it. With several queries,
   `A` strips all remaining queries and `N` keeps them. Stripping preserves
