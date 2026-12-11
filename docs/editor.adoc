@@ -25,6 +25,23 @@ and make, cut, join, delete, promote, demote or move headlines.
 * `a-c` runs SKPlus's _Go to Next Screen_. Typing always inserts. SKPlus's
   _Options Insert Mode_ command has no key in `otled`.
 
+== Text selection and the internal clipboard
+
+* Keypad center (`kp-center`, keypad 5 with Num Lock off) or `f10` starts
+  Arg. Use `left` and `right` to select text or type a search argument.
+  A selection can cross lines in the open note. `esc` cancels Arg.
+* With text selected, `kp+` or `as-c` copies it into the current session's
+  clipboard. `ins` pastes at the cursor or replaces the current selection.
+  Paste multiline text into a note. Each insertion is one undo step.
+
+If WezTerm sends the legacy keypad-center sequence, use `f10` or add this
+entry to its `keys` table to dedicate keypad 5 to Arg in either Num Lock state.
+
+[source,lua]
+----
+{ key = 'phys:Keypad5', mods = 'NONE', action = wezterm.action.SendString '\x1b[57427u' },
+----
+
 == Desktop Clipboard interaction
 
 * `c-c` copies the headline text or the open note. `c-v` or the terminal's
@@ -71,12 +88,17 @@ releases the lock when the writer exits, even after a crash.
 
 == Find and replace
 
+* `f3` finds forward and `f4` finds backward. With Arg, they search for
+  the typed text, a single-line selection, or the word at the cursor if
+  neither was given. A question mark in an argument matches a question
+  mark. Press either key again to reuse the last find term in that direction.
 * `c-q f` searches headlines and notes from the cursor. `c-l` finds the
   next match. A match in a note opens its window. Press `esc` to close it
   and `c-l` to continue. The same search keys work inside a note.
 * `c-q a` asks about each replacement through the end of the outline.
   At the prompt, `a` replaces this match and all remaining matches. `q` ends
-  the operation.
+  the operation. `c-l` repeats Search Replace when it was the last SKPlus
+  search command.
 * `c-q o` sets the search options, including case, whole words, where to
   start, and whether to search notes, hidden headlines or only the marked
   block. Block sorting and sound-alike search are still unimplemented.

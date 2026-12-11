@@ -196,6 +196,7 @@ pub fn key_of(ev: &KeyEvent) -> Option<Key> {
         KeyCode::Backspace => Base::Backspace,
         KeyCode::Esc => Base::Esc,
         KeyCode::Insert => Base::Insert,
+        KeyCode::KeypadBegin => Base::KeypadCenter,
         KeyCode::Delete => Base::Delete,
         KeyCode::Home => Base::Home,
         KeyCode::End => Base::End,
@@ -208,7 +209,13 @@ pub fn key_of(ev: &KeyEvent) -> Option<Key> {
         KeyCode::F(n) => Base::F(n),
         _ => return None,
     };
-    let shift = ev.modifiers.contains(KeyModifiers::SHIFT) || ev.code == KeyCode::BackTab;
+    // Crossterm can return the shifted letter with Shift cleared. Under the
+    // kitty protocol an unshifted Alt chord still carries the base letter.
+    let shifted_alt_letter = ev.modifiers == KeyModifiers::ALT
+        && matches!(ev.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    let shift = ev.modifiers.contains(KeyModifiers::SHIFT)
+        || ev.code == KeyCode::BackTab
+        || shifted_alt_letter;
     Some(Key::new(
         base,
         ev.modifiers.contains(KeyModifiers::CONTROL),
@@ -255,6 +262,9 @@ mod tests {
         assert_eq!(name(KeyCode::Char('+'), plain, pad), "kp+");
         assert_eq!(name(KeyCode::Char('-'), ctrl, pad), "c-kp-");
         assert_eq!(name(KeyCode::Char('*'), plain, pad), "kp*");
+        assert_eq!(name(KeyCode::KeypadBegin, plain, pad), "kp-center");
+        assert_eq!(name(KeyCode::Char('C'), alt | shift, none), "as-c");
+        assert_eq!(name(KeyCode::Char('C'), alt, none), "as-c");
         assert_eq!(name(KeyCode::Char('+'), plain, none), "+");
         assert_eq!(name(KeyCode::Char('A'), shift, none), "A");
         assert_eq!(name(KeyCode::Char('i'), ctrl, none), "c-i");

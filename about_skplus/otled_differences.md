@@ -44,7 +44,8 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard |
 | `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
 | `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
-| `ins` | *Options Insert Mode* | nothing: otled has no overwrite mode ("A headline's text") |
+| `ins` | *Options Insert Mode* | paste from the session's text clipboard |
+| `f3`, `f4` | *New Outline*, *Print* | find forward and backward |
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
 | `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
@@ -203,8 +204,8 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
   taken as the plain ones.
-- Typing always inserts, in a headline and in a note: otled has no overwrite
-  mode. SKPlus's *Options Insert Mode* (`ins`, `c-v`) is no command here, and
+- Typing always inserts, in a headline and in a note. In otled `ins` pastes
+  from the internal clipboard, `c-v` pastes from the desktop clipboard, and
   the status line has no "Insert". The 33 recordings whose keys switch
   SKPlus's mode (`type-overwrite`, `tab-overwrite`, `enter-overwrite`,
   `note-type-overwrite`, `note-open-own-insert-mode` and the others with
@@ -454,6 +455,12 @@ the window shows the outline's own headlines, not copies.
 
 ## Searching
 
+`f3` and `f4` find forward and backward from the cursor. They use the
+last find term or the argument given with `kp-center` or `f10`. An
+argument can be typed, selected with the arrow keys, or taken from the
+word at the cursor. Arguments match a question mark literally. These keys
+apply the search options to headlines and notes and perform only a find.
+
 *Search Find*, *Search Again* and *Search Replace* find in the headlines what
 SKPlus's find, in the same order. What is different: they look in the notes
 too; *Search Replace* always asks, at each place to the outline's end, with
@@ -567,12 +574,15 @@ eight; and where otled asks.
 - `c-p a`, the handbook's other way to type the wildcard, is not a key in
   the text asked for; in a run of SKPlus it did not make a wildcard either.
 
-## The host's clipboard
+## The clipboards
 
-SKPlus has a clipboard of its own and none of the host's. otled reaches the
-host's: `c-v` pastes what it holds, a paste that the terminal sends (the
+In otled, `kp+` or `as-c` copies an Arg selection to the session's
+clipboard. `ins` pastes it at the cursor or replaces a selection, as one
+undo step. An open note accepts multiline text.
+
+`c-v` pastes from the desktop clipboard. A paste that the terminal sends (the
 mouse, or a key of the terminal's) arrives whole and marked as one and is
-taken the same way, and `c-c` hands the terminal a text for the clipboard.
+taken the same way. `c-c` hands the terminal text for the desktop clipboard.
 
 - A paste of one line goes into the text of the cursor's headline at the
   cursor. A line break at its end does not count, nor do empty lines around

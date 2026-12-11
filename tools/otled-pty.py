@@ -69,7 +69,7 @@ LETTER = {"up": "A", "down": "B", "right": "C", "left": "D", "home": "H", "end":
 TILDE = {"ins": 2, "del": 3, "pgup": 5, "pgdn": 6, "f3": 13, "f5": 15, "f6": 17, "f7": 18,
          "f8": 19, "f9": 20, "f10": 21, "f11": 23, "f12": 24}
 CODE = {"enter": 13, "tab": 9, "bksp": 127, "esc": 27, "space": 32, "kp.": 57409, "kp/": 57410,
-        "kp*": 57411, "kp-": 57412, "kp+": 57413, "kpenter": 57414,
+        "kp*": 57411, "kp-": 57412, "kp+": 57413, "kpenter": 57414, "kp-center": 57427,
         **{"kp%d" % n: 57399 + n for n in range(10)}}
 # A US keyboard's shifted characters, and the key each is on.
 SHIFTED = {"_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",",

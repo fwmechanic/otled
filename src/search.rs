@@ -107,6 +107,59 @@ fn in_word(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Forward,
+    Backward,
+}
+
+impl Direction {
+    pub(crate) fn first<T>(self, mut matches: impl DoubleEndedIterator<Item = T>) -> Option<T> {
+        match self {
+            Self::Forward => matches.next(),
+            Self::Backward => matches.next_back(),
+        }
+    }
+}
+
+pub(crate) struct Matcher<'a> {
+    pub what: &'a [u8],
+    pub options: &'a Options,
+    pub wildcards: bool,
+}
+
+impl Matcher<'_> {
+    /// Match at or after `at` forward, or strictly before `at` backward.
+    pub(crate) fn find(&self, text: &[u8], at: usize, direction: Direction) -> Option<usize> {
+        let len = self.what.len();
+        if len == 0 || text.len() < len {
+            return None;
+        }
+        let limit = text.len() - len + 1;
+        let starts = match direction {
+            Direction::Forward => at..limit,
+            Direction::Backward => 0..at.min(limit),
+        };
+        let same = |t: u8, w: u8| match self.options.ignore_case {
+            _ if self.wildcards && w == b'?' => true,
+            true => t.eq_ignore_ascii_case(&w),
+            false => t == w,
+        };
+        direction.first(starts.filter(|&at| {
+            let end = at + len;
+            let whole = match text.get(end) {
+                None => true,
+                Some(&after) => !in_word(after) && (at == 0 || !in_word(text[at - 1])),
+            };
+            (whole || !self.options.whole_words)
+                && text[at..end]
+                    .iter()
+                    .zip(self.what)
+                    .all(|(&t, &w)| same(t, w))
+        }))
+    }
+}
+
 /// Where `what` is in a headline's text, at `from` or after it.
 ///
 /// A `?` in `what` stands for any one character. With *Whole Words Only* a
@@ -114,22 +167,12 @@ fn in_word(b: u8) -> bool {
 /// behind it; a match that ends where the text ends counts whatever is before
 /// it, as in SKPlus (about_skplus/otled_differences.md, "Copied for now").
 pub fn find(text: &[u8], what: &[u8], from: usize, options: &Options) -> Option<usize> {
-    if what.is_empty() || text.len() < what.len() {
-        return None;
+    Matcher {
+        what,
+        options,
+        wildcards: true,
     }
-    let same = |t: u8, w: u8| match options.ignore_case {
-        _ if w == b'?' => true,
-        true => t.eq_ignore_ascii_case(&w),
-        false => t == w,
-    };
-    (from..=text.len() - what.len()).find(|&at| {
-        let end = at + what.len();
-        let whole = match text.get(end) {
-            None => true,
-            Some(&after) => !in_word(after) && (at == 0 || !in_word(text[at - 1])),
-        };
-        (whole || !options.whole_words) && text[at..end].iter().zip(what).all(|(&t, &w)| same(t, w))
-    })
+    .find(text, from, Direction::Forward)
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ pub enum Base {
     Backspace,
     Esc,
     Insert,
+    KeypadCenter,
     Delete,
     Home,
     End,
@@ -50,17 +51,18 @@ pub struct Key {
     pub base: Base,
     pub ctrl: bool,
     pub alt: bool,
-    /// Only for keys that are not characters (`s-tab`). A character carries its own
-    /// case, so `A` is `Char('A')` with `shift` false.
+    /// Shift on a non-character key or an Alt chord. A typed character
+    /// carries its own case, so `A` is `Char('A')` with `shift` false.
     pub shift: bool,
 }
 
-const NAMED: [(&str, Base); 14] = [
+const NAMED: [(&str, Base); 15] = [
     ("enter", Base::Enter),
     ("tab", Base::Tab),
     ("bksp", Base::Backspace),
     ("esc", Base::Esc),
     ("ins", Base::Insert),
+    ("kp-center", Base::KeypadCenter),
     ("del", Base::Delete),
     ("home", Base::Home),
     ("end", Base::End),
@@ -82,7 +84,7 @@ impl Key {
                 base: Base::Char(c.to_ascii_lowercase()),
                 ctrl,
                 alt,
-                shift: false,
+                shift: shift && alt && !ctrl,
             },
             Base::Char(_) | Base::Keypad(_) => Key {
                 base,
@@ -174,9 +176,41 @@ mod tests {
     #[test]
     fn handbook_names_read_and_print_the_same() {
         for name in [
-            "kp+", "kp-", "kp*", "c-kp+", "c-kp-", "c-i", "c-m", "c-h", "a-enter", "s-tab", "tab",
-            "enter", "bksp", "del", "ins", "esc", "F2", "F10", "left", "c-left", "c-pgup", "home",
-            "a-1", "a-=", "a--", "ca-=", "ca--", "-", "+", "a", "A", "space", "c-space",
+            "kp+",
+            "kp-",
+            "kp*",
+            "c-kp+",
+            "c-kp-",
+            "c-i",
+            "c-m",
+            "c-h",
+            "a-enter",
+            "s-tab",
+            "tab",
+            "enter",
+            "bksp",
+            "del",
+            "ins",
+            "esc",
+            "F2",
+            "F10",
+            "left",
+            "c-left",
+            "c-pgup",
+            "home",
+            "a-1",
+            "a-=",
+            "a--",
+            "ca-=",
+            "ca--",
+            "-",
+            "+",
+            "a",
+            "A",
+            "space",
+            "c-space",
+            "kp-center",
+            "as-c",
         ] {
             let key = Key::parse(name).unwrap_or_else(|| panic!("{name} is a key"));
             assert_eq!(key.to_string(), name);

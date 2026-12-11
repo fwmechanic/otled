@@ -139,6 +139,8 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-q a", "Search Replace"),
             ("c-l", "Search Again"),
             ("c-q o", "Search Options"),
+            ("F3", "Find forward"),
+            ("F4", "Find backward"),
         ],
     },
     KeyGroup {
@@ -147,6 +149,9 @@ pub const KEYS: &[KeyGroup] = &[
             ("esc", "Close the note"),
             ("c-c", "Copy note to the clipboard"),
             ("c-v", "Paste from the clipboard"),
+            ("kp-center, F10", "Arg: type or select text"),
+            ("kp+, as-c", "With Arg: copy selected text"),
+            ("ins", "Paste from the internal clipboard"),
             ("a-u", "Open a URL, or follow a WikiWord"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
@@ -253,7 +258,9 @@ impl Note {
         self.edited = false;
         self.history.key();
         self.row = row.min(self.lines.len() - 1);
-        self.col = col.min(MAX_LINE_CHARS);
+        // Keep virtual columns on short lines and reach real matches beyond
+        // the normal editing limit in imported notes.
+        self.col = col.min(self.lines[self.row].len().max(MAX_LINE_CHARS));
         self.follow();
     }
 
@@ -917,6 +924,46 @@ impl Note {
         self.edited = false;
         self.history.key();
         self.change(|note| note.put_lines(pasted))
+    }
+
+    /// Paste exact text from the internal clipboard, possibly over a selection.
+    pub(crate) fn paste_text(
+        &mut self,
+        pasted: &[Vec<u8>],
+        selected: Option<Range<(usize, usize)>>,
+    ) -> Step {
+        self.edited = false;
+        self.history.key();
+        let here = (self.row, self.col);
+        let range = selected.unwrap_or(here..here);
+        let (first, start) = range.start;
+        let (last, end) = range.end;
+        let tail = self.lines[last].len().saturating_sub(end);
+        if pasted.iter().enumerate().any(|(i, part)| {
+            let prefix = if i == 0 { start } else { 0 };
+            let suffix = if i + 1 == pasted.len() { tail } else { 0 };
+            prefix + part.len() + suffix > MAX_LINE_CHARS
+        }) {
+            return Step::LineFull;
+        }
+        self.change(|note| {
+            let mut lines = pasted.to_vec();
+            let mut head = note.lines[first][..start.min(note.lines[first].len())].to_vec();
+            head.resize(start, b' ');
+            head.extend_from_slice(&lines[0]);
+            lines[0] = head;
+            let back = lines.last_mut().expect("clipboard has at least one line");
+            let cursor = (first + pasted.len() - 1, back.len());
+            back.extend_from_slice(&note.lines[last][end.min(note.lines[last].len())..]);
+            note.lines.splice(first..=last, lines);
+            note.previous = match note.previous {
+                (row, col) if row > last => (cursor.0 + (row - last), col),
+                (row, col) if row == last && col >= end => (cursor.0, cursor.1 + (col - end)),
+                before if before < range.start => before,
+                _ => range.start,
+            };
+            (note.row, note.col) = cursor;
+        })
     }
 
     /// A pasted URL that is longer than a line can be goes in all the same, cut

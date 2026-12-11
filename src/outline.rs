@@ -23,6 +23,10 @@ use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
+mod argument;
+use crate::search::{Direction, Matcher};
+use argument::Argument;
+
 /// Where a headline went that was brought back (`Editor::bring_back`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Back {
@@ -227,6 +231,8 @@ struct Search {
     /// offer again, and the replacement of the last *Search Replace*.
     text: Vec<u8>,
     with: Vec<u8>,
+    /// The last find term, independent of Search Replace.
+    last_find: Option<FindTerm>,
     /// What *Search Again* repeats: a replace, or a find; nothing before the
     /// first search.
     again: Option<bool>,
@@ -245,6 +251,12 @@ struct Search {
     resume: Option<Place>,
 }
 
+#[derive(Debug, Clone)]
+struct FindTerm {
+    text: Vec<u8>,
+    wildcards: bool,
+}
+
 /// What a *Search Replace* that has ended says: in how many places it
 /// replaced, if in any.
 fn replaced(places: usize) -> Outcome {
@@ -256,7 +268,7 @@ fn replaced(places: usize) -> Outcome {
 
 /// A place that a search looks at: in the text of a headline, or in a line of
 /// its note. The note's places come after the text's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     /// The headline.
     head: usize,
@@ -356,6 +368,13 @@ pub enum Outcome {
     Copy,
     /// `c-v`: paste: give `Editor::paste` what the host's clipboard holds.
     Paste,
+    CopiedText,
+    PastedText,
+    EmptyClipboard,
+    NoSearchText,
+    NoMatch,
+    MultilineSearch,
+    MultilineInHeadline,
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
     /// `Editor::urls`.
     Url,
@@ -518,6 +537,8 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Searching",
         commands: &[
+            ("F3", "Find forward"),
+            ("F4", "Find backward"),
             ("c-q f", "Search Find"),
             ("c-q a", "Search Replace"),
             ("c-q o", "Search Options"),
@@ -540,6 +561,9 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Clipboard",
         commands: &[
+            ("kp-center, F10", "Arg: type or select text"),
+            ("kp+, as-c", "With Arg: copy selected text"),
+            ("ins", "Paste from the internal clipboard"),
             ("c-c", "Copy headline to the clipboard"),
             ("c-v", "Paste from the clipboard"),
         ],
@@ -599,6 +623,8 @@ pub struct Row {
     /// while its question is up. SKPlus leaves it to the cursor to show the
     /// place; otled sets the text off.
     pub asked: Option<Range<usize>>,
+    /// The columns of the current text argument.
+    pub selected: Option<Range<usize>>,
     /// The columns of the WikiWords in the text that some headline begins
     /// with: links to that headline (`crate::wiki`).
     pub links: Vec<Range<usize>>,
@@ -1068,6 +1094,8 @@ pub struct Editor {
     changed: bool,
     /// `c-k` or `c-q`, waiting for its second key.
     prefix: Option<Key>,
+    argument: Option<Argument>,
+    text_clipboard: Vec<Vec<u8>>,
     /// SKPlus's box, waiting for a key.
     notice: Option<Notice>,
     /// The note of the cursor's headline while its window is open: the keys go
@@ -1186,6 +1214,8 @@ impl Editor {
             indent: 2,
             changed: false,
             prefix: None,
+            argument: None,
+            text_clipboard: Vec::new(),
             notice: None,
             note: None,
             note_visit: 0,
@@ -1456,8 +1486,10 @@ impl Editor {
         self.prefix = None;
         let mut lines = split_lines(text);
         // Into the text that a box asks for goes the first line that has any.
-        if let Some(prompt) = self.prompt.as_mut() {
-            let field = match prompt {
+        let field = if self.argument.is_some() {
+            Some(self.argument_literal())
+        } else if let Some(prompt) = self.prompt.as_mut() {
+            Some(match prompt {
                 Prompt::Find(field)
                 | Prompt::Replace {
                     text: field,
@@ -1468,7 +1500,11 @@ impl Editor {
                     with: Some(field), ..
                 } => field,
                 Prompt::Options { .. } => return Ok(Pasted::Nothing),
-            };
+            })
+        } else {
+            None
+        };
+        if let Some(field) = field {
             let line = lines.iter().find(|line| !line.trim().is_empty());
             let bytes = line_bytes(line.map_or("", |line| line.trim_end()), 0)?;
             if !bytes.is_empty() {
@@ -2038,6 +2074,10 @@ impl Editor {
             }
             _ => None,
         };
+        let selected = (i == self.cur && self.note.is_none())
+            .then(|| self.argument_selection())
+            .flatten()
+            .map(|range| in_window(start + range.start.at)..in_window(start + range.end.at));
         Row {
             text: text.trim_end().to_string(),
             current: i == self.cur,
@@ -2050,6 +2090,7 @@ impl Editor {
                 .as_deref()
                 .is_some_and(|note| !urls_in_note(note).is_empty()),
             asked,
+            selected,
             links,
             unmade,
             target,
@@ -2060,14 +2101,22 @@ impl Editor {
     // ---- keys ----
 
     /// Give the editor a key.
-    pub fn key(&mut self, key: Key) -> Outcome {
+    pub fn key(&mut self, mut key: Key) -> Outcome {
         // A word behind an `@` that stands for a date becomes that date
         // when the cursor leaves it (`date_step`). The keys that work inside
         // a word are taken first, and may have left the cursor at the word
         // or not: a typed character, the two that delete a character, the
         // two that go by a character. Any other key finds the date made. An
         // undo makes none: it leaves the word as it brought it back.
-        let here = self.word_here();
+        // Selection and internal paste work on the original text. A rejected
+        // paste must leave even an unexpanded date word where it was.
+        let text_edit = self.argument.is_some()
+            || Self::starts_argument(key)
+            || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift));
+        let here = (!text_edit).then(|| self.word_here()).flatten();
+        if self.argument.is_none() && key.alt && matches!(key.base, Base::Char(_)) {
+            key.shift = false;
+        }
         let was = (!self.lines.is_empty()).then(|| self.pos());
         let alone = !key.ctrl && !key.alt && !key.shift;
         let only_ctrl = key.ctrl && !key.alt && !key.shift;
@@ -2109,7 +2158,7 @@ impl Editor {
     fn step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
         // As any key that does not work inside a word, it finds the date
         // made of the word that the cursor is at.
-        if let Some(word) = self.word_here() {
+        if let Some(word) = self.word_here().filter(|_| self.argument.is_none()) {
             self.date_step(word, None);
         }
         self.one_step(act)
@@ -3347,6 +3396,9 @@ impl Editor {
         if let Some(first) = self.prefix.take() {
             return self.second_key(first, key);
         }
+        if let Some(outcome) = self.argument_key(key) {
+            return outcome;
+        }
         if self.note.is_some() {
             return self.note_key(None, key);
         }
@@ -3624,6 +3676,10 @@ impl Editor {
                 // Without a text there is nothing to find, or to repeat.
                 if !field.text.is_empty() {
                     self.search.text = std::mem::take(&mut field.text);
+                    self.search.last_find = Some(FindTerm {
+                        text: self.search.text.clone(),
+                        wildcards: true,
+                    });
                     self.search.again = Some(false);
                     self.find();
                     self.keep_last_column_clear();
@@ -3700,44 +3756,82 @@ impl Editor {
     /// Headlines*. With *Notes*, a headline's note comes after its text, line
     /// by line; a place does not run over a line's end.
     fn find_from(&self, from: Place) -> Option<Place> {
+        self.find_in(from, Direction::Forward, &self.search.text, true)
+    }
+
+    fn find_in(
+        &self,
+        from: Place,
+        direction: Direction,
+        what: &[u8],
+        wildcards: bool,
+    ) -> Option<Place> {
         let options = &self.search.options;
-        let what = &self.search.text;
+        let matcher = Matcher {
+            what,
+            options,
+            wildcards,
+        };
+        let forward = direction == Direction::Forward;
         let showing = self.showing();
-        (from.head..self.lines.len()).find_map(|i| {
+        let heads = if forward {
+            from.head..self.lines.len()
+        } else {
+            0..(from.head + 1).min(self.lines.len())
+        };
+        let edge = if forward { 0 } else { usize::MAX };
+        direction.first(heads.filter_map(|i| {
             let h = &self.lines[i];
             let looked_in = (showing[i] || options.open_headlines)
                 && (!options.marked || h.marked && self.block_shown);
             if !looked_in {
                 return None;
             }
-            // Where the search starts in this headline, if it starts in it.
             let start = Some(from).filter(|from| from.head == i);
-            if start.is_none_or(|from| from.note.is_none()) {
-                let from = start.map_or(0, |from| from.at);
-                if let Some(at) = search::find(&h.text, what, from, options) {
-                    return Some(Place::text(i, at));
-                }
-            }
-            let note = h.note.as_deref().filter(|_| options.notes)?;
-            let (first, from) = match start {
-                Some(Place {
-                    note: Some(line),
-                    at,
-                    ..
-                }) => (line, at),
-                _ => (0, 0),
+            let headline = || {
+                let at = match start {
+                    Some(from) if from.note.is_none() => from.at,
+                    Some(_) if forward => return None,
+                    _ => edge,
+                };
+                matcher
+                    .find(&h.text, at, direction)
+                    .map(|at| Place::text(i, at))
             };
-            let lines = note::lines_of(note);
-            (first..lines.len()).find_map(|line| {
-                let from = if line == first { from } else { 0 };
-                let at = search::find(lines[line], what, from, options)?;
-                Some(Place {
-                    head: i,
-                    note: Some(line),
-                    at,
-                })
-            })
-        })
+            let note = || {
+                let note = h.note.as_deref().filter(|_| options.notes)?;
+                let lines = note::lines_of(note);
+                let at = match start {
+                    Some(from) => match from.note {
+                        Some(row) => Some((row, from.at)),
+                        None if !forward => return None,
+                        None => None,
+                    },
+                    None => None,
+                };
+                let rows = match at {
+                    Some((row, _)) if forward => row..lines.len(),
+                    Some((row, _)) => 0..(row + 1).min(lines.len()),
+                    None => 0..lines.len(),
+                };
+                direction.first(rows.filter_map(|line| {
+                    let col = at
+                        .filter(|&(row, _)| row == line)
+                        .map_or(edge, |(_, col)| col);
+                    let at = matcher.find(lines[line], col, direction)?;
+                    Some(Place {
+                        head: i,
+                        note: Some(line),
+                        at,
+                    })
+                }))
+            };
+            if forward {
+                headline().or_else(note)
+            } else {
+                note().or_else(headline)
+            }
+        }))
     }
 
     /// The cursor's place, for a search: in the open note, or in the text of
@@ -3761,11 +3855,19 @@ impl Editor {
     /// that a search had opened was closed, it goes on in that note, where
     /// its cursor was (`Search::resume`).
     fn search_start(&self) -> Place {
-        let at = self.cursor_place();
-        match self.search.resume.filter(|_| self.note.is_none()) {
-            _ if self.search.found == Some(at) => at.next(),
-            Some(on) => on,
-            None => at,
+        let cursor = self.cursor_place();
+        if self.search.found == Some(cursor) {
+            return cursor.next();
+        }
+        let at = self
+            .search
+            .resume
+            .filter(|_| self.note.is_none())
+            .unwrap_or(cursor);
+        if self.search.found == Some(at) {
+            at.next()
+        } else {
+            at
         }
     }
 
@@ -4246,7 +4348,7 @@ impl Editor {
     /// goes on from where the cursor is now.
     fn close_note(&mut self) {
         let by_search = std::mem::take(&mut self.search.in_note);
-        let on = (by_search && self.note.is_some()).then(|| self.search_start());
+        let on = (by_search && self.note.is_some()).then(|| self.cursor_place());
         if let Some(mut note) = self.note.take() {
             self.lines[self.cur].note_history = note.take_history();
         }
@@ -6976,14 +7078,13 @@ mod tests {
         };
         assert_eq!(after("a-c"), after("pgdn"));
         assert_ne!(after("a-c"), after("up"));
-        // SKPlus's other command on these keys, Options Insert Mode, is not in
-        // otled, on no key: typing always inserts.
-        for key in ["ins", "a-v"] {
-            let mut ed = editor("view-close-all");
-            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
-            keys(&mut ed, "f9");
-            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
-        }
+        // Insert uses the internal clipboard in both views.
+        let mut ed = editor("view-close-all");
+        assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::EmptyClipboard]);
+        keys(&mut ed, "f9");
+        assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::EmptyClipboard]);
         // And in a note.
         let in_note = |pressed: &str| {
             let mut ed = Editor::new();
@@ -8525,6 +8626,164 @@ mod tests {
         assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
     }
 
+    #[test]
+    fn arg_copies_only_the_selected_text_and_insert_undoes_in_one_step() {
+        let mut ed = Editor::new();
+        ed.paste("alpha one").unwrap();
+        ed.set_changed(false);
+        keys(&mut ed, "home kp-center right right right right right");
+        assert_eq!(ed.window()[0].selected, Some(TEXT_COL..TEXT_COL + 5));
+        assert_eq!(keys(&mut ed, "kp+"), [Outcome::CopiedText]);
+        assert!(!ed.changed());
+        assert_eq!(keys(&mut ed, "end ins")[1], Outcome::PastedText);
+        assert_eq!(ed.text(), b"alpha onealpha");
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.text(), b"alpha one");
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(ed.text(), b"alpha onealpha");
+    }
+
+    #[test]
+    fn arg_selects_across_note_lines_and_insert_can_replace_the_selection() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "f9");
+        ed.paste("abc\ndef\nghi").unwrap();
+        ed.note.as_mut().unwrap().go_to(0, 1);
+        keys(&mut ed, "f10 right right right right");
+        assert_eq!(ed.note_selection(), [(0, 1..4), (1, 0..1)]);
+        assert_eq!(keys(&mut ed, "f3"), [Outcome::MultilineSearch]);
+        assert_eq!(keys(&mut ed, "as-c"), [Outcome::CopiedText]);
+        ed.note.as_mut().unwrap().go_to(2, 2);
+        assert_eq!(keys(&mut ed, "f10 left ins")[2], Outcome::PastedText);
+        assert_eq!(
+            ed.note().unwrap().lines(),
+            [
+                b"abc".to_vec(),
+                b"def".to_vec(),
+                b"gbc".to_vec(),
+                b"di".to_vec()
+            ]
+        );
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.note().unwrap().lines(), [b"abc", b"def", b"ghi"]);
+        assert_eq!(keys(&mut ed, "esc ins")[1], Outcome::MultilineInHeadline);
+        assert!(ed.text().is_empty());
+    }
+
+    #[test]
+    fn directional_find_reverses_headlines_and_notes_and_accepts_literal_text() {
+        let mut ed = Editor::new();
+        ed.paste("at a?").unwrap();
+        keys(&mut ed, "f9");
+        ed.paste("ab first\nA? second").unwrap();
+        keys(&mut ed, "esc end enter");
+        ed.paste("last a?").unwrap();
+        keys(&mut ed, "end f10 text:a? f4");
+        assert_eq!(ed.cursor_place(), Place::text(1, 5));
+        keys(&mut ed, "f4");
+        assert_eq!(
+            ed.cursor_place(),
+            Place {
+                head: 0,
+                note: Some(1),
+                at: 0
+            }
+        );
+        keys(&mut ed, "f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 3));
+        keys(&mut ed, "f3");
+        assert_eq!(
+            ed.cursor_place(),
+            Place {
+                head: 0,
+                note: Some(1),
+                at: 0
+            }
+        );
+        keys(&mut ed, "esc f3");
+        assert_eq!(ed.cursor_place(), Place::text(1, 5));
+        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
+        keys(&mut ed, "f4");
+        assert_eq!(ed.note().unwrap().place(), (1, 0));
+    }
+
+    #[test]
+    fn directional_find_uses_word_and_selection_and_cannot_replace() {
+        let mut ed = Editor::new();
+        ed.paste("one one two two").unwrap();
+        keys(&mut ed, "home right right f10 f3");
+        assert_eq!(ed.pos(), 4);
+        keys(&mut ed, "end f10 left left left f4");
+        assert_eq!(ed.pos(), 8);
+        assert!(!ed.argument_active());
+        keys(&mut ed, "home c-q a text:one enter text:X enter esc f3");
+        assert_eq!(ed.pos(), 8);
+        assert_eq!(ed.text(), b"one one two two");
+        assert!(ed.notice().is_none());
+        assert_eq!(ed.search.again, Some(true));
+    }
+
+    #[test]
+    fn directional_find_resumes_at_the_exact_cursor_after_closing_a_note() {
+        let mut ed = Editor::new();
+        ed.paste("x heading").unwrap();
+        keys(&mut ed, "f9 text:xx esc end c-q f x enter");
+        assert_eq!(ed.note().unwrap().place(), (0, 0));
+        keys(&mut ed, "esc f3");
+        assert_eq!(ed.note().unwrap().place(), (0, 1));
+        keys(&mut ed, "f4 esc f4");
+        assert!(ed.note().is_none());
+        assert_eq!(ed.cursor_place(), Place::text(0, 0));
+    }
+
+    #[test]
+    fn internal_paste_leaves_an_overfull_note_or_a_read_only_outline_alone() {
+        let mut ed = Editor::new();
+        ed.paste("source").unwrap();
+        keys(&mut ed, "home f10 right kp+");
+        ed.lines[0].note = Some(vec![b'x'; MAX_LINE_CHARS]);
+        keys(&mut ed, "f9");
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::NoteLineFull]);
+        assert_eq!(ed.note().unwrap().lines()[0], [b'x'; MAX_LINE_CHARS]);
+        keys(&mut ed, "esc");
+        ed.read_only = true;
+        assert_eq!(
+            keys(&mut ed, "home f10 right kp+ ins"),
+            [
+                Outcome::Done,
+                Outcome::Done,
+                Outcome::Done,
+                Outcome::CopiedText,
+                Outcome::ReadOnly,
+            ]
+        );
+        assert_eq!(ed.text(), b"source");
+    }
+
+    #[test]
+    fn imported_long_note_lines_are_searchable_without_relaxing_paste_limits() {
+        let mut ed = Editor::new();
+        ed.paste("source").unwrap();
+        keys(&mut ed, "home f10 right kp+");
+        let mut note = vec![b'x'; MAX_LINE_CHARS + 8];
+        note.extend_from_slice(b"t t\r\n");
+        note.extend(std::iter::repeat_n(b'y', MAX_LINE_CHARS));
+        note.extend_from_slice(b"\r\nshort");
+        ed.lines[0].note = Some(note.clone());
+        keys(&mut ed, "f9 f10 t f3");
+        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 8));
+        keys(&mut ed, "f3");
+        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 10));
+        keys(&mut ed, "f4");
+        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 8));
+        ed.note.as_mut().unwrap().go_to(1, 0);
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::NoteLineFull]);
+        assert_eq!(ed.note().unwrap().bytes(), Some(note));
+        ed.note.as_mut().unwrap().go_to(2, 20);
+        assert_eq!(ed.note().unwrap().line_and_col(), (3, 21));
+    }
+
     /// The list that `f1` shows has every key that is a command and no other,
     /// in the outline and in a note.
     #[test]
@@ -8540,6 +8799,7 @@ mod tests {
             Base::Backspace,
             Base::Esc,
             Base::Insert,
+            Base::KeypadCenter,
             Base::Delete,
             Base::Home,
             Base::End,
@@ -8590,6 +8850,9 @@ mod tests {
             let mut commands = BTreeSet::new();
             for name in &all {
                 let key = Key::parse(name).unwrap();
+                if key.alt && key.shift && matches!(key.base, Base::Char(_)) {
+                    continue; // Aliases outside Arg, where as-c has its own selection test.
+                }
                 let mut ed = fresh();
                 let before = size(&ed);
                 let plain = !key.ctrl && !key.alt && !key.shift;
@@ -8617,6 +8880,11 @@ mod tests {
             if in_note {
                 commands.remove("F9");
             }
+            let mut ed = fresh();
+            assert_eq!(keys(&mut ed, "f10 right as-c")[2], Outcome::CopiedText);
+            commands.insert("as-c".to_string());
+            assert_eq!(keys(&mut ed, "f10 left kp+")[2], Outcome::CopiedText);
+            commands.insert("kp+".to_string());
             let place = if in_note {
                 "in a note"
             } else {

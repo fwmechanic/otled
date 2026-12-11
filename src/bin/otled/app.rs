@@ -979,11 +979,12 @@ impl App {
         {
             return;
         }
-        if self.file.read_only_reason().is_some() && self.ed.prompt().is_none() {
+        let entering_text = self.ed.prompt().is_some() || self.ed.argument_active();
+        if self.file.read_only_reason().is_some() && !entering_text {
             return self.refuse_read_only();
         }
         self.message.clear();
-        if self.ed.prompt().is_none() {
+        if !entering_text {
             let queries: Vec<_> = url::pasted_queries(text).collect();
             if !queries.is_empty() {
                 self.query_review = Some(QueryReview {
@@ -1002,7 +1003,11 @@ impl App {
         let (text, plain) = self.plain(text);
         self.made_plain = plain;
         let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
-        if on_headline && self.ed.prompt().is_none() && is_url(text.trim()) {
+        if on_headline
+            && self.ed.prompt().is_none()
+            && !self.ed.argument_active()
+            && is_url(text.trim())
+        {
             self.pasted_url = Some((text.trim().to_owned(), stripped));
             self.asking = Some(Asking::UrlIntoNote);
             return;
@@ -1376,7 +1381,9 @@ impl App {
                 None => self.refuse("Nothing to copy"),
             },
             Outcome::Paste
-                if self.file.read_only_reason().is_some() && self.ed.prompt().is_none() =>
+                if self.file.read_only_reason().is_some()
+                    && self.ed.prompt().is_none()
+                    && !self.ed.argument_active() =>
             {
                 self.refuse_read_only()
             }
@@ -1385,6 +1392,13 @@ impl App {
                 Ok(text) => self.paste(&text),
                 Err(why) => self.refuse(format!("Not pasted: {why}")),
             },
+            Outcome::CopiedText => self.say("Copied selected text"),
+            Outcome::PastedText => self.say("Pasted from the internal clipboard"),
+            Outcome::EmptyClipboard => self.refuse("The internal clipboard is empty"),
+            Outcome::NoSearchText => self.refuse("No search text"),
+            Outcome::NoMatch => self.refuse("Search string not found"),
+            Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
+            Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::Url => self.url(),
             Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
@@ -1831,18 +1845,28 @@ impl App {
             let wiki = self.ed.note_wiki_links();
             let unmade = self.ed.note_wiki_unmade();
             let asked = self.ed.note_asked();
+            let selected = self.ed.note_selection();
             let rows = note.window().into_iter().zip(links).enumerate();
             for (at, (row, links)) in rows {
                 let asked = asked.as_ref().filter(|asked| asked.0 == at);
+                let selection = selected
+                    .iter()
+                    .find(|(row, _)| *row == at)
+                    .map(|(_, cols)| cols);
                 let within = |words: &[Vec<std::ops::Range<usize>>], col: usize| {
                     let words = words.get(at).map_or(&[][..], |cols| &cols[..]);
                     words.iter().any(|word| word.contains(&col))
                 };
                 let cells: Vec<char> = row.chars().collect();
-                let end = asked.map_or(0, |asked| asked.1.end).max(cells.len());
+                let end = asked
+                    .map_or(0, |asked| asked.1.end)
+                    .max(cells.len())
+                    .max(selection.map_or(0, |range| range.end));
                 lines.push(line_of((0..end.min(width)).map(|col| {
                     let link = links.iter().any(|link| link.contains(&col));
-                    let style = match asked.is_some_and(|asked| asked.1.contains(&col)) {
+                    let style = match asked.is_some_and(|asked| asked.1.contains(&col))
+                        || selection.is_some_and(|range| range.contains(&col))
+                    {
                         true => look.asked_in_note,
                         false if link => look.link,
                         false if within(&wiki, col) => look.wiki,
@@ -1910,6 +1934,15 @@ impl App {
                     true => style.patch(look.target),
                     false => style,
                 };
+                let style = if row
+                    .selected
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&col))
+                {
+                    look.asked
+                } else {
+                    style
+                };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
                     MARK_NOTE if mark && row.link => (LINK_AS_DRAWN, style),
@@ -1976,7 +2009,9 @@ impl App {
                 with: Some(field), ..
             }) => Some(("Replace with:", field)),
             Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
-            Some(Prompt::Options { .. }) | None => None,
+            Some(Prompt::Options { .. }) => None,
+            None if self.help.is_none() => self.ed.argument_field().map(|field| ("Arg:", field)),
+            None => None,
         };
         let boxed = field.is_some();
         let field = field
@@ -2076,6 +2111,9 @@ impl App {
             }
             (None, None, None, None) if self.filters.is_some() && self.message.is_empty() => {
                 (FILTER_KEYS.to_string(), false)
+            }
+            (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
+                ("Arg: select or type".to_string(), false)
             }
             // With nothing else to say, what the time tag at the cursor is
             // worth at this moment.
@@ -2595,97 +2633,38 @@ mod tests {
         let (mut app, _scratch) = app("keys");
         keys(&mut app, "down f1");
         let Drawn { rows, cursor, bar } = draw(&mut app, 120, 50);
-        assert!(
-            rows[0].starts_with("═ Keys in the outline: any key goes back   ═"),
-            "{}",
-            rows[0]
-        );
-        // The list has the status line to itself: no name of the file.
-        assert!(rows[0].ends_with("════"), "{}", rows[0]);
-        assert!(!rows[0].contains("T.OTL"), "{}", rows[0]);
-        // The cursor is after what is said, as with a question; no bar shows.
-        assert_eq!(cursor, (41, 0));
+        assert!(rows[0].starts_with("═ Keys, page 1 of 2:"));
+        assert!(!rows[0].contains("T.OTL"));
+        assert_eq!(cursor.1, 0);
         assert!(bar.is_empty());
-        // The groups run down the first column and on into a second. A group
-        // that the first has no room for is whole in the second.
-        let second = " ".repeat(47);
-        assert_eq!(rows[1], format!("Moving{second}Headlines"));
-        assert_eq!(
-            rows[2],
-            "  up, c-e        Go to Previous Headline               kp+, a-=       Headline Open One Level"
-        );
-        assert_eq!(rows[10], "  c-q p          Go to Previous Position");
-        assert_eq!(
-            rows[11],
-            "  c-q b          Go to Start of Block                Notes"
-        );
-        assert_eq!(rows[15..20], [
-            "  left, c-s      Go to Previous Character              a-u            Follow a WikiWord, or open a URL",
-            "  right, a-d     Go to Next Character                  a-left         Go back to where a-u came from",
-            "  c-a            Go to Previous Word                   a-right        Go forward again",
-            "  c-f            Go to Next Word",
-            "  home, c-q s    Go to Start of Line                 Searching",
-        ]);
-        assert_eq!(
-            rows[22..26],
-            [
-                "Inserting                                              c-q o          Search Options",
-                "  c-i            Insert Tab                            c-l            Search Again",
-                "  c-d, c-q t     Insert Time & Date at Cursor",
-                "  c-q u          Insert Time & Date at End of File   Block",
-            ]
-        );
-        assert_eq!(rows[29..33], [
-            "Deleting                                               c-k h          Block Mark Hide/Display",
-            "  bksp, c-h      Delete Previous Character             c-k c          Block Copy",
-            "  del, c-g       Delete Character                      c-k v          Block Transfer",
-            "  c-t            Delete Word                           c-k y          Block Delete",
-        ]);
-        assert_eq!(rows[33..39], [
-            "  c-q y          Delete Rest of Headline               c-k w          Block Write to a new .OTL file",
-            "  c-y            Delete Headline",
-            "                                                     Clipboard",
-            "Undo                                                   c-c            Copy headline to the clipboard",
-            "  a-bksp         Undo last change to the outline       c-v            Paste from the clipboard",
-            "  as-bksp        Redo it",
-        ]);
-        assert_eq!(rows[39..50], [
-            "                                                     Tags",
-            "Hoist                                                  a-x            Mark headline done, or not done",
-            "  a-[            Hoist Headline: work in it alone      a-f            Filter headlines by their tags",
-            "  c-k [          Hoist the block's headlines           a-r            Filter again",
-            "  a-]            Leave the hoist",
-            "                                                     File",
-            "                                                       F2, c-k d      Save Outline to File",
-            "                                                       a-h            Bring back what a save took away",
-            "                                                       esc            Leave, saving a changed outline",
-            "                                                       c-k q          Leave without saving",
-            "                                                       F1             This list of keys",
-        ]);
-        // Every command is there, under its keys.
-        let all = rows.join("\n");
-        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
-            let line = all.lines().find(|line| line.contains(name));
-            assert!(
-                line.is_some_and(|line| line.contains(keys)),
-                "{keys}: {name}"
-            );
-        }
-        // The titles are bold, and nothing else is.
+        assert_eq!(rows[1], format!("Moving{}Headlines", " ".repeat(48)));
+        assert!(rows[2].contains("Go to Previous Headline"));
+        assert!(rows[2].contains("Headline Open One Level"));
         let (buffer, _) = cells(&mut app, 120, 50);
         let bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
         assert_eq!(bold[..6], (0..6).map(|x| (x, 1)).collect::<Vec<_>>());
-        let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
-        assert_eq!(bold.len(), titles);
 
-        // The key that takes the list away does nothing else; the next one does.
-        keys(&mut app, "down");
+        keys(&mut app, "pgdn");
+        let next = draw(&mut app, 120, 50);
+        assert!(next.rows[0].starts_with("═ Keys, page 2 of 2:"));
+        let (buffer, _) = cells(&mut app, 120, 50);
+        let next_bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
+        let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
+        assert_eq!(bold.len() + next_bold.len(), titles);
+
+        // Every command is on a page under its keys.
+        let all: Vec<_> = rows.iter().chain(&next.rows).collect();
+        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
+            assert!(
+                all.iter()
+                    .any(|line| line.contains(name) && line.contains(keys)),
+                "{keys}: {name}"
+            );
+        }
+        // A key other than a page turn closes the list without editing.
+        keys(&mut app, "x");
         let Drawn { rows, .. } = draw(&mut app, 120, 40);
-        assert_eq!(rows[2], "     B mid");
-        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
-        assert!(!rows[0].contains("Keys"));
-        keys(&mut app, "down");
-        assert_eq!(app.ed.line_and_level(), Some((3, 3)));
+        assert_eq!(rows[1..3], ["   A top", "     B mid"]);
         assert!(!app.ed.changed());
     }
 
@@ -3063,11 +3042,10 @@ mod tests {
         assert_eq!(cursor, (8, 1));
         // The dot says the outline has changed since it was saved.
         assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
-        // Typing always inserts: SKPlus's key for its overwrite mode is no
-        // command here, and what is typed after it goes in as before.
+        // An empty internal clipboard leaves the edit where it was.
         keys(&mut app, "ins");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        let said = "═ T.OTL ═ ● ═ ins is not a command in this version ═";
+        let said = "═ T.OTL ═ ● ═ The internal clipboard is empty ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
         keys(&mut app, "f2");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
