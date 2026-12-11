@@ -11,8 +11,8 @@ log of what otled took each for.
 Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
 the output), runs target/release/otled on the copy ($OTLED_BIN names another
 binary), and leaves in that folder:
-  NAME.OTL    the copy as otled left it (end the TOKENs with f2 or esc to have
-              it saved)
+  NAME.OTL    the copy as otled left it. To save, use c-k d from the outline
+              or f10 f10 f10 f2 from either view.
   keys.log    a line for each key as otled took it (its OTLED_KEYLOG), with the
               cursor's headline after it and what the status line said
   screen.txt  the screen after the last TOKEN as text, if otled was still

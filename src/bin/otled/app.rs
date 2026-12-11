@@ -2420,7 +2420,7 @@ mod tests {
         let original = content(&view);
         keys(&mut view, "right down up f7 f8 a-[ a-]");
         for command in [
-            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "c-v", "a-bksp", "f2",
+            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "c-v", "a-bksp", "c-k d",
         ] {
             keys(&mut view, command);
             assert!(
@@ -2460,7 +2460,7 @@ mod tests {
         assert_eq!(scratch.kept().len(), 1);
         keys(&mut view, "esc");
         assert!(view.leaving && view.asking.is_none());
-        keys(&mut writer, "x f2");
+        keys(&mut writer, "x c-k d");
         assert_ne!(fs::read(&scratch.path).unwrap(), seed);
     }
 
@@ -2665,7 +2665,7 @@ mod tests {
         app.look = Look::new(Some(DARK));
 
         // What is said without a refusal, and what is asked, are plain.
-        keys(&mut app, "down f2");
+        keys(&mut app, "down c-k d");
         let (buffer, _) = cells(&mut app, 64, 6);
         assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Saved ═"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
@@ -3102,7 +3102,7 @@ mod tests {
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         let said = "═ T.OTL ═ ● ═ The internal clipboard is empty ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
-        keys(&mut app, "f2");
+        keys(&mut app, "c-k d");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
         assert!(rows[0].starts_with("═ T.OTL ═ Saved ═"), "{}", rows[0]);
         keys(&mut app, "! esc");
@@ -3169,9 +3169,8 @@ mod tests {
     #[test]
     fn what_a_note_does_not_take_is_said_on_the_status_line() {
         let (mut app, _scratch) = app("note-refused");
-        // F2 does nothing in SKPlus's window for a note either.
-        keys(&mut app, "f9 f2");
-        assert_eq!(app.message, "F2 is not a command in this version");
+        keys(&mut app, "f9 f6");
+        assert_eq!(app.message, "F6 is not a command in this version");
         app.key(Key::new(Base::Char('€'), false, false, false));
         assert_eq!(app.message, "An .OTL file cannot hold the character €");
         assert!(!app.ed.changed());
@@ -4453,12 +4452,15 @@ mod tests {
         );
         assert!(app.refused && app.lost.is_none());
         // A save that takes nothing away.
-        keys(&mut app, "f9 k e e p enter l o s e esc f2 a-h");
+        keys(&mut app, "f9 k e e p enter l o s e esc c-k d a-h");
         assert_eq!(app.message, "The saves have taken nothing away");
         // Four saves that do: C deep (D deepest stays, a level up); E closed
         // leaf; a line of A top's note; B mid with D deepest under it.
-        keys(&mut app, "down down c-y f2 c-pgdn up c-y f2");
-        keys(&mut app, "c-pgup f9 down c-y esc f2 down kp- c-y y f2");
+        keys(&mut app, "down down c-y c-k d c-pgdn up c-y c-k d");
+        keys(
+            &mut app,
+            "c-pgup f9 down c-y esc c-k d down kp- c-y y c-k d",
+        );
         assert_eq!(scratch.kept().len(), 5);
         let outline = |app: &mut App| -> Vec<String> { draw(app, 100, 12).rows[1..].to_vec() };
         let left = ["  ≡A top", "     B2 mid leaf", "   F open leaf"];
@@ -4610,7 +4612,7 @@ mod tests {
         );
         // Nothing is saved until a save.
         assert_eq!(scratch.kept().len(), 5);
-        keys(&mut app, "f2");
+        keys(&mut app, "c-k d");
         assert_eq!(scratch.kept().len(), 6);
     }
 
@@ -4621,7 +4623,7 @@ mod tests {
         let (mut app, _scratch) = app("lost-place");
         keys(
             &mut app,
-            "down down c-y f2 up kp- c-y y f2 c-pgdn a-h pgdn enter",
+            "down down c-y c-k d up kp- c-y y c-k d c-pgdn a-h pgdn enter",
         );
         assert_eq!(
             app.message,
@@ -4644,13 +4646,13 @@ mod tests {
     #[test]
     fn a_kept_version_is_not_saved_over() {
         let (mut app, scratch) = app("kept");
-        keys(&mut app, "x f2");
+        keys(&mut app, "x c-k d");
         let kept = fs::read_dir(scratch.dir.join(".kbackup")).unwrap();
         let kept = kept.map(|entry| entry.unwrap().path()).next().unwrap();
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(OUTLINE));
         let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
-        keys(&mut old, "y f2");
+        keys(&mut old, "y c-k d");
         assert_eq!(
             old.message,
             "A kept version is not saved over: c-k q leaves it as it is"
@@ -5212,7 +5214,7 @@ mod tests {
         );
 
         // A save writes the whole outline.
-        keys(&mut app, "x f2");
+        keys(&mut app, "x c-k d");
         let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
         assert_eq!(saved.headlines().len(), 7);
         assert_eq!(saved.headlines()[1].text, b"xB mid");
@@ -5276,7 +5278,7 @@ mod tests {
 
         // What is typed here is typed in the outline, which a save writes
         // whole.
-        keys(&mut app, "x f2");
+        keys(&mut app, "x c-k d");
         let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
         assert_eq!(saved.headlines().len(), 7);
         assert_eq!(saved.headlines()[6].text, b"F open leafx");
@@ -5397,6 +5399,12 @@ mod tests {
         assert_eq!(*opened.borrow(), ["https://other.example/?x=1"]);
         assert!(!app.ed.argument_active());
 
+        app.ed.paste("https://cursor.example/path, ").unwrap();
+        keys(&mut app, "home f2 f10 f2");
+        assert_eq!(opened.borrow()[1..], ["https://cursor.example/path"; 2]);
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        assert!(app.ed.changed());
+
         let extensionless = scratch.dir.join("README");
         fs::write(&extensionless, "Read me").unwrap();
         keys(&mut app, "f10 R E A D M E f2");
@@ -5408,7 +5416,7 @@ mod tests {
 
         keys(&mut app, "down f9");
         app.paste("https://wrapped.example/path, see below");
-        keys(&mut app, "home f10 f2 esc");
+        keys(&mut app, "home f2 esc");
         assert_eq!(
             opened.borrow().last().unwrap(),
             "https://wrapped.example/path"
@@ -5427,13 +5435,13 @@ mod tests {
         app.ed.paste("WikiWord").unwrap();
         keys(&mut app, "f10 left left left left left left left left a-u");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
-        assert_eq!(opened.borrow().len(), 4);
+        assert_eq!(opened.borrow().len(), 6);
     }
 
     #[test]
-    fn f2_saves_and_keeps_the_file_from_before() {
+    fn triple_arg_f2_saves_and_keeps_the_file_from_before() {
         let (mut app, scratch) = app("save");
-        keys(&mut app, "c-kp- f2");
+        keys(&mut app, "c-kp- f10 f10 f10 f2");
         assert!(!app.leaving);
         assert_eq!(app.message, "Saved");
         let first = app.ed.to_otl();
@@ -5521,7 +5529,7 @@ mod tests {
     fn a_file_changed_by_someone_else_is_not_overwritten_unasked() {
         let (mut app, scratch) = app("overwrite");
         fs::write(&scratch.path, b"someone else wrote this meanwhile").unwrap();
-        keys(&mut app, "c-kp- f2");
+        keys(&mut app, "c-kp- f10 f10 f10 f2");
         assert_eq!(app.asking, Some(Asking::Overwrite { leave: false }));
         assert_eq!(
             fs::read(&scratch.path).unwrap(),

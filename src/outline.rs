@@ -570,7 +570,8 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "File",
         commands: &[
-            ("F2, c-k d", "Save (Arg+F2 opens, 3 Args save)"),
+            ("F2", "Open target (three Args save)"),
+            ("c-k d", "Save Outline to File"),
             ("a-h", "Bring back what a save took away"),
             ("esc", "Leave, saving a changed outline"),
             ("c-k q", "Leave without saving"),
@@ -2102,10 +2103,13 @@ impl Editor {
         // undo makes none: it leaves the word as it brought it back.
         // Selection and internal paste work on the original text. A rejected
         // paste must leave even an unexpanded date word where it was.
-        let saving = Self::plain_f2(key) && self.argument_count() >= 3;
-        let text_edit = (self.argument.is_some() && !saving)
-            || Self::starts_argument(key)
-            || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift));
+        let text_edit = if Self::plain_f2(key) {
+            self.argument_count() < 3
+        } else {
+            self.argument.is_some()
+                || Self::starts_argument(key)
+                || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift))
+        };
         let here = (!text_edit).then(|| self.word_here()).flatten();
         if self.argument.is_none() && key.alt && matches!(key.base, Base::Char(_)) {
             key.shift = false;
@@ -3459,7 +3463,6 @@ impl Editor {
             Base::F(9) | Base::Keypad('*') if none => Note,
             Base::F(7) if none => MarkStart,
             Base::F(8) if none => MarkEnd,
-            Base::F(2) if none => return Outcome::Save,
             Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
             // SKPlus has no such keys: it has no clipboard but its own.
@@ -5626,7 +5629,22 @@ mod tests {
                     }
                     continue;
                 }
-                let outcome = ed.key(otled_key(key, second));
+                let key = otled_key(key, second);
+                let outcome = if !second
+                    && Editor::plain_f2(key)
+                    && ed.notice().is_none()
+                    && ed.prompt().is_none()
+                {
+                    // SKPlus's F2 saves the outline and does nothing in a note.
+                    if ed.note().is_none() {
+                        ed.key(Key::parse("c-k").unwrap());
+                        ed.key(Key::parse("d").unwrap())
+                    } else {
+                        Outcome::Done
+                    }
+                } else {
+                    ed.key(key)
+                };
                 if matches!(ed.prompt(), Some(Prompt::Options { .. })) {
                     menu = Some(SkplusMenu::default());
                 }
@@ -7386,7 +7404,7 @@ mod tests {
         assert_eq!(ed.line_and_level(), None);
         assert_eq!((ed.cursor_row(), ed.cursor_col()), (0, 0));
         assert_eq!(ed.to_otl(), file);
-        assert_eq!(ed.key(Key::parse("f2").unwrap()), Outcome::Save);
+        assert_eq!(keys(&mut ed, "f10 f10 f10 f2").last(), Some(&Outcome::Save));
     }
 
     /// An editor on the outline of a recorded case.

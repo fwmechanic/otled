@@ -148,6 +148,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste from the internal clipboard"),
             ("a-u", "Open URL or WikiWord (Arg)"),
+            ("F2", "Open target (three Args save)"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
             ("c-q w", "Go to Previous Attached Note"),

@@ -72,9 +72,9 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 - The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
-- Plain `f2` saves from the outline. Press Arg three times before `f2`
-  to save from the outline or an open note. With one Arg, `f2` opens a
-  link just as Arg followed by `a-u` does.
+- `c-k d` saves from the outline. Press Arg three times before `f2` to
+  save from the outline or an open note. Bare `f2` opens the target at
+  the cursor, as it does with an empty Arg.
 - Only one otled session can edit an outline at a time, including a new
   outline before its first save. Another session opens a read-only snapshot
   and says why. It can search, copy, and export to a new file. Reopen after
@@ -154,7 +154,7 @@ neither. Its `c-k w` writes an .OTL file.
 - No headline is marked in the new file. Its cursor is on the block's first
   headline, or where it is in what is in sight.
 - Nobody can read the new file who cannot read the outline's.
-- `F2` stays what it is, in a hoist too: the whole outline to its own file.
+- A save writes the whole outline to its own file, including when hoisted.
 
 ## What the saves took away
 
@@ -665,8 +665,8 @@ is an ordinary note.
   but any word that does start with a slash is taken for a path.
   - A path with a space in it is found only up to the space. As a `file://`
     address with `%20` for each space it is found whole.
-  - Arg followed by `a-u` or `f2` can open a relative path (`notes.txt`,
-    `./x`) beside the current outline. Relative paths in notes need Arg.
+  - `f2` or Arg followed by `a-u` can open a relative path (`notes.txt`,
+    `./x`) beside the current outline.
   - Whether the file is there is not looked at while drawing, only when it
     is opened: a path on a share that does not answer cannot hold up the
     screen.
@@ -679,10 +679,10 @@ is an ordinary note.
   clipboard, `esc` goes back, and no other key does anything. In an open
   note `a-u` opens the URL the cursor is on; if it is on none, it does what
   it does in the outline. With no URL, the status line says so.
-- Arg followed by `a-u` or `f2` opens the typed or selected URL, path, or
-  WikiWord. An empty Arg uses the URL under the cursor in a note or reads
-  a token starting at the cursor. Quotes can group a path with spaces.
-  otled hands URLs and files to `xdg-open`.
+- `f2` uses the URL under the cursor in a note or reads a token starting
+  at the cursor. Arg followed by `a-u` or `f2` opens the typed or selected
+  URL, path, or WikiWord. Quotes can group a path with spaces. otled hands
+  URLs and files to `xdg-open`.
 - Opening hands the URL to `xdg-open`, which gives it to the desktop: an
   address to the browser, a file to the program the desktop has for its
   kind, a folder to the file manager. otled itself runs nothing and does
@@ -1146,8 +1146,8 @@ Not what one expects:
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it
   (`promote-kids`, `promote-closed`, `demote-kids`).
-- `f2` does nothing while a note is open: there is no saving from inside a
-  note. otled says that the key is not a command there.
+- In an open note SKPlus ignores `f2`. otled opens the target at the cursor
+  on `f2` and saves the whole outline on triple Arg followed by `f2`.
 - In a note, typing before the margin never wraps the line, however long it
   gets; only a character typed beyond the margin does
   (`note-wrap-not-before-margin`, `note-wrap-wide-start`).

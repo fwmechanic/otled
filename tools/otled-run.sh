@@ -8,8 +8,9 @@
 # Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
 # the output), starts target/release/otled on the copy in a WezTerm on a private
 # X server, sends the TOKENs, and leaves in that folder:
-#   NAME.OTL       the copy as otled left it (end the TOKENs with f2 or esc to
-#                  have it saved; .kbackup/ beside it has the versions replaced)
+#   NAME.OTL       the copy as otled left it. To save, use c-k d from the
+#                  outline or f10 f10 f10 f2 from either view. .kbackup/ beside
+#                  the copy has the versions replaced.
 #   NAME.png       the window after the last TOKEN, twice its size
 #   screen.txt     the same screen as text; screen.ansi with its colors, as
 #                  escape sequences

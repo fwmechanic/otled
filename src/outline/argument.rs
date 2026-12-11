@@ -90,7 +90,7 @@ impl Editor {
                     self.argument = None;
                     return Some(Outcome::Save);
                 }
-                Base::F(2) if self.argument_active() => return Some(self.follow_argument()),
+                Base::F(2) => return Some(self.follow_argument()),
                 Base::Insert => return Some(self.insert_text()),
                 _ => {}
             }
@@ -158,8 +158,8 @@ impl Editor {
         target.map_or(Outcome::Url, Outcome::Follow)
     }
 
-    /// A bare Arg names the next token from the cursor. Quotes can group a
-    /// path that contains spaces. Keep punctuation in filenames and URLs.
+    /// With no explicit argument, read the target from the cursor. Quotes
+    /// can group a path that contains spaces.
     fn target_at_cursor(&self) -> Option<String> {
         let at = self.argument_place()?;
         let bytes = &self.argument_line(at)[at.at..];
