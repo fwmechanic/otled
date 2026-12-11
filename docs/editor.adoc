@@ -58,8 +58,9 @@ With Num Lock on, the key types `5`.
   unsaved changes and exits. In an open note, `esc` closes the note.
   Each save keeps the version it replaces beside the file as
   `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
-* `a-h` lists what saves removed, newest first. `enter` brings the selected
-  headline back where it was, with its descendants and their notes.
+* `a-h` lists what saves removed, newest first. Use Arg to type a literal
+  search, then `f3` or `f4` to find entries in either direction. `enter`
+  brings the selected headline back with its descendants and their notes.
 
 *Opening the same outline twice.* The first `otled` session can edit.
 A second opens the last saved outline with *Read-only* on the status line.
@@ -90,17 +91,17 @@ releases the lock when the writer exits, even after a crash.
   term and its matching mode. A single Arg searches literally. In regex
   mode, Whole Words Only treats ASCII letters, digits, and `_` as word
   characters.
-* `c-q f` searches headlines and notes from the cursor. `c-l` finds the
-  next match. A match in a note opens its window. Press `esc` to close it
-  and `c-l` to continue. The same search keys work inside a note.
+* A match in a note opens its window. Press `esc` to close it, then `f3`
+  or `f4` to continue from the note's last cursor position.
 * `c-q a` asks about each replacement through the end of the outline.
-  At the prompt, `a` replaces this match and all remaining matches. `q` ends
-  the operation. `c-l` repeats Search Replace when it was the last SKPlus
-  search command. The `c-q f` and `c-q a` prompts search literally, including
-  when the text contains `?`.
-* `c-q o` sets the search options, including case, whole words, where to
-  start, and whether to search notes, hidden headlines or only the marked
-  block. Block sorting and sound-alike search are still unimplemented.
+  It offers the last search and replacement texts you entered with `c-q a`.
+  Search Replace matches literally, including when the text contains `?`.
+  At the prompt, `a` replaces this match and all remaining matches. `q`
+  ends the operation.
+* `c-q o` sets case and whole-word matching and controls whether to search
+  notes, hidden headlines, or only the marked block. Global Search starts
+  Search Replace at the first headline when the outline is in view.
+  Block sorting and sound-alike search are still unimplemented.
 
 == Saving & Opening references to websites and local files
 

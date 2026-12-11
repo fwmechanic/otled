@@ -129,7 +129,7 @@ const HEADLINE_LIST_KEYS: &str = "Headlines: up, down; enter goes there, esc goe
 const FILTER_KEYS: &str = "Filters: up, down; enter or a letter runs one, esc goes back";
 
 /// What the status line says while the list of what the saves took away is up.
-const LOST_KEYS: &str = "enter brings back, esc goes back";
+const LOST_KEYS: &str = "Arg, f3/f4 find, enter restores, esc closes";
 
 /// What the saves took away, listed in the outline's place (`a-h`).
 struct LostList {
@@ -138,26 +138,29 @@ struct LostList {
     /// For each row: the outline has a headline with its text again (and, for
     /// a note that lost lines, with that note).
     again: Vec<bool>,
-    /// A text to find is being typed (`c-q f`).
+    /// A text to find is being typed (Arg).
     typing: Option<String>,
-    /// The text that was last looked for, for `c-l`.
+    /// The text that was last looked for, for `f3` and `f4`.
     find: String,
-    /// `c-q` was pressed, and its second key is to come.
-    prefix: bool,
 }
 
 impl LostList {
-    /// Go to the first row at `from` or after it that has the text looked
-    /// for; say whether there is one.
-    fn go_to_next(&mut self, from: usize, options: &search::Options) -> bool {
+    /// Find the first matching row in the given search order.
+    fn find_row(
+        &mut self,
+        mut rows: impl Iterator<Item = usize>,
+        options: &search::Options,
+    ) -> bool {
+        if self.find.is_empty() {
+            return false;
+        }
         let text = otl::format::encode_str(&self.find, otl::format::ENCODINGS[0]);
-        let rows = self.rows.iter().enumerate().skip(from);
-        let found = rows
-            .filter(|(_, row)| row.has(&text, options))
-            .map(|(n, _)| n);
-        let found = { found }.next();
-        self.chosen = found.unwrap_or(self.chosen);
-        found.is_some()
+        if let Some(row) = rows.find(|&row| self.rows[row].has(&text, options)) {
+            self.chosen = row;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1525,7 +1528,6 @@ impl App {
             chosen: 0,
             typing: None,
             find: String::new(),
-            prefix: false,
         });
     }
 
@@ -1534,30 +1536,28 @@ impl App {
         let Some(list) = &mut self.lost else { return };
         self.message.clear();
         let options = *self.ed.search_options();
-        let plain = !key.ctrl && !key.alt;
-        let ctrl = key.ctrl && !key.alt && !key.shift;
+        let plain = !key.ctrl && !key.alt && !key.shift;
         // A text to find is typed on the status line.
         if let Some(text) = &mut list.typing {
             match key.base {
                 Base::Char(c) if plain => text.push(c),
                 Base::Backspace => drop(text.pop()),
                 Base::Esc => list.typing = None,
-                Base::Enter => {
+                Base::Enter | Base::F(3) | Base::F(4) if plain => {
                     let text = list.typing.take().unwrap_or_default();
                     if !text.is_empty() {
                         list.find = text;
-                        if !list.go_to_next(list.chosen, &options) {
+                        let found = if key.base == Base::F(4) {
+                            list.find_row((0..=list.chosen).rev(), &options)
+                        } else {
+                            list.find_row(list.chosen..list.rows.len(), &options)
+                        };
+                        if !found {
                             self.refuse("Search string not found");
                         }
                     }
                 }
                 _ => {}
-            }
-            return;
-        }
-        if std::mem::take(&mut list.prefix) {
-            if key.base == Base::Char('f') {
-                list.typing = Some(String::new());
             }
             return;
         }
@@ -1568,9 +1568,14 @@ impl App {
             Base::Down => list.chosen = (list.chosen + 1).min(last),
             Base::PageUp => list.chosen = list.chosen.saturating_sub(page),
             Base::PageDown => list.chosen = (list.chosen + page).min(last),
-            Base::Char('q') if ctrl => list.prefix = true,
-            Base::Char('l') if ctrl => {
-                if list.find.is_empty() || !list.go_to_next(list.chosen + 1, &options) {
+            Base::KeypadCenter | Base::F(10) if plain => list.typing = Some(String::new()),
+            Base::F(3) if plain => {
+                if !list.find_row(list.chosen + 1..list.rows.len(), &options) {
+                    self.refuse("Search string not found");
+                }
+            }
+            Base::F(4) if plain => {
+                if !list.find_row((0..list.chosen).rev(), &options) {
                     self.refuse("Search string not found");
                 }
             }
@@ -2001,7 +2006,6 @@ impl App {
         // place until the next key.
         let prompt = self.ed.prompt().filter(|_| self.help.is_none());
         let field = match prompt {
-            Some(Prompt::Find(field)) => Some(("Find:", field)),
             Some(Prompt::Replace {
                 text: field,
                 with: None,
@@ -2398,12 +2402,12 @@ mod tests {
             assert!(view.refused, "{command}");
         }
         view.paste("one\ntwo");
-        keys(&mut view, "esc c-q f");
+        keys(&mut view, "esc f10");
         view.paste("B mid");
-        assert!(draw(&mut view, 60, 6).rows[0].contains("Find: B mid"));
-        assert!(draw(&mut view, 20, 6).rows[0].contains("Find:  mid"));
+        assert!(draw(&mut view, 60, 6).rows[0].contains("Arg: B mid"));
+        assert!(draw(&mut view, 20, 6).rows[0].contains("Arg: B mid"));
         assert_eq!(white_on_red(&mut view, 20), "RO");
-        keys(&mut view, "enter c-c");
+        keys(&mut view, "f3 c-c");
         assert!(view.copied.as_deref().is_some_and(|s| s.contains("B mid")));
         keys(&mut view, "f1");
         assert!(draw(&mut view, 60, 6).rows[0].contains("Read-only"));
@@ -2425,7 +2429,7 @@ mod tests {
     #[test]
     fn a_narrow_window_can_show_a_replace_prompt_with_an_offered_text() {
         let (mut app, _scratch) = app("narrow-offer");
-        keys(&mut app, "x c-pgup c-q f x enter c-q a");
+        keys(&mut app, "x c-pgup c-q a x enter enter q c-q a");
         assert!(matches!(app.ed.prompt(), Some(Prompt::Replace { text, .. }) if text.offered()));
         for width in 20..45 {
             draw(&mut app, width, 6);
@@ -3465,8 +3469,7 @@ mod tests {
         opened
     }
 
-    /// Search Find and Search Replace ask on the status line, and what SKPlus
-    /// says in a box is said there.
+    /// Arg and Search Replace take text on the status line.
     #[test]
     fn searching_asks_on_the_status_line() {
         // The column where a text starts in a row.
@@ -3485,22 +3488,11 @@ mod tests {
                 .collect()
         };
         let (mut app, _scratch) = app("search");
-        keys(&mut app, "c-q f");
+        keys(&mut app, "f10 m i x bksp");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
-        assert_eq!(
-            rows[0],
-            "═ T.OTL ═ Find:   ══════════════════════════════════════════"
-        );
-        assert_eq!(cursor, (16, 0));
-        // The outline stays below it.
+        assert!(rows[0].contains("═ Arg: mi   ═"), "{}", rows[0]);
+        assert_eq!(cursor, (col(&rows[0], "mi") + 2, 0));
         assert!(rows[1].ends_with(" A top"), "{}", rows[1]);
-        keys(&mut app, "m i x bksp");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
-        assert_eq!(
-            rows[0],
-            "═ T.OTL ═ Find: mi   ═══════════════════════════════════════"
-        );
-        assert_eq!(cursor, (18, 0));
         // A character that no file holds is refused, and the box is back with
         // the next key.
         app.key(Key::new(Base::Char('€'), false, false, false));
@@ -3511,63 +3503,50 @@ mod tests {
         );
         assert!(app.refused);
         keys(&mut app, "d");
-        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: mid   ═"));
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Arg: mid   ═"));
         // Found: the cursor is on it, here and at the next place.
-        keys(&mut app, "enter");
+        keys(&mut app, "f3");
         let Drawn { cursor, .. } = draw(&mut app, 60, 8);
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert_eq!(cursor, (7, 2));
-        keys(&mut app, "c-l");
+        keys(&mut app, "f3");
         assert_eq!(draw(&mut app, 60, 8).cursor, (8, 5));
-        // Not found: SKPlus's words, as a refusal, until the next key, which
-        // does nothing else.
-        keys(&mut app, "c-l");
+        // No match is shown as a refusal in the status line.
+        keys(&mut app, "f3");
         let (buffer, cursor) = cells(&mut app, 60, 8);
         let row: String = (0..60).map(|x| buffer[(x, 0)].symbol()).collect();
-        assert!(row.contains("═ Search string not found   ═"), "{row}");
+        assert!(row.contains("═ Search string not found ═"), "{row}");
         let said = col(&row, "Search");
         assert_eq!(Some(buffer[(said, 0)].fg), app.look.refusal.fg);
-        assert_eq!(cursor, (said + 24, 0));
-        keys(&mut app, "down");
-        let Drawn { cursor, .. } = draw(&mut app, 60, 8);
-        assert_eq!(app.ed.line_and_level(), Some((5, 2)));
         assert_eq!(cursor, (8, 5));
-        // The text is offered again, drawn as chosen: a character takes its
-        // place.
-        keys(&mut app, "c-pgup c-q f");
-        let row = draw(&mut app, 60, 6).rows[0].clone();
-        assert!(row.contains("═ Find: mid   ═"), "{row}");
-        let at = col(&row, "mid");
-        assert_eq!(chosen(&mut app), [at, at + 1, at + 2]);
-        assert_eq!(draw(&mut app, 60, 6).cursor, (at + 3, 0));
-        keys(&mut app, "l");
-        assert!(chosen(&mut app).is_empty());
-        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: l   ═"));
+        keys(&mut app, "f4");
+        assert_eq!(draw(&mut app, 60, 8).cursor, (7, 2));
+        keys(&mut app, "c-pgup f10 l");
         // A paste goes into the box, a URL too; `esc` closes it.
         app.paste("ea");
-        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: lea   ═"));
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Arg: lea   ═"));
         app.paste("http://a.example");
         assert!(app.asking.is_none());
-        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: leahttp://a.example   ═"));
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Arg: leahttp://a.example   ═"));
         keys(&mut app, "esc");
-        assert!(!draw(&mut app, 60, 6).rows[0].contains("Find"));
+        assert!(!draw(&mut app, 60, 6).rows[0].contains("Arg:"));
         assert!(!app.leaving);
         // Of a text longer than the window its end shows.
-        keys(&mut app, "c-q f");
+        keys(&mut app, "f10");
         app.paste(&"0123456789".repeat(9));
         let Drawn { rows, cursor, .. } = draw(&mut app, 40, 6);
-        assert_eq!(rows[0], "═ Find: 12345678901234567890123456789");
+        assert_eq!(rows[0], "═ Arg: 012345678901234567890123456789");
         assert_eq!(cursor, (37, 0));
         // The dot takes four of its cells.
         app.ed.set_changed(true);
         let Drawn { rows, cursor, .. } = draw(&mut app, 40, 6);
-        assert_eq!(rows[0], "═ ● ═ Find: 5678901234567890123456789");
+        assert_eq!(rows[0], "═ ● ═ Arg: 45678901234567890123456789");
         assert_eq!(cursor, (37, 0));
         app.ed.set_changed(false);
         keys(&mut app, "esc");
 
         // Search Replace asks for two texts, then at each place.
-        keys(&mut app, "c-q a");
+        keys(&mut app, "c-q a m i d enter enter q c-pgup c-q a");
         let row = draw(&mut app, 60, 6).rows[0].clone();
         assert!(row.contains("═ Search for: mid   ═"), "{row}");
         assert_eq!(chosen(&mut app).len(), 3);
@@ -3690,7 +3669,7 @@ mod tests {
         };
         let (mut app, _scratch) = app("search-note");
         keys(&mut app, "f9 a space m i d d l e enter n o n e enter");
-        keys(&mut app, "t h e space m i d esc c-q f m i d enter");
+        keys(&mut app, "t h e space m i d esc f10 m i d f3");
         // The note's window is open, the cursor on the place in it.
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(
@@ -3699,18 +3678,18 @@ mod tests {
         );
         assert_eq!(rows[1..4], ["a middle", "none", "the mid"]);
         assert_eq!(cursor, (2, 1));
-        // `c-l` inside the note goes on in it, and from it to the outline.
-        keys(&mut app, "c-l");
+        // `f3` inside the note goes on in it, and from it to the outline.
+        keys(&mut app, "f3");
         let Drawn { cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(app.ed.note().unwrap().line_and_col(), (3, 5));
         assert_eq!(cursor, (4, 3));
-        keys(&mut app, "c-l");
+        keys(&mut app, "f3");
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert!(rows[2].ends_with(" B mid"), "{}", rows[2]);
         assert_eq!(cursor, (7, 2));
         // After `esc` the search goes on behind the place in the note.
-        keys(&mut app, "c-pgup c-l esc c-l");
+        keys(&mut app, "c-pgup f3 esc f3");
         let Drawn { cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(app.ed.note().unwrap().line_and_col(), (3, 5));
         assert_eq!(cursor, (4, 3));
@@ -3718,7 +3697,7 @@ mod tests {
 
         // Search Replace asks with the note open, and the text it asks about
         // is reverse video there.
-        keys(&mut app, "esc c-q a enter x enter");
+        keys(&mut app, "esc c-q a m i d enter x enter");
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         let asks = "═ Replace (Y/N/A/Q)?   ═";
         assert!(rows[0].contains(asks), "{}", rows[0]);
@@ -3764,7 +3743,7 @@ mod tests {
         // With Notes NO the notes are left out.
         keys(
             &mut app,
-            "esc c-q o down down enter esc c-pgup c-q f m i d enter",
+            "esc c-q o down down enter esc c-pgup f10 m i d f3",
         );
         let Drawn { cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
@@ -4460,8 +4439,7 @@ mod tests {
         assert!(whens.iter().all(stamped), "{whens:?}");
         let Drawn { rows, cursor, bar } = draw(&mut app, 100, 8);
         assert!(
-            rows[0]
-                .starts_with("═ Taken away by a save, 1 of 4: enter brings back, esc goes back ═"),
+            rows[0].starts_with(&format!("═ Taken away by a save, 1 of 4: {LOST_KEYS} ═")),
             "{}",
             rows[0]
         );
@@ -4505,9 +4483,8 @@ mod tests {
         assert_eq!(short.rows[1..], rows[3..5]);
         assert_eq!(short.cursor, (2, 2));
         keys(&mut app, "pgup pgup");
-        // c-q f asks for a text and goes to the next row that has it, in a
-        // headline of the row or in a note; c-l goes to the one after.
-        keys(&mut app, "c-q f c l o");
+        // Arg accepts text to find in a row, including its headlines and notes.
+        keys(&mut app, "f10 c l o");
         let asking = draw(&mut app, 100, 8);
         assert!(
             asking.rows[0].starts_with("═ Find: clo   ═"),
@@ -4517,16 +4494,24 @@ mod tests {
         assert_eq!(asking.cursor, (11, 0));
         keys(&mut app, "bksp bksp L enter");
         assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
-        keys(&mut app, "c-l");
+        keys(&mut app, "f3");
         assert_eq!(app.message, "Search string not found");
         assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
+        keys(&mut app, "up kp-center d e e p f4");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
+        keys(&mut app, "f3");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 3);
+        keys(&mut app, "f4");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
         // The first row has "deepest" in a headline below, the second "lose"
         // in its old note.
-        keys(&mut app, "pgup c-q f d e e p e s t enter");
+        keys(&mut app, "pgup f10 d e e p e s t enter");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
-        keys(&mut app, "c-q f l o s e enter");
+        keys(&mut app, "f10 l o s e f3");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
-        keys(&mut app, "c-q f esc c-q x");
+        keys(&mut app, "f4");
+        assert_eq!(app.message, "Search string not found");
+        keys(&mut app, "f10 esc c-q x");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
         // esc closes the list, and nothing has changed.
         keys(&mut app, "esc");
@@ -4859,10 +4844,10 @@ mod tests {
         keys(&mut app, "a-bksp");
 
         // A paste into a search field leaves the query as part of the search.
-        keys(&mut app, "c-q f");
+        keys(&mut app, "f10");
         app.paste("https://a.example/x?a=1");
         assert!(app.query_review.is_none());
-        assert!(draw(&mut app, 80, 6).rows[0].contains("Find: https://a.example/x?a=1"));
+        assert!(draw(&mut app, 80, 6).rows[0].contains("Arg: https://a.example/x?a=1"));
     }
 
     /// `c-c` hands the text of the cursor's headline, or the open note, to the
@@ -4931,9 +4916,9 @@ mod tests {
         assert_eq!(app.ed.urls(), ["https://a.example/x"]);
         // Into the box that asks for a text to find.
         hold("mid\n");
-        keys(&mut app, "c-q f c-v");
+        keys(&mut app, "f10 c-v");
         let Drawn { rows, .. } = draw(&mut app, 64, 6);
-        assert!(rows[0].contains("═ Find: mid   ═"), "{}", rows[0]);
+        assert!(rows[0].contains("═ Arg: mid   ═"), "{}", rows[0]);
         keys(&mut app, "esc");
         // Nothing to paste, and why.
         hold(" \n");

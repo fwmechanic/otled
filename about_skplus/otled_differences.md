@@ -174,9 +174,9 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   went with it and whether notes did, and the headline it was under.
 - A row whose text the outline has again is drawn paler.
 - `up` and `down` choose, `pgup` and `pgdn` go a window's rows, `esc` closes
-  the list. `c-q f` asks for a text and goes to the first row from the
-  chosen one on that has it, in a headline of the row or in one of its
-  notes, as the Search Options say; `c-l` goes to the next one.
+  the list. Arg asks for literal text. `f3` or `f4` finds a row with that
+  text in a headline or note, as the Search Options say. Press either
+  key again to find another match in that direction.
 - `enter` brings the chosen row back: the headline as it was, with those
   below it and their notes. It only adds: nothing in the outline is changed
   or removed, and nothing is saved until a save.
@@ -314,7 +314,7 @@ are the ones that GrandView 2.0 had for it:
 - Every command then has these headlines for the whole outline: the keys
   that move, the outline's start and end, new headlines, promote and
   demote, the block commands, the time and date at the outline's end.
-  *Search Find* and *Search Replace* look in them alone.
+  Find and *Search Replace* look in them alone.
 - A headline that is made beside the hoisted one, on its level, shows with
   it, and is beside it afterwards.
 - `a-]` leaves the hoist: the outline is whole again, with the cursor on
@@ -462,12 +462,18 @@ word at the cursor. A single Arg searches literally. Press Arg twice for
 a regular expression. Repeating `f3` or `f4` keeps the term and its matching
 mode. These keys apply the search options to headlines and notes.
 
-*Search Find*, *Search Again* and *Search Replace* look through the outline
-in the same order as SKPlus. They also look in the notes. *Search Replace*
-asks at each place through the end of the outline and offers two more
-answers. The Search Options menu has six rows.
+This replaces SKPlus's *Search Find* (`c-q f`) and *Search Again* (`c-l`).
+The SKPlus recordings that use either command are kept for reference.
+They show SKPlus matching partial words at the end of a headline with
+*Whole Words Only* (`search-whole-end`, `search-whole-v`), skipping the
+cursor when a new Find follows a match (`search-find-other-text`), and
+tracking the previous position differently for Find and Again
+(`search-previous-find`, `search-previous`, `search-previous-again-not-found`).
 
-- The three commands look in the notes too, unless the Search Option *Notes*
+*Search Replace* (`c-q a`) keeps its own pair of texts and asks at each
+match through the end of the outline. The Search Options menu has six rows.
+
+- Find and *Search Replace* look in the notes too, unless *Notes*
   says NO. SKPlus's look in the text of headlines only, and its Notepad has
   search commands of its own inside a note, which are not copied (nor
   recorded): here one search goes through both.
@@ -475,15 +481,11 @@ answers. The Search Options menu has six rows.
     headline. A place does not run over the end of a note's line.
   - A place in a note is shown by opening the note's window with the cursor
     on the place. `esc` closes the window as always, and the next search
-    then goes on in that note from where its cursor was, not from the
-    cursor in the headline's text, which comes before the note. That holds
+    then goes on in that note from where its cursor was. That holds
     until another key is pressed in the outline; the keys of the search
     itself, and of the Search Options, are not such keys.
-  - Inside a note's window `c-q f`, `c-q a` and `c-l` are the outline's
-    commands (and `c-q o` its Search Options): they start at the note's
-    cursor, go through the rest of the note, and then on through the
-    headlines after it. *Search Replace* starts there too, whatever *Global
-    Search* says.
+  - Inside a note's window `f3`, `f4` and `c-q a` start at the note's
+    cursor. That's also true for *Search Replace* with *Global Search* on.
   - *Search Replace* asks about a place in a note with the note's window
     open and the text it asks about in reverse video, with the same answers
     as in a headline.
@@ -495,7 +497,8 @@ answers. The Search Options menu has six rows.
     65535 bytes".
   - A replacement in a note is a change that the note's undo takes back
     (`a-bksp`), one replacement at a time, also when the note's window was
-    closed while it was made. One in a headline cannot be taken back.
+    closed while it was made. The outline's undo takes back a replacement
+    in a headline.
   - The other options hold for notes as for headlines: capitals and whole
     words. The note of a headline that does not show is searched only with
     *Open Headlines* YES, and with *Marked Headlines* only the notes of the
@@ -517,8 +520,8 @@ answers. The Search Options menu has six rows.
   said only when it found no place at all. SKPlus says that whenever it
   finds fewer places than *Number of Times* says, unless it went through the
   whole outline and found some.
-- What SKPlus does with those three rows is in the recordings, and they
-  replay: the test sets the options as SKPlus is installed and takes the
+- The recordings show what SKPlus does with those three rows. For cases
+  that replay, the test sets the options as SKPlus is installed and takes the
   recorded keys of SKPlus's menu itself (`SkplusMenu` in `src/outline.rs`).
   otled's own menu cannot ask for any of it. That goes for these, which
   were copied as they looked wrong, and are out of reach now:
@@ -530,10 +533,9 @@ answers. The Search Options menu has six rows.
     leaves the cursor where the search started, and not behind the last
     replacement (`replace-all`, `replace-local-exact`).
 
-- The text to find is asked for on the status line, after "Find:", and the
-  two texts of *Search Replace* after "Search for:" and then "Replace
-  with:". The keys are SKPlus's: characters, `bksp`, `enter`, `esc`. The
-  outline stays as it is below.
+- Text typed with Arg appears on the status line after "Arg:" or "Regex:".
+  The two texts of *Search Replace* appear after "Search for:" and then
+  "Replace with:". The outline stays as it is below.
 - A text offered from last time is drawn as the bar is, because the first
   character typed takes its place; SKPlus's field does not tell the two
   apart. Of a text longer than the window's room its end shows.
@@ -571,7 +573,7 @@ answers. The Search Options menu has six rows.
   that did not ask, the rows under its box "Search string not found" still
   show the old text until the box is gone (`replace-all-local`,
   `replace-all-local-box-gone`).
-- The search prompts treat `?` as a literal question mark. SKPlus treats it
+- Literal find and *Search Replace* treat `?` as a question mark. SKPlus treats it
   as a single-character wildcard (`search-wildcard`, `search-wildcard-space`,
   `replace-wildcard`). Use `.` in an Arg Arg regular expression to match one
   character.
@@ -937,10 +939,9 @@ words themselves, so SKPlus reads and writes such a file as any other.
   away), the status line
   holds only the dot and what the list is, with its keys: the file's name
   (or the note's headline) says nothing about a list, and is left out.
-- What SKPlus says in a box over the window's corner ("Cannot demote here",
-  "Search string not found", its questions before it deletes hidden
-  headlines and before it replaces) is on the status line, with the cursor
-  after it. As in SKPlus, the next key only takes a "Cannot" message away.
+- SKPlus's refusals and its questions before it deletes hidden headlines
+  or replaces text are on the status line. Directional find reports a
+  missed match there and leaves the cursor in the text.
   "Replace (Y/N)?" has no N behind it; `enter` is a No all the same.
 - SKPlus's boxes "Find" and "Search and Replace" and its menu "Search
   Options" are not boxes over the window; see "Searching".
@@ -1050,18 +1051,8 @@ Not what the handbook says:
 
 Looks like a mistake:
 
-- With *Whole Words Only*, a place that ends where the headline's text ends
-  counts whatever is right before it: "pple" is found at the end of
-  "pineapple and apple" (`search-whole-end`, `search-whole-v`).
-- A search that starts where the last *Search Find* found its text starts
-  one character further on, also when it searches for something else, and
-  so misses a match right at the cursor (`search-find-other-text`).
-- *Search Find* leaves the previous position as it was, where every other
-  key that goes to another headline sets it. *Search Again* sets it, and
-  does so when it finds nothing: `c-q p` then stays on the cursor's
-  headline (`search-previous-find`, `search-previous`,
-  `search-previous-again-not-found`). After a *Search Replace* the previous
-  position is as it was (`replace-global-previous`).
+- *Search Replace* leaves the previous position as it was
+  (`replace-global-previous`).
 - *Block Mark Line* does not count as a change of the outline: no dot comes
   on, and `esc` leaves without saving the marks it set. *Block Mark Start* and
   *End* do count (`block-line`, `block-line-after-start-saved`).

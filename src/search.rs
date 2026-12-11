@@ -11,8 +11,7 @@ use regex_lite::{Error as RegexError, Regex, RegexBuilder};
 pub struct Options {
     /// "Helen" finds "HELEN" and "helen" too.
     pub ignore_case: bool,
-    /// *Search Replace* starts at the outline's first headline, not at the
-    /// cursor. *Search Find* does not look at it.
+    /// *Search Replace* starts at the first headline when the outline is in view.
     pub global: bool,
     /// The notes are searched too: after a headline's text its note, line by
     /// line. SKPlus has no such option, and searches headlines only.

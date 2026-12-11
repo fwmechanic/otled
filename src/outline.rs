@@ -209,8 +209,6 @@ pub enum Portion {
 /// keys go to it; `esc` closes it and nothing has happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
-    /// *Search Find*: the text to find.
-    Find(Field),
     /// *Search Replace*: the text to find, and then (`with`) what to put in
     /// its place.
     Replace { text: Field, with: Option<Field> },
@@ -227,20 +225,11 @@ pub enum Prompt {
 #[derive(Debug, Clone, Default)]
 struct Search {
     options: search::Options,
-    /// The text of the last *Search Find* or *Search Replace*, which both
-    /// offer again, and the replacement of the last *Search Replace*.
-    text: Vec<u8>,
+    /// The two texts offered again by *Search Replace*.
+    replace_text: Vec<u8>,
     with: Vec<u8>,
     /// The last find term, independent of Search Replace.
     last_find: Option<FindTerm>,
-    /// What *Search Again* repeats: a replace, or a find; nothing before the
-    /// first search.
-    again: Option<bool>,
-    /// Where the last *Search Find* found its text. A search that starts
-    /// right there starts one character on, or it would find the same place
-    /// again; from anywhere else a search takes a match at its start. A
-    /// search that finds nothing forgets it.
-    found: Option<Place>,
     /// The open note's window was opened by a search, or a search put its
     /// cursor where it is.
     in_note: bool,
@@ -540,10 +529,8 @@ pub const KEYS: &[KeyGroup] = &[
         commands: &[
             ("F3", "Find forward"),
             ("F4", "Find backward"),
-            ("c-q f", "Search Find"),
             ("c-q a", "Search Replace"),
             ("c-q o", "Search Options"),
-            ("c-l", "Search Again"),
         ],
     },
     KeyGroup {
@@ -818,10 +805,8 @@ enum Command {
     BlockCopy,
     BlockTransfer,
     BlockDelete,
-    SearchFind,
     SearchReplace,
     SearchOptions,
-    SearchAgain,
 }
 
 impl Command {
@@ -854,7 +839,6 @@ impl Command {
                 | Demote
                 | MoveUp
                 | MoveDown
-                | SearchAgain
         )
     }
 }
@@ -1114,10 +1098,9 @@ pub struct Editor {
     /// After a load it does not: the headlines that are marked in the file are
     /// marked, but not drawn so until a command shows the block.
     block_shown: bool,
-    /// Searching: the options, the last texts, where the last one was found.
+    /// Search options, saved find and replace terms, and note continuation.
     search: Search,
-    /// The box of *Search Find* or *Search Replace*, or the Search Options
-    /// menu, while it is open: the keys go to it.
+    /// The *Search Replace*, *Search Options*, or export prompt.
     prompt: Option<Prompt>,
     /// A *Search Replace* that asks before it replaces (`Notice::Replace`).
     replacing: Option<Replacing>,
@@ -1443,7 +1426,7 @@ impl Editor {
             .at
             .note
             .filter(|_| self.notice == Some(Notice::Replace))?;
-        note.window_cells(line, run.at.at..run.at.at + self.search.text.len())
+        note.window_cells(line, run.at.at..run.at.at + self.search.replace_text.len())
     }
 
     /// The Search Options as they stand.
@@ -1491,8 +1474,7 @@ impl Editor {
             Some(self.argument_literal())
         } else if let Some(prompt) = self.prompt.as_mut() {
             Some(match prompt {
-                Prompt::Find(field)
-                | Prompt::Replace {
+                Prompt::Replace {
                     text: field,
                     with: None,
                 }
@@ -2070,7 +2052,7 @@ impl Editor {
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
                 let from = start + run.at.at;
-                let asked = in_window(from)..in_window(from + self.search.text.len());
+                let asked = in_window(from)..in_window(from + self.search.replace_text.len());
                 Some(asked).filter(|asked| !asked.is_empty())
             }
             _ => None,
@@ -3011,10 +2993,6 @@ impl Editor {
         self.top = inside(self.top).unwrap_or(0);
         self.previous = self.previous.and_then(inside);
         self.after_box = self.after_box.and_then(inside);
-        self.search.found = self.search.found.and_then(|found| {
-            let head = inside(found.head)?;
-            Some(Place { head, ..found })
-        });
         if self.lines.is_empty() {
             self.col = 0;
             return;
@@ -3039,9 +3017,6 @@ impl Editor {
         self.top = at(self.top);
         self.previous = self.previous.map(at);
         self.after_box = self.after_box.map(at);
-        if let Some(found) = self.search.found.as_mut() {
-            found.head = at(found.head);
-        }
         let Outside { gaps, parts, .. } = out;
         self.lines = put_around(&parts, gaps, std::mem::take(&mut self.lines));
         self.col = self.text_col(self.cur) + in_text;
@@ -3372,11 +3347,11 @@ impl Editor {
     }
 
     fn do_key(&mut self, key: Key) -> Outcome {
-        // Where a search goes on after a note's window closed holds through
-        // the keys of that search: a prefix, a box, the Search Options.
+        // Keep the note's continuation while entering a search or changing
+        // Search Options.
         let held = self.note.is_some() || self.prompt.is_some();
         let outcome = self.take_key(key);
-        if !held && self.prefix.is_none() && self.prompt.is_none() {
+        if !held && self.prefix.is_none() && self.prompt.is_none() && self.argument.is_none() {
             self.search.resume = None;
         }
         outcome
@@ -3464,7 +3439,6 @@ impl Editor {
             Base::F(9) | Base::Keypad('*') if none => Note,
             Base::F(7) if none => MarkStart,
             Base::F(8) if none => MarkEnd,
-            Base::Char('l') if ctrl => SearchAgain,
             Base::F(2) if none => return Outcome::Save,
             Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
@@ -3536,7 +3510,6 @@ impl Editor {
             (Base::Char('k'), 'c') => Command::BlockCopy,
             (Base::Char('k'), 'v') => Command::BlockTransfer,
             (Base::Char('k'), 'y') => Command::BlockDelete,
-            (Base::Char('q'), 'f') => Command::SearchFind,
             (Base::Char('q'), 'a') => Command::SearchReplace,
             (Base::Char('q'), 'o') => Command::SearchOptions,
             (Base::Char('q'), 't') => return Outcome::Date,
@@ -3577,14 +3550,10 @@ impl Editor {
         }
         // Without headlines there is nothing to move over, open, close or
         // change. The boxes of the search commands open all the same.
-        let asks = matches!(
-            command,
-            Command::SearchFind | Command::SearchReplace | Command::SearchOptions
-        );
+        let asks = matches!(command, Command::SearchReplace | Command::SearchOptions);
         if self.lines.is_empty() && !asks {
             return Outcome::Done;
         }
-        let mut outcome = Outcome::Done;
         if command.sets_previous() {
             self.previous = Some(self.cur);
         }
@@ -3642,22 +3611,14 @@ impl Editor {
             Command::BlockCopy => self.block_copy(),
             Command::BlockTransfer => self.block_transfer(),
             Command::BlockDelete => self.block_delete(),
-            Command::SearchFind => {
-                self.prompt = Some(Prompt::Find(Field::offer(&self.search.text)));
-            }
             Command::SearchReplace => {
-                let text = Field::offer(&self.search.text);
+                let text = Field::offer(&self.search.replace_text);
                 self.prompt = Some(Prompt::Replace { text, with: None });
             }
             Command::SearchOptions => self.prompt = Some(Prompt::Options { row: 0 }),
-            Command::SearchAgain => match self.search.again {
-                Some(true) => outcome = self.replace(),
-                Some(false) => self.find(),
-                None => {}
-            },
         }
         self.keep_last_column_clear();
-        outcome
+        Outcome::Done
     }
 
     // ---- searching ----
@@ -3673,17 +3634,6 @@ impl Editor {
             return Outcome::Done; // closed, and nothing has happened
         }
         let outcome = match &mut prompt {
-            Prompt::Find(field) if enter => {
-                // Without a text there is nothing to find, or to repeat.
-                if !field.text.is_empty() {
-                    self.search.text = std::mem::take(&mut field.text);
-                    self.search.last_find = Some(FindTerm::Literal(self.search.text.clone()));
-                    self.search.again = Some(false);
-                    self.find();
-                    self.keep_last_column_clear();
-                }
-                return Outcome::Done;
-            }
             Prompt::Replace { text, with: None } if enter => {
                 if text.text.is_empty() {
                     return Outcome::Done;
@@ -3697,9 +3647,8 @@ impl Editor {
                 text,
                 with: Some(with),
             } if enter => {
-                self.search.text = std::mem::take(&mut text.text);
+                self.search.replace_text = std::mem::take(&mut text.text);
                 self.search.with = std::mem::take(&mut with.text);
-                self.search.again = Some(true);
                 let outcome = self.replace();
                 self.keep_last_column_clear();
                 return outcome;
@@ -3711,8 +3660,7 @@ impl Editor {
                 }
                 return Outcome::Write(name.text.iter().map(|&b| screen_char(b)).collect());
             }
-            Prompt::Find(field)
-            | Prompt::Replace {
+            Prompt::Replace {
                 text: field,
                 with: None,
             }
@@ -3753,9 +3701,9 @@ impl Editor {
     /// *Open Headlines* is on, and only the marked block's with *Marked
     /// Headlines*. With *Notes*, a headline's note comes after its text, line
     /// by line; a place does not run over a line's end.
-    fn find_from(&self, from: Place) -> Option<Place> {
+    fn find_replacement_from(&self, from: Place) -> Option<Place> {
         self.find_in(from, Direction::Forward, |line, at| {
-            search::find(line, &self.search.text, at, &self.search.options)
+            search::find(line, &self.search.replace_text, at, &self.search.options)
         })
     }
 
@@ -3842,27 +3790,6 @@ impl Editor {
         }
     }
 
-    /// Where a search starts: at the cursor, or one character on if the last
-    /// *Search Find* found its text right there. After the window of a note
-    /// that a search had opened was closed, it goes on in that note, where
-    /// its cursor was (`Search::resume`).
-    fn search_start(&self) -> Place {
-        let cursor = self.cursor_place();
-        if self.search.found == Some(cursor) {
-            return cursor.next();
-        }
-        let at = self
-            .search
-            .resume
-            .filter(|_| self.note.is_none())
-            .unwrap_or(cursor);
-        if self.search.found == Some(at) {
-            at.next()
-        } else {
-            at
-        }
-    }
-
     /// The cursor goes to a place. A headline that does not show is opened up
     /// to, and the window follows as it does for *Go to Previous Position*.
     /// For a place in a note, the note's window opens with the cursor on the
@@ -3886,22 +3813,7 @@ impl Editor {
         self.search.in_note = true;
     }
 
-    /// *Search Find*, and *Search Again* after it: the cursor goes to the next
-    /// place where the text is, or SKPlus says that there is none.
-    fn find(&mut self) {
-        if self.lines.is_empty() {
-            return;
-        }
-        let from = self.search_start();
-        self.search.resume = None;
-        self.search.found = self.find_from(from);
-        match self.search.found {
-            Some(at) => self.land(at),
-            None => self.notice = Some(NOT_FOUND),
-        }
-    }
-
-    /// *Search Replace*, and *Search Again* after it. With *Global Search* the
+    /// *Search Replace*. With *Global Search* the
     /// cursor goes to the outline's first headline, and the search starts
     /// there; but not from inside a note's window, where it starts at the
     /// cursor.
@@ -3914,8 +3826,12 @@ impl Editor {
             self.search.resume = None;
             self.land(Place::text(0, 0));
         }
-        let from = self.search_start();
-        self.search.resume = None;
+        let from = self
+            .search
+            .resume
+            .take()
+            .filter(|_| self.note.is_none())
+            .unwrap_or_else(|| self.cursor_place());
         self.replacing = Some(Replacing {
             left: self.search.options.times,
             found: false,
@@ -3944,7 +3860,7 @@ impl Editor {
                 }
                 break;
             }
-            let Some(at) = self.find_from(run.from) else {
+            let Some(at) = self.find_replacement_from(run.from) else {
                 // No more: the cursor stays where it is. Here that is the
                 // command's end, and only a search that found no place at
                 // all says so. SKPlus, short of its *Number of Times*, says
@@ -4004,7 +3920,7 @@ impl Editor {
             };
             places += 1;
             self.land(behind);
-            next = self.find_from(behind);
+            next = self.find_replacement_from(behind);
         }
         replaced(places)
     }
@@ -4016,7 +3932,7 @@ impl Editor {
     /// any change, the headline does not end in a space. A replacement in a
     /// note is a change that the note's undo takes back.
     fn replace_at(&mut self, at: Place) -> Result<Place, Outcome> {
-        let (found, with) = (self.search.text.len(), self.search.with.clone());
+        let (found, with) = (self.search.replace_text.len(), self.search.with.clone());
         let behind = Place {
             at: at.at + with.len(),
             ..at
@@ -4413,30 +4329,11 @@ impl Editor {
             Step::Forward => self.go_forward(),
             Step::Date => Outcome::Date,
             // The outline's search, from the note's cursor on.
-            Step::Find => {
-                self.prompt = Some(Prompt::Find(Field::offer(&self.search.text)));
-                Outcome::Done
-            }
             Step::Replace if self.read_only => Outcome::ReadOnly,
             Step::Replace => {
-                let text = Field::offer(&self.search.text);
+                let text = Field::offer(&self.search.replace_text);
                 self.prompt = Some(Prompt::Replace { text, with: None });
                 Outcome::Done
-            }
-            Step::Again => {
-                let outcome = match self.search.again {
-                    Some(true) => self.replace(),
-                    Some(false) => {
-                        self.find();
-                        Outcome::Done
-                    }
-                    None => Outcome::Done,
-                };
-                // The place can be in a headline's text, anywhere in it: the
-                // window goes sideways to it as after the same key in the
-                // outline.
-                self.keep_last_column_clear();
-                outcome
             }
             Step::Options => {
                 self.prompt = Some(Prompt::Options { row: 0 });
@@ -5648,6 +5545,23 @@ mod tests {
         false
     }
 
+    /// Recordings that use the retired Search Find or Search Again shortcut.
+    const RETIRED_SEARCH_CASES: usize = 92;
+
+    fn presses_retired_search(keys: &str) -> bool {
+        let mut first = None;
+        for token in keys.lines() {
+            match first.take() {
+                Some("c-q") if matches!(token, "f" | "c-f") => return true,
+                Some(_) => {}
+                None if token == "c-l" => return true,
+                None if matches!(token, "c-k" | "c-q") => first = Some(token),
+                None => {}
+            }
+        }
+        false
+    }
+
     /// Replay one recorded case; say what differs from SKPlus, if anything. Each
     /// difference starts with what it is in, then a colon: `key`, `window` (the
     /// outline's or a note's), `box`, `file`, `line and level` (for a note `line
@@ -6119,10 +6033,10 @@ mod tests {
         assert!(ed.note().is_some());
     }
 
-    /// The boxes of Search Find and Search Replace as the program sees them:
+    /// The text fields of Arg and Search Replace as the program sees them:
     /// the text offered again, typing and `bksp` in it, a paste, `esc`.
     #[test]
-    fn the_search_boxes_take_a_text() {
+    fn search_fields_take_text() {
         let mut ed = Editor::new();
         keys(
             &mut ed,
@@ -6130,8 +6044,7 @@ mod tests {
         );
         keys(&mut ed, "c-pgup");
         let field = |ed: &Editor| match ed.prompt() {
-            Some(Prompt::Find(field))
-            | Some(Prompt::Replace {
+            Some(Prompt::Replace {
                 text: field,
                 with: None,
             }) => String::from_utf8(field.text.clone()).unwrap(),
@@ -6142,45 +6055,29 @@ mod tests {
             }
             other => format!("{other:?}"),
         };
-        assert_eq!(keys(&mut ed, "c-q f"), [Outcome::Prefix, Outcome::Done]);
-        assert_eq!(field(&ed), "");
-        // Keys that are commands elsewhere do nothing here; what no file can
-        // hold is refused.
-        keys(&mut ed, "text:tw down f2 c-y text:x bksp text:o");
-        assert_eq!(field(&ed), "two");
+        let argument = |ed: &Editor| ed.argument_field().unwrap().text.clone();
+        keys(&mut ed, "f10 text:tw down f2 c-y text:x bksp text:o");
+        assert_eq!(argument(&ed), b"two");
         assert_eq!(
             ed.key(Key::new(Base::Char('€'), false, false, false)),
             Outcome::NoSuchChar('€')
         );
-        assert_eq!(field(&ed), "two");
-        keys(&mut ed, "enter");
-        assert!(ed.prompt().is_none());
+        assert_eq!(argument(&ed), b"two");
+        keys(&mut ed, "f3");
+        assert!(!ed.argument_active());
         assert_eq!((ed.line_and_level(), ed.pos()), (Some((2, 1)), 0));
-        // The text is offered again: a character takes its place, `bksp`
-        // only its last character.
-        keys(&mut ed, "c-q f");
-        assert_eq!(field(&ed), "two");
-        keys(&mut ed, "bksp");
-        assert_eq!(field(&ed), "tw");
-        keys(&mut ed, "esc c-q f");
-        assert_eq!(field(&ed), "two");
-        keys(&mut ed, "text:o");
-        assert_eq!(field(&ed), "o");
-        // A paste goes into the box: the first line that has any text. One
-        // that cannot go in leaves the box as it was.
+
+        // A paste appends the first nonempty line. Esc keeps the saved search.
+        keys(&mut ed, "f10 text:o");
         assert_eq!(ed.paste("\n  one \nmore"), Ok(Pasted::Nothing));
-        assert_eq!(field(&ed), "o  one");
+        assert_eq!(argument(&ed), b"o  one");
         assert_eq!(ed.paste("caf€"), Err(NotPasted::NoSuchChar('€')));
-        assert_eq!(field(&ed), "o  one");
-        keys(&mut ed, "esc c-q f");
-        ed.paste("one").unwrap();
-        assert_eq!(field(&ed), "one");
-        // `esc` closes the box, and Search Again still finds the last text.
-        keys(&mut ed, "esc c-l");
+        assert_eq!(argument(&ed), b"o  one");
+        keys(&mut ed, "esc f3");
         assert_eq!((ed.line_and_level(), ed.pos()), (Some((3, 1)), 4));
 
         // Search Replace asks for two texts, and offers both again.
-        keys(&mut ed, "c-pgup c-q a");
+        keys(&mut ed, "c-pgup c-q a text:two");
         assert_eq!(field(&ed), "two");
         keys(&mut ed, "enter");
         assert_eq!(field(&ed), "with:");
@@ -6201,17 +6098,33 @@ mod tests {
         let mut ed = Editor::new();
         keys(&mut ed, "text:x c-q a enter");
         assert!(ed.prompt().is_none());
-        keys(&mut ed, "c-q f enter c-l");
-        assert!(ed.prompt().is_none() && ed.notice().is_none());
-        // In an outline without headlines the boxes open, and take a paste;
-        // there is nothing to find, and nothing is said.
         let mut ed = editor("show-empty");
-        keys(&mut ed, "c-q f");
+        keys(&mut ed, "c-q a");
         ed.paste("x").unwrap();
         assert_eq!(field(&ed), "x");
-        keys(&mut ed, "enter c-l c-q a enter text:y enter c-l");
+        keys(&mut ed, "enter text:y enter");
         assert!(ed.prompt().is_none() && ed.notice().is_none());
         assert!(ed.headlines().is_empty() && !ed.changed());
+    }
+
+    #[test]
+    fn retired_find_keys_are_unassigned_in_headlines_and_notes() {
+        let mut ed = noted_apples();
+        for open_note in [false, true] {
+            if open_note {
+                keys(&mut ed, "f9");
+            }
+            let before = ed.to_otl();
+            for (keys_to_send, key) in [("c-q f", "f"), ("c-q c-f", "c-f"), ("c-l", "c-l")] {
+                assert_eq!(
+                    keys(&mut ed, keys_to_send).last(),
+                    Some(&Outcome::Unknown(Key::parse(key).unwrap()))
+                );
+                assert!(ed.prompt().is_none() && ed.notice().is_none());
+                assert_eq!(ed.note().is_some(), open_note);
+                assert_eq!(ed.to_otl(), before);
+            }
+        }
     }
 
     /// The Search Options: SKPlus's menu, its rows turned over with `enter`.
@@ -6500,59 +6413,42 @@ mod tests {
         String::from_utf8(ed.headlines()[i].note.clone().unwrap_or_default()).unwrap()
     }
 
-    /// *Search Find* looks in the notes too, which SKPlus's does not: after a
-    /// headline's text comes its note, line by line, and then the next
-    /// headline. A place in a note is shown in the note's window.
+    /// Find visits the note after its headline, then moves to the next headline.
     #[test]
     fn a_search_goes_through_the_notes() {
         let mut ed = noted_apples();
-        keys(&mut ed, "c-q f text:apple enter");
+        keys(&mut ed, "end f10 text:apple f4");
         assert_eq!(place(&ed), (0, None, 0));
-        // On from the text into the note, and on inside the open note.
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (0, Some(0), 4));
         assert_eq!(ed.note().map(Note::line_and_col), Some((1, 5)));
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (0, Some(2), 16));
-        // From the note on through the outline: its window closes.
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (2, None, 5));
-        assert_eq!(keys(&mut ed, "c-l"), [Outcome::Done]);
-        assert_eq!(ed.notice(), Some(NOT_FOUND));
+        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
         assert!(!ed.changed());
-        // `esc` closes the note, and the search goes on from the place in it,
-        // not from the headline's text, which is before the note.
-        keys(&mut ed, "x c-pgup c-l c-l");
-        assert_eq!(place(&ed), (0, Some(0), 4));
-        keys(&mut ed, "esc");
-        assert_eq!(place(&ed), (0, None, 0));
-        keys(&mut ed, "c-l");
+
+        keys(&mut ed, "c-pgup f3 esc f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
-        // So does a search for another text, and one after the Search Options.
-        keys(&mut ed, "esc c-q o esc c-q f text:fruit enter");
-        assert_eq!(ed.notice(), Some(NOT_FOUND));
-        keys(&mut ed, "x c-pgup c-q f text:apple enter c-l esc");
-        keys(&mut ed, "c-q f text:fruit enter");
+        let outcomes = keys(&mut ed, "esc f10 text:fruit f3");
+        assert_eq!(outcomes.last(), Some(&Outcome::NoMatch));
+        keys(&mut ed, "c-pgup f10 text:apple f3 esc f10 text:fruit f3");
         assert_eq!(place(&ed), (0, Some(1), 3));
-        // Where the note's cursor was when the window closed, if it was moved.
-        keys(&mut ed, "c-pgup esc c-q f text:apple enter");
+        keys(&mut ed, "esc f10 text:apple f4");
         assert_eq!(place(&ed), (0, Some(0), 4));
-        keys(&mut ed, "down down home esc c-l");
+        keys(&mut ed, "esc c-pgup f3 down down home esc f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
-        // Another key in between, and the search starts at the cursor again.
-        keys(&mut ed, "esc down up c-l");
-        assert_eq!(place(&ed), (0, None, 0));
-        // A note opened by hand is no place to go on from.
-        keys(&mut ed, "f9 down down esc c-l");
+        keys(&mut ed, "esc down up f3");
         assert_eq!(place(&ed), (0, Some(0), 4));
-        // Inside an open note the search starts at the cursor.
-        keys(&mut ed, "esc down down f9 esc up up f9 down c-q f enter");
+        keys(&mut ed, "esc f9 down down esc f3");
+        assert_eq!(place(&ed), (0, Some(0), 4));
+        keys(&mut ed, "down home f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
-        // A place does not run over a line's end.
-        keys(&mut ed, "esc c-pgup c-q f text:apple space text:no enter");
-        assert_eq!(ed.notice(), Some(NOT_FOUND));
+        let outcomes = keys(&mut ed, "esc c-pgup f10 text:apple space text:no f3");
+        assert_eq!(outcomes.last(), Some(&Outcome::NoMatch));
     }
 
     /// The Search Options hold for notes as for headlines, and *Notes* NO
@@ -6560,10 +6456,7 @@ mod tests {
     #[test]
     fn the_options_of_a_search_in_notes() {
         let mut ed = noted_apples();
-        keys(
-            &mut ed,
-            "c-q o down down enter esc c-q f text:apple enter c-l",
-        );
+        keys(&mut ed, "c-q o down down enter esc f10 text:apple f3");
         assert!(!ed.search_options().notes);
         assert_eq!(place(&ed), (2, None, 5));
         // The Search Options open from inside a note too, and give it back.
@@ -6578,14 +6471,14 @@ mod tests {
         ed.lines[0].note = Some(b"pineapple, Apple\r\nan apple".to_vec());
         keys(
             &mut ed,
-            "down c-q o enter esc c-pgup right c-q f text:apple enter",
+            "down c-q o enter esc c-pgup right f10 text:apple f3",
         );
         assert_eq!(place(&ed), (0, Some(0), 4));
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (0, Some(1), 3));
         keys(
             &mut ed,
-            "esc c-pgup right c-q o enter down down down enter esc c-l",
+            "esc c-pgup right c-q o enter down down down enter esc f3",
         );
         assert_eq!(place(&ed), (0, Some(0), 11));
         // The note of a headline that does not show is searched with Open
@@ -6594,16 +6487,13 @@ mod tests {
         keys(&mut ed, "down down tab up kp- up right");
         assert_eq!(ed.window().len(), 2);
         ed.lines[2].note = Some(b"an apple under pear".to_vec());
-        keys(&mut ed, "c-q f text:apple enter c-l c-l");
+        keys(&mut ed, "f10 text:apple f3 f3 f3");
         assert_eq!(place(&ed), (0, Some(2), 16));
-        assert_eq!(keys(&mut ed, "c-l"), [Outcome::Done]);
-        assert_eq!(ed.notice(), Some(NOT_FOUND));
-        // (A search that found nothing takes the place at the cursor again.)
-        keys(&mut ed, "x esc c-q o down down down down enter esc c-l");
-        assert_eq!(place(&ed), (0, Some(2), 16));
-        keys(&mut ed, "c-l");
+        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
+        // Enable hidden headlines and continue from the note's last match.
+        keys(&mut ed, "esc c-q o down down down down enter esc f3");
         assert_eq!(place(&ed), (2, None, 5));
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert_eq!(place(&ed), (2, Some(0), 3));
         assert_eq!(ed.window().len(), 3);
         // With Marked Headlines only the block's notes are.
@@ -6612,7 +6502,7 @@ mod tests {
         ed.lines[2].note = Some(b"an apple of the block".to_vec());
         keys(
             &mut ed,
-            "c-q o down down down down down enter esc c-q f text:apple enter c-l",
+            "c-q o down down down down down enter esc f10 text:apple f3 f3",
         );
         assert_eq!(place(&ed), (2, Some(0), 3));
     }
@@ -6733,14 +6623,14 @@ mod tests {
         assert_eq!(keys(&mut ed, "n"), [Outcome::Replaced(1)]);
         assert!(ed.notice().is_none());
         assert_eq!(place(&ed), (2, None, 5));
-        // *Search Again* in a note starts at the note's cursor too. After a
+        // Another replacement in a note starts at the note's cursor. After a
         // Q it asks about the same place again, as in the outline.
-        keys(&mut ed, "c-pgup f9 down down c-l");
+        keys(&mut ed, "c-pgup f9 down down c-q a enter enter");
         assert_eq!(ed.note_asked(), Some((2, 14..19)));
-        keys(&mut ed, "q c-l");
+        keys(&mut ed, "q c-q a enter enter");
         assert_eq!(ed.note_asked(), Some((2, 14..19)));
         // From the outline it starts at the first headline, as SKPlus's does.
-        keys(&mut ed, "q esc c-l");
+        keys(&mut ed, "q esc c-q a enter enter");
         assert_eq!((place(&ed), ed.note_asked()), ((0, None, 0), None));
         assert!(ed.window()[0].asked.is_some());
     }
@@ -6784,7 +6674,7 @@ mod tests {
         assert_eq!(outcomes.last(), Some(&Outcome::ReplaceNoteFull));
         assert_eq!(note_text(&ed, 1), note);
         assert_eq!(
-            keys(&mut ed, "c-l y").last(),
+            keys(&mut ed, "c-q a enter enter y").last(),
             Some(&Outcome::ReplaceNoteFull)
         );
         keys(&mut ed, "c-q a enter text:12345678901234567890 enter");
@@ -6852,7 +6742,10 @@ mod tests {
         assert!(ed.notice().is_none());
         assert_eq!((ed.cur, ed.pos()), (1, 7));
         // All answered No: nothing to say. No place at all: SKPlus's words.
-        assert_eq!(keys(&mut ed, "c-l n n").last(), Some(&Outcome::Done));
+        assert_eq!(
+            keys(&mut ed, "c-q a text:kiwi enter enter n n").last(),
+            Some(&Outcome::Done)
+        );
         assert!(ed.notice().is_none());
         keys(&mut ed, "c-q a text:quince enter enter");
         assert_eq!(ed.notice(), Some(NOT_FOUND));
@@ -7048,9 +6941,9 @@ mod tests {
         assert_eq!(keys(&mut ed, "c-v"), [Paste]);
         assert_eq!(keys(&mut ed, "f9 c-v esc"), [Done, Paste, Done]);
         // A box that asks for a text stays open for what is pasted.
-        assert_eq!(keys(&mut ed, "c-q f x c-v"), [Prefix, Done, Done, Paste]);
+        assert_eq!(keys(&mut ed, "f10 x c-v"), [Done, Done, Paste]);
         ed.paste("mid\n").unwrap();
-        assert!(matches!(ed.prompt(), Some(Prompt::Find(field)) if field.text == b"xmid"));
+        assert_eq!(ed.argument_field().unwrap().text, b"xmid");
         // The Search Options take no paste.
         assert_eq!(keys(&mut ed, "esc c-q o c-v"), [Done, Prefix, Done, Done]);
         assert_eq!(ed.paste("mid"), Ok(Pasted::Nothing));
@@ -7128,13 +7021,13 @@ mod tests {
     fn no_keys_break_the_outline() {
         const KEYS: [&str; 90] = [
             "a-r", "a-f", "a-x", "a-left", "a-right", "a-[", "a-[", "a-]", "[", "[", "l", "c-q",
-            "f", "o", "c-l", "c-l", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8",
-            "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left",
-            "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter",
-            "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down",
-            "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-",
-            "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end",
-            "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t", "u",
+            "f", "o", "f3", "f4", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k",
+            "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right",
+            "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y",
+            "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del",
+            "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space",
+            "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z",
+            "c-q", "p", "p", "c-d", "t", "u",
         ];
         let mut seed: u32 = 1988;
         // How often a key found a headline hoisted, and an undo left a hoist.
@@ -8061,13 +7954,13 @@ mod tests {
 
     #[test]
     fn switching_between_notes_starts_a_new_outline_undo_step() {
-        for switch in ["c-q z", "c-l"] {
+        for switch in ["c-q z", "f3"] {
             let mut lines = dotted(&["A", "B"]).lines;
             for h in &mut lines {
                 h.note = Some(b"cat".to_vec());
             }
             let mut ed = Editor::with(lines);
-            keys(&mut ed, "c-q f text:cat enter home text:x end");
+            keys(&mut ed, "f10 text:cat f3 home text:x end");
             keys(&mut ed, switch);
             assert_eq!((ed.cur, ed.note.is_some()), (1, true), "{switch}");
             keys(&mut ed, "home text:y esc a-bksp");
@@ -8713,14 +8606,14 @@ mod tests {
         assert_eq!(ed.pos(), 8);
         assert_eq!(ed.text(), b"one one two two");
         assert!(ed.notice().is_none());
-        assert_eq!(ed.search.again, Some(true));
+        assert_eq!(ed.search.replace_text, b"one");
     }
 
     #[test]
     fn directional_find_resumes_at_the_exact_cursor_after_closing_a_note() {
         let mut ed = Editor::new();
         ed.paste("x heading").unwrap();
-        keys(&mut ed, "f9 text:xx esc end c-q f x enter");
+        keys(&mut ed, "f9 text:xx esc end f10 x f3");
         assert_eq!(ed.note().unwrap().place(), (0, 0));
         keys(&mut ed, "esc f3");
         assert_eq!(ed.note().unwrap().place(), (0, 1));
@@ -8974,16 +8867,11 @@ mod tests {
         // replacement that the headline has no room for is not made.
         ("replace-too-long", &["file", "cursor"]),
         ("replace-too-long-full", &["file", "changed", "cursor"]),
-        // SKPlus uses ? as a wildcard. Here these commands take it literally.
+        // SKPlus uses ? as a wildcard. Search Replace here takes it literally.
         (
             "replace-wildcard",
             &["box", "file", "rows", "changed", "cursor"],
         ),
-        (
-            "search-wildcard",
-            &["file", "line and level", "rows", "bar", "cursor"],
-        ),
-        ("search-wildcard-space", &["box", "cursor"]),
         // SKPlus's question of Search Replace takes no A and no Q: it stands.
         // Here A replaces at this place and at all after it, and Q ends the
         // command (`the_replace_question_takes_a_and_q_and_tells_its_place`).
@@ -9082,7 +8970,6 @@ mod tests {
         ("wide-end-home", &["rows", "cursor"]),
         ("wide-end-up-home", &["rows", "cursor"]),
         ("wide-end-file-start", &["rows", "cursor"]),
-        ("search-wide-next-headline", &["rows", "cursor"]),
         // Without a previous position, c-q p stops SKPlus: it takes no more keys,
         // f2 included, so these cases have the file as it was given. Here the
         // key does nothing.
@@ -9104,7 +8991,6 @@ mod tests {
         ("block-copy-not-shown", &["file"]),
         ("block-transfer-not-shown", &["file"]),
         ("block-delete-not-shown", &["file"]),
-        ("search-marked-not-shown", &["file"]),
         // In a marked headline's family, SKPlus leaves out the marked headlines
         // that come after an unmarked one with marked ones under it. A copy
         // lacks them, and a transfer loses them. otled takes them along.
@@ -9234,7 +9120,7 @@ mod tests {
         assert_eq!(ed.pos(), MAX_TEXT_CHARS - (ed.text_col(1) - ed.text_col(0)));
     }
 
-    /// A search that is repeated from inside a note's window (`c-l`) and
+    /// A search that is repeated from inside a note's window (`f3`) and
     /// finds its place in a headline's text takes the outline's window
     /// sideways to it, as the same key does in the outline.
     #[test]
@@ -9249,14 +9135,14 @@ mod tests {
             "space text:five space text:six enter text:zed enter text:zed",
         );
         ed.set_size(5, 14);
-        // The first "zed" found, which is what `c-l` then repeats.
-        keys(&mut ed, "c-pgup c-q f text:zed enter");
+        // The first "zed" found, which is what `f3` then repeats.
+        keys(&mut ed, "c-pgup f10 text:zed f3");
         assert_eq!((ed.cur, ed.left), (1, 0));
         // A note on the long headline, opened from the end of its text,
         // where the window is far to the right.
         keys(&mut ed, "up end f9 text:n");
         assert!(ed.note.is_some() && ed.left > 0, "left {}", ed.left);
-        keys(&mut ed, "c-l");
+        keys(&mut ed, "f3");
         assert!(ed.note.is_none());
         assert_eq!((ed.cur, ed.pos(), ed.left), (1, 0, 0));
         sound(&ed).unwrap();
@@ -9317,14 +9203,13 @@ mod tests {
         keys(&mut ed, "down down c-k [");
         assert_eq!((in_sight(&ed)[0].as_str(), ed.cur), ("a1", 0));
         // A search looks in the parts alone: "C" is in none of them.
+        assert_eq!(keys(&mut ed, "f10 text:b f3").last(), Some(&Outcome::Done));
+        assert_eq!(ed.cur, 1);
         assert_eq!(
-            keys(&mut ed, "c-q f text:b enter").last(),
-            Some(&Outcome::Done)
+            keys(&mut ed, "f10 text:C f3").last(),
+            Some(&Outcome::NoMatch)
         );
         assert_eq!(ed.cur, 1);
-        keys(&mut ed, "c-q f text:C enter");
-        assert_eq!(ed.cur, 1);
-        assert_eq!(ed.notice, Some(Notice::Cannot("Search string not found")));
 
         // The window is where it was when `a-]` leaves.
         let mut ed = to_hoist();
@@ -9934,9 +9819,11 @@ mod tests {
         assert_eq!(ed.cur, 0);
         keys(&mut ed, "c-pgdn");
         assert_eq!(in_sight(&ed)[ed.cur], "..deep");
-        keys(&mut ed, "c-pgup c-q f text:a enter");
-        assert_eq!(ed.notice(), Some(NOT_FOUND));
-        keys(&mut ed, "esc c-q f text:deep enter");
+        assert_eq!(
+            keys(&mut ed, "c-pgup f10 text:a f3").last(),
+            Some(&Outcome::NoMatch)
+        );
+        keys(&mut ed, "f10 text:deep f3");
         assert_eq!((ed.notice(), ed.cur), (None, 3));
 
         // What is typed and made is in the outline, and a headline made
@@ -10301,6 +10188,7 @@ mod tests {
         assert!(!dirs.is_empty());
         let mut failed = Vec::new();
         let (mut typing_mode, mut skplus_undo) = (Vec::new(), Vec::new());
+        let mut retired_search = Vec::new();
         for dir in &dirs {
             let name = dir.file_name().unwrap().to_string_lossy().to_string();
             let keys = fs::read_to_string(dir.join("keys.txt")).expect("keys.txt");
@@ -10312,7 +10200,11 @@ mod tests {
             if undo {
                 skplus_undo.push(name.clone());
             }
-            if mode || undo {
+            let retired = presses_retired_search(&keys);
+            if retired {
+                retired_search.push(name.clone());
+            }
+            if mode || undo || retired {
                 continue;
             }
             let wrong = std::panic::catch_unwind(|| replay(dir))
@@ -10332,11 +10224,17 @@ mod tests {
             let left_out = typing_mode
                 .iter()
                 .chain(&skplus_undo)
+                .chain(&retired_search)
                 .any(|case| case == name);
             assert!(!left_out, "{name}: not replayed, so nothing differs");
         }
         assert_eq!(typing_mode.len(), TYPING_MODE_CASES, "{typing_mode:?}");
         assert_eq!(skplus_undo.len(), SKPLUS_UNDO_CASES, "{skplus_undo:?}");
+        assert_eq!(
+            retired_search.len(),
+            RETIRED_SEARCH_CASES,
+            "{retired_search:?}"
+        );
         assert!(
             failed.is_empty(),
             "{} of {} cases differ from SKPlus:\n{}",

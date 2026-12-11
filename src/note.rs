@@ -66,12 +66,9 @@ pub(crate) enum Step {
     Forward,
     /// `c-d` or `c-q t`: type the time and date at the cursor.
     Date,
-    /// `c-q f`, `c-q a` and `c-l`: the outline's *Search Find*, *Search
-    /// Replace* and *Search Again*, which start at the note's cursor; and
-    /// `c-q o`, its *Search Options*.
-    Find,
+    /// `c-q a`: the outline's *Search Replace*, which starts at the note's
+    /// cursor; and `c-q o`, its *Search Options*.
     Replace,
-    Again,
     Options,
     /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
     NothingToUndo,
@@ -135,12 +132,10 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Searching",
         commands: &[
-            ("c-q f", "Search Find"),
-            ("c-q a", "Search Replace"),
-            ("c-l", "Search Again"),
-            ("c-q o", "Search Options"),
             ("F3", "Find forward"),
             ("F4", "Find backward"),
+            ("c-q a", "Search Replace"),
+            ("c-q o", "Search Options"),
         ],
     },
     KeyGroup {
@@ -463,7 +458,6 @@ impl Note {
                     (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
                     (Base::Char('q'), 't') => return Step::Date,
-                    (Base::Char('q'), 'f') => return Step::Find,
                     (Base::Char('q'), 'a') => return Step::Replace,
                     (Base::Char('q'), 'o') => return Step::Options,
                     (Base::Char('q'), 'w') => return Step::PreviousNote,
@@ -516,11 +510,6 @@ impl Note {
                 Base::Char('u') if alt => return Step::Url,
                 Base::Left if alt => return Step::Back,
                 Base::Right if alt => return Step::Forward,
-                // SKPlus's Notepad has a search of its own; here the outline's
-                // goes through the notes.
-                Base::Char('l') if ctrl => return Step::Again,
-                // Nor these two. Its *Delete Undo Line* (`c-q l`), which puts
-                // the cursor's line back, is not here: this undo does more.
                 Base::Backspace if (alt || alt_shift) && read_only => return Step::ReadOnly,
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),
