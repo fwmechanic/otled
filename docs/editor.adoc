@@ -85,8 +85,8 @@ releases the lock when the writer exits, even after a crash.
 == Find and replace
 
 * `f3` finds forward and `f4` finds backward. With Arg, they search for
-  the typed text, a single-line selection, or the word at the cursor if
-  neither was given. Press Arg twice to search with a regular expression,
+  typed text or a single-line selection. An empty Arg uses the whole word
+  at the cursor. Press Arg twice to search with a regular expression,
   such as `^todo` or `a.`. Press either find key again to reuse the last
   term and its matching mode. A single Arg searches literally. In regex
   mode, Whole Words Only treats ASCII letters, digits, and `_` as word

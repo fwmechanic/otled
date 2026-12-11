@@ -457,10 +457,10 @@ the window shows the outline's own headlines, not copies.
 
 `f3` and `f4` find forward and backward from the cursor. They use the
 last find term or the argument given with `kp-center` or `f10`. An
-argument can be typed, selected with the arrow keys, or taken from the
-word at the cursor. A single Arg searches literally. Press Arg twice for
-a regular expression. Repeating `f3` or `f4` keeps the term and its matching
-mode. These keys apply the search options to headlines and notes.
+argument can be typed or selected with the arrow keys. An empty Arg uses
+the whole word at the cursor. A single Arg searches literally. Press Arg
+twice for a regular expression. Repeating `f3` or `f4` keeps the term and
+its matching mode. These keys apply the search options to headlines and notes.
 
 This replaces SKPlus's *Search Find* (`c-q f`) and *Search Again* (`c-l`).
 The SKPlus recordings that use either command are kept for reference.
