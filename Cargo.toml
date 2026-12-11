@@ -6,7 +6,7 @@ edition = "2021"
 default-run = "otl"
 
 [dependencies]
-crossterm = "0.29"
+crossterm = "=0.29.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # For the color of an underline; ratatui brings it in anyway. (ratatui's own
 # feature of that name would put every other backend into Cargo.lock.)
@@ -18,6 +18,10 @@ time = { version = "0.3", default-features = false, features = ["local-offset"] 
 rustix = { version = "1", features = ["event", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[patch.crates-io]
+# Keep this checkout and Ratatui on the same decoder for keypad center.
+crossterm = { git = "https://github.com/fwmechanic/crossterm", rev = "8e935c6fd551a0d6caec378ecd11b37eb1eec14a" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -76,8 +76,7 @@ dependencies = [
 [[package]]
 name = "crossterm"
 version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
+source = "git+https://github.com/fwmechanic/crossterm?rev=8e935c6fd551a0d6caec378ecd11b37eb1eec14a#8e935c6fd551a0d6caec378ecd11b37eb1eec14a"
 dependencies = [
  "bitflags",
  "crossterm_winapi",

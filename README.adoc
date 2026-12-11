@@ -34,8 +34,9 @@ See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
 [#build--dev]
 == Building and running
 
-From the repository root, build with a current stable Rust toolchain.
-Then open an existing outline or name a new one.
+From the repository root, build with a current stable Rust toolchain and Git.
+Cargo fetches the pinned https://github.com/fwmechanic/crossterm/tree/otled-keypad-center[Crossterm fork]
+for keypad-center input. Then open an existing outline or name a new one.
 
 [source,sh]
 ----
