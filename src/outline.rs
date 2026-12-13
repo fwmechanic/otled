@@ -1831,36 +1831,39 @@ impl Editor {
         }
     }
 
-    /// A pasted URL goes to the end of the note of the cursor's headline, on a
-    /// line of its own, or on several if it is longer than a line (`url::cut`).
-    /// For the answer Y to the question the program asks when a URL is pasted
-    /// on a headline; not while a note's window is open.
-    pub fn paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
+    /// Append a link-only paste to the note as one edit. Leave the headline
+    /// alone, even with a selection or an unexpanded date word at the cursor.
+    pub fn paste_url(&mut self, text: &str) -> Result<Pasted, NotPasted> {
         if self.read_only {
             return Err(NotPasted::ReadOnly);
         }
-        self.step(|ed| ed.do_paste_url(url))
-    }
-
-    /// Insert into a note leaves the headline alone, even at a date word.
-    pub fn insert_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
-        if self.read_only {
-            return Err(NotPasted::ReadOnly);
-        }
-        let result = self.one_step(|ed| ed.do_paste_url(url));
-        if matches!(result, Ok(Pasted::InNote { .. })) {
-            // Insert with a selection can choose the note instead of replacing text.
-            self.argument = None;
-        }
-        result
-    }
-
-    fn do_paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
         if self.notice.is_some() || self.note.is_some() || self.lines.is_empty() {
             return Ok(Pasted::Nothing);
         }
+        // An address that fills its line would swallow the next link.
+        let mut separate = self.lines[self.cur]
+            .note
+            .as_deref()
+            .is_some_and(url::needs_separator);
+        let mut lines = Vec::new();
+        for address in text.split_whitespace() {
+            if separate {
+                lines.push(Vec::new());
+            }
+            lines.extend(url::cut(&line_bytes(address, 0)?));
+            separate = lines
+                .last()
+                .is_some_and(|line| line.len() == MAX_LINE_CHARS);
+        }
+        if lines.is_empty() {
+            return Ok(Pasted::Nothing);
+        }
         self.prefix = None;
-        self.paste_into_note(&url::cut(&line_bytes(url, 0)?), None, false)
+        let result = self.one_step(|ed| ed.paste_into_note(&lines, None, false));
+        if matches!(result, Ok(Pasted::InNote { .. })) {
+            self.argument = None;
+        }
+        result
     }
 
     /// The URLs in the open note, or else in the note of the cursor's headline.
@@ -6977,6 +6980,18 @@ mod tests {
         assert!(ed.urls().is_empty());
     }
 
+    #[test]
+    fn pasted_links_stay_separate_after_a_full_url_line() {
+        let mut ed = Editor::new();
+        let full = format!("https://{}", "x".repeat(MAX_LINE_CHARS - 8));
+        let other = "https://other.example";
+        ed.paste_url(&full).unwrap();
+        ed.paste_url(&format!("{full} {other}")).unwrap();
+        assert_eq!(ed.urls(), [full.as_str(), full.as_str(), other]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.urls(), [full]);
+    }
+
     /// A URL sent to the note goes to its end on a line of its own; one longer
     /// than a line is cut into lines, there and wherever else a paste takes it
     /// to a note.
@@ -8980,14 +8995,14 @@ mod tests {
         let url = "https://a.example";
         ed.import_clipboard(url).unwrap();
         assert_eq!(keys(&mut ed, "ins"), [Outcome::ReviewPaste(url.into())]);
-        ed.insert_url(url).unwrap();
+        ed.paste_url(url).unwrap();
         assert_eq!(ed.text(), b"@wed");
         assert_eq!(ed.urls(), [url]);
         keys(&mut ed, "a-bksp");
         assert!(ed.lines[0].note.is_none());
         ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
         let before = ed.to_otl();
-        assert!(ed.insert_url(url).is_err());
+        assert!(ed.paste_url(url).is_err());
         assert_eq!(ed.to_otl(), before);
         assert_eq!(ed.text(), b"@wed");
     }

@@ -45,8 +45,6 @@ enum Asking {
     Abandon,
     /// The file is no longer what otled read or wrote.
     Overwrite(AfterSave),
-    /// Y puts a standalone URL into the headline's note. N pastes it as text.
-    UrlIntoNote,
     /// `a-u` on a WikiWord that no headline begins with (`App::wiki_word`):
     /// Y makes the headline, at the outline's end.
     MakeHeadline,
@@ -866,8 +864,6 @@ pub struct App {
     /// bring one back; and how many rows the list had when it was last drawn.
     lost: Option<LostList>,
     lost_page: usize,
-    /// A URL pasted on a headline, while `Asking::UrlIntoNote` is open.
-    pasted_url: Option<(String, usize, PasteSource)>,
     query_review: Option<QueryReview>,
     /// The WikiWord that has no headline, while `Asking::MakeHeadline` is open.
     wiki_word: Option<String>,
@@ -949,7 +945,6 @@ impl App {
             filters: None,
             lost: None,
             lost_page: 1,
-            pasted_url: None,
             query_review: None,
             wiki_word: None,
             // No test ever reaches the desktop: each gives its own opener and
@@ -1017,7 +1012,7 @@ impl App {
     }
 
     /// Terminal paste, or Ctrl+V in a text prompt. A list or question
-    /// ignores a paste. On a headline, ask where a pasted URL should go.
+    /// ignores a paste. A link-only paste on a headline goes to its note.
     fn paste(&mut self, text: &str) {
         self.begin_paste(text, PasteSource::Terminal);
     }
@@ -1064,22 +1059,40 @@ impl App {
         } else {
             text
         };
-        let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
-        if on_headline
+        self.ed.set_clock(Clock::of((self.now)()));
+        let into_note = self.ed.note().is_none()
+            && self.ed.current().is_some()
             && self.ed.prompt().is_none()
             && (source != PasteSource::Terminal || !self.ed.argument_active())
-            && is_url(text.trim())
-        {
-            let url = if source == PasteSource::Terminal {
-                text.trim()
+            && url::only_urls(text);
+        let went_in = if let (PasteSource::Session(strip), false) = (&source, into_note) {
+            let outcome = self.ed.insert_reviewed(text, strip);
+            let inserted = matches!(outcome, Outcome::PastedText | Outcome::NoteBeyondSkplus);
+            self.respond(outcome);
+            inserted
+        } else {
+            let pasted = if into_note {
+                self.ed.paste_url(text)
             } else {
-                text
+                self.ed.paste(text)
             };
-            self.pasted_url = Some((url.to_owned(), stripped, source));
-            self.asking = Some(Asking::UrlIntoNote);
-            return;
+            let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
+            let single = into_note && is_url(text.trim());
+            self.say_pasted(pasted, single.then(|| text.trim()));
+            inserted
+        };
+        if stripped > 0 && went_in {
+            let removed = if stripped == 1 {
+                "1 character".to_owned()
+            } else {
+                format!("{stripped} characters")
+            };
+            if self.message.is_empty() {
+                self.say(format!("Pasted with {removed} removed from URLs"));
+            } else {
+                self.message += &format!(". Removed {removed} from URLs");
+            }
         }
-        self.apply_paste(text, false, stripped, source);
     }
 
     fn query_review_key(&mut self, key: Key) {
@@ -1121,37 +1134,6 @@ impl App {
                 .expect("paste under review")
                 .finish();
             self.place_paste(&text, stripped, source);
-        }
-    }
-
-    fn apply_paste(&mut self, text: &str, into_note: bool, stripped: usize, source: PasteSource) {
-        self.ed.set_clock(Clock::of((self.now)()));
-        let went_in = if let (PasteSource::Session(strip), false) = (&source, into_note) {
-            let outcome = self.ed.insert_reviewed(text, strip);
-            let inserted = matches!(outcome, Outcome::PastedText | Outcome::NoteBeyondSkplus);
-            self.respond(outcome);
-            inserted
-        } else {
-            let pasted = match (source, into_note) {
-                (PasteSource::Session(_), true) => self.ed.insert_url(text.trim()),
-                (PasteSource::Terminal, true) => self.ed.paste_url(text.trim()),
-                (_, false) => self.ed.paste(text),
-            };
-            let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
-            self.say_pasted(pasted, into_note.then(|| kind(text.trim())));
-            inserted
-        };
-        if stripped > 0 && went_in {
-            let removed = if stripped == 1 {
-                "1 character".to_owned()
-            } else {
-                format!("{stripped} characters")
-            };
-            if self.message.is_empty() {
-                self.say(format!("Pasted with {removed} removed from URLs"));
-            } else {
-                self.message += &format!(". Removed {removed} from URLs");
-            }
         }
     }
 
@@ -1226,18 +1208,12 @@ impl App {
                 let word = self.wiki_word.as_deref().unwrap_or_default();
                 format!("No headline begins with {word}. Make one? (Y/N)")
             }
-            Asking::UrlIntoNote => {
-                let url = self.pasted_url.as_ref().map_or("", |(url, ..)| url.trim());
-                let kind = kind(url);
-                let kind = kind[..1].to_uppercase() + &kind[1..];
-                format!("{kind}: into the note? (Y/N)")
-            }
         }
     }
 
     /// What became of a paste, on the status line, and how many of its
     /// characters were made plain on the way. `url`: it was a URL sent to the
-    /// note, and what such a one is called.
+    /// note, for reporting its kind and length.
     fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
         let plain = std::mem::take(&mut self.made_plain);
         let went_in = !matches!(pasted, Ok(Pasted::Nothing) | Err(_));
@@ -1290,11 +1266,16 @@ impl App {
                 too_long,
                 beyond_skplus,
             }) => {
-                let cut = n;
                 let n = lines(n);
                 let what = match (url, headline, too_long) {
-                    (Some(url), ..) if cut == 1 => format!("Pasted the {url} into the note"),
-                    (Some(url), ..) => format!("Pasted the {url} into the note, cut into {n}"),
+                    (Some(url), ..) => {
+                        let mut message = format!("Pasted the {} into the note", kind(url));
+                        let count = url.chars().count().div_ceil(MAX_LINE_CHARS);
+                        if count > 1 {
+                            message += &format!(", cut into {count} lines");
+                        }
+                        message
+                    }
                     (None, true, _) => format!("Pasted: the headline, and {n} into its note"),
                     (None, false, true) => {
                         format!("Too long for the headline: pasted {n} into its note")
@@ -1429,11 +1410,6 @@ impl App {
                     let word = self.wiki_word.take().unwrap_or_default();
                     self.ed.make_headline(&word);
                     self.say(format!("Made the headline {word}, at the outline's end"));
-                }
-                (Asking::UrlIntoNote, _) => {
-                    if let Some((url, stripped, source)) = self.pasted_url.take() {
-                        self.apply_paste(&url, yes, stripped, source);
-                    }
                 }
                 (_, false) => {}
             }
@@ -3593,14 +3569,10 @@ mod tests {
             "Not pasted: an .OTL file cannot hold the character \u{20ac}"
         );
         assert!(app.refused && app.ed.headlines()[0] == before);
-        // An address needs no tool: pasted alone on a headline, it asks where
-        // it is to go, as any address.
+        // Standalone addresses are encoded before being appended to the note.
         app.paste("https://ex.org/\u{160}");
-        assert_eq!(
-            app.pasted_url.as_ref().map(|(url, ..)| url.as_str()),
-            Some("https://ex.org/%C5%A0")
-        );
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+        assert_eq!(app.ed.urls().last().unwrap(), "https://ex.org/%C5%A0");
+        assert!(app.asking.is_none());
     }
 
     /// The tool that is asked is `iconv`: here is what it answers for a
@@ -4939,58 +4911,73 @@ mod tests {
         assert_eq!(opened.borrow().last().unwrap(), "file://server/share/x");
     }
 
-    /// A URL pasted on a headline can go into its note: otled asks.
     #[test]
-    fn a_pasted_url_asks_where_it_goes() {
+    fn link_only_pastes_go_straight_to_the_note() {
         let (mut app, _scratch) = app("url-paste");
         app.paste("https://a.example/x\n");
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
-        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
-        assert_eq!(
-            rows[0],
-            "═ T.OTL ═ URL: into the note? (Y/N)   ══════════════════════════"
-        );
-        assert_eq!(cursor.1, 0);
-        // Nothing has gone anywhere yet, and no other key answers.
-        keys(&mut app, "x down");
-        assert!(app.asking.is_some() && !app.ed.changed());
-        // Y: to the note's end, on a line of its own.
-        keys(&mut app, "y");
-        assert!(app.asking.is_none());
+        assert!(app.asking.is_none() && app.query_review.is_none());
         assert_eq!(app.message, "Pasted the URL into the note");
         assert_eq!(app.ed.urls(), ["https://a.example/x"]);
-        assert_eq!(app.ed.headlines()[0].text, b"A top");
         app.paste("http://b.example");
-        keys(&mut app, "Y");
         assert_eq!(app.ed.urls(), ["https://a.example/x", "http://b.example"]);
-        // N and esc: into the headline's text at the cursor, as any line.
-        app.paste("http://c.example");
-        keys(&mut app, "n");
-        assert_eq!(app.ed.headlines()[0].text, b"http://c.exampleA top");
-        app.paste("http://d.example");
-        keys(&mut app, "esc");
-        assert!(app.ed.headlines()[0]
-            .text
-            .starts_with(b"http://c.examplehttp://d.example"));
-        assert_eq!(app.ed.urls().len(), 2);
-        assert_eq!(app.message, "");
-        // One longer than a note's line is cut, and the status line says so.
         let long = format!("https://e.example/{}", "x".repeat(500));
         app.paste(&long);
-        keys(&mut app, "y");
         assert_eq!(
             app.message,
             "Pasted the URL into the note, cut into 3 lines"
         );
         assert_eq!(app.ed.urls()[2], long);
-        // Text around a URL, or two of them, is a paste like any other.
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        // The next key edits the headline, with no destination question.
+        keys(&mut app, "y");
+        assert_eq!(app.ed.current().unwrap().text, b"yA top");
         app.paste("see http://f.example");
-        assert!(app.asking.is_none());
-        // With a note open nothing is asked: it goes in at the cursor.
+        assert_eq!(
+            app.ed.current().unwrap().text,
+            b"ysee http://f.exampleA top"
+        );
         keys(&mut app, "down f9");
         app.paste("http://g.example");
         assert!(app.asking.is_none());
         assert_eq!(app.ed.urls(), ["http://g.example"]);
+    }
+
+    #[test]
+    fn link_lists_append_as_one_edit_even_on_an_empty_headline() {
+        let (mut app, _scratch) = app("url-list");
+        app.ed = Editor::new();
+        for session in [false, true] {
+            let paste = |app: &mut App, text: &str| {
+                if session {
+                    app.ed.import_clipboard(text).unwrap();
+                    keys(app, "ins");
+                } else {
+                    app.paste(text);
+                }
+            };
+            paste(&mut app, "https://a.example https://b.example\n~/file");
+            assert_eq!(
+                app.ed.urls(),
+                ["https://a.example", "https://b.example", "~/file"]
+            );
+            assert_eq!(app.ed.current().unwrap().text, b"");
+            keys(&mut app, "a-bksp");
+            assert!(app.ed.urls().is_empty());
+            let links = "https://one.example/x?a=1#top\nhttps://two.example/?b=2";
+            paste(&mut app, links);
+            keys(&mut app, "s esc");
+            assert!(app.ed.urls().is_empty());
+            paste(&mut app, links);
+            keys(&mut app, "s k");
+            assert!(app.asking.is_none() && app.query_review.is_none());
+            assert_eq!(
+                app.ed.urls(),
+                ["https://one.example/x#top", "https://two.example/?b=2"]
+            );
+            assert_eq!(app.ed.current().unwrap().text, b"");
+            keys(&mut app, "a-bksp");
+            assert!(app.ed.current().unwrap().note.is_none());
+        }
     }
 
     #[test]
@@ -5023,7 +5010,7 @@ mod tests {
         }
         let small = draw(&mut app, 20, 3);
         assert!(small.rows[1].contains("…?view"));
-        keys(&mut app, "s y");
+        keys(&mut app, "s");
         assert_eq!(app.ed.urls(), ["https://example.org/clip/1777#top"]);
     }
 
@@ -5038,21 +5025,20 @@ mod tests {
             shown.rows[1],
             "1/1 shop.example/item/123?tag=abc-20&ref=sr_1_3#details"
         );
-        keys(&mut app, "x s");
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+        keys(&mut app, "x");
         assert!(!app.ed.changed());
-        keys(&mut app, "y");
+        keys(&mut app, "s");
+        assert!(app.asking.is_none());
         assert_eq!(app.ed.urls(), ["https://shop.example/item/123#details"]);
         assert!(app.message.contains("Removed 22 characters"));
 
         app.paste(shop);
-        keys(&mut app, "enter y");
+        keys(&mut app, "enter");
         assert_eq!(app.ed.urls()[1], shop);
         app.paste("https://a.example/x?");
-        keys(&mut app, "s n");
-        assert!(app.ed.headlines()[0]
-            .text
-            .starts_with(b"https://a.example/xA top"));
+        keys(&mut app, "s");
+        assert_eq!(app.ed.urls()[2], "https://a.example/x");
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
         assert!(
             app.message.contains("Removed 1 character")
                 || app.message.contains("1 character removed")
@@ -5063,9 +5049,9 @@ mod tests {
         let shown = draw(&mut app, 58, 6);
         assert!(shown.rows[1].contains("b.example/"));
         assert!(shown.rows[1].contains("?utm_source=x"));
-        keys(&mut app, "s y");
+        keys(&mut app, "s");
         assert!(app.message.contains("cut into 2 lines"));
-        assert_eq!(app.ed.urls()[2], long.split_once('?').unwrap().0);
+        assert_eq!(app.ed.urls()[3], long.split_once('?').unwrap().0);
 
         for whole in [
             "https://c.example/#top?tab=1",
@@ -5074,8 +5060,8 @@ mod tests {
         ] {
             app.paste(whole);
             assert!(app.query_review.is_none());
-            assert_eq!(app.asking, Some(Asking::UrlIntoNote));
-            keys(&mut app, "s y");
+            assert!(app.asking.is_none());
+            assert_eq!(app.ed.urls().last().unwrap(), whole);
         }
         assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
     }
@@ -5144,8 +5130,7 @@ mod tests {
         keys(&mut app, "ins");
         assert!(app.query_review.is_some() && !app.ed.changed());
         keys(&mut app, "s");
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
-        keys(&mut app, "y");
+        assert!(app.asking.is_none());
         assert_eq!(app.ed.urls(), [url.replace("?q=1", "")]);
         assert_eq!(app.ed.current().unwrap().text, b"A top");
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
@@ -5201,14 +5186,12 @@ mod tests {
         let (mut app, _scratch) = app("insert-choice");
         app.ed.import_clipboard("https://a.example").unwrap();
         keys(&mut app, "kp-center right ins");
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
-        keys(&mut app, "y");
+        assert!(app.asking.is_none());
         assert_eq!(app.ed.current().unwrap().text, b"A top");
         assert_eq!(app.ed.urls(), ["https://a.example"]);
         assert!(!app.ed.argument_active());
-        keys(&mut app, "home f10 right ins n");
-        assert_eq!(app.ed.current().unwrap().text, b"https://a.example top");
         keys(&mut app, "a-bksp home");
+        assert!(app.ed.urls().is_empty());
         let text = "https://b.example/?x=1 and https://c.example/?y=1";
         app.ed.import_clipboard(text).unwrap();
         keys(&mut app, "f10 ins");

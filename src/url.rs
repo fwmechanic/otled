@@ -157,6 +157,21 @@ fn address_end(mut text: &[u8]) -> usize {
     text.len()
 }
 
+/// Appending reuses a trailing empty line. If the preceding line ends
+/// in a full-width URL, keep a blank line so the next address stays separate.
+pub(crate) fn needs_separator(note: &[u8]) -> bool {
+    let lines = crate::note::lines_of(note.strip_suffix(b"\r\n").unwrap_or(note));
+    let Some(last) = lines.last().filter(|line| line.len() >= MAX_LINE_CHARS) else {
+        return false;
+    };
+    urls(&lines)
+        .last()
+        .and_then(|url| url.parts.last())
+        .is_some_and(|(row, cols)| {
+            *row + 1 == lines.len() && !last[cols.end..].iter().any(|&b| b <= b' ')
+        })
+}
+
 /// The URLs in a note as the file holds it, its lines ending in CR LF.
 pub fn urls_in_note(note: &[u8]) -> Vec<Url> {
     let lines: Vec<&[u8]> = note
@@ -220,6 +235,11 @@ pub fn is_url(text: &str) -> bool {
     let bytes = text.as_bytes();
     start_at(bytes, 0).is_some_and(|start| bytes.len() > start)
         && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A paste made up entirely of links, with no surrounding prose.
+pub fn only_urls(text: &str) -> bool {
+    !text.trim().is_empty() && text.split_whitespace().all(is_url)
 }
 
 /// Whether a URL is a web address, the kind that has a query string.

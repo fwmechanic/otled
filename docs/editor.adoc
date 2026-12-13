@@ -69,10 +69,12 @@ With Num Lock on, the key types `5`.
 
 * Exporting a selection leaves the session clipboard intact. Importing
   text leaves the document alone. You can do either in a read-only session.
+* When the clipboard contains only links, `ins` and terminal paste append
+  them to the current headline's note, even if headline text is selected.
 * Paste multiline session text into an open note. Each cut or insertion
   is one undo step. While entering an Arg, `ins` inserts one line of session
   text into the argument. Use `a-y` to start an Arg from the desktop.
-* To paste directly, use your terminal's paste shortcut. In the outline,
+* To paste directly, use your terminal's paste shortcut. For ordinary text,
   a single line goes into the headline and multiple lines go into its note.
   In an open note, the text goes at the cursor. In an Arg field, a terminal
   paste inserts the first nonblank line. Terminal paste leaves the session
@@ -182,17 +184,18 @@ releases the lock when the writer switches outlines, exits or crashes.
   WikiWord you type or select. Quote a path containing spaces.
   Relative paths are resolved beside the current outline. These commands
   send local files, including `.OTL` files, to `xdg-open`.
-* Both `ins` and direct terminal paste offer URL choices. After importing
-  with `c-v`, press `ins` to see them. The session clipboard keeps the original.
+* On a headline, pasting just a URL or local path appends it to the
+  headline's note. A list of links separated by spaces or line breaks
+  goes there too, one per line. The headline stays intact. In an open
+  note the paste goes at the cursor. Links in prose stay with the text.
+* This works with `ins` and direct terminal paste. After importing with
+  `c-v`, press `ins` to paste. The session clipboard keeps the original.
 * When a paste into a headline or note includes a web URL with a query,
   the preview shows the query in bold amber, starting at `?`.
   When `NO_COLOR` has a nonempty value, the query is bold and underlined.
   `S` strips the query and `K` or `enter` keeps it. With several queries,
   `A` strips all remaining queries and `N` keeps them. Stripping preserves
-  any `#fragment`.
-* For a single URL or path pasted on a headline, `Y` appends it to the
-  note and leaves the headline intact. `N` or `esc` pastes into the headline.
-  In an open note, the address goes at the cursor.
+  any `#fragment`. Press `esc` during review to cancel the entire paste.
 
 == WikiWords
 

@@ -624,6 +624,8 @@ intact. Arg before `a-y` selects regex for a subsequent find.
 
 Terminal paste goes directly into the document or active field. The
 Search Replace and file name prompts also accept `c-v` to fill the field.
+When pasting only links on a headline, both `ins` and terminal paste
+append them to its note. For other text, terminal paste works as follows.
 
 - A paste of one line goes into the text of the cursor's headline at the
   cursor. A line break at its end does not count, nor do empty lines around
@@ -730,11 +732,10 @@ is an ordinary note.
     computer cannot be looked for and is handed over as it is.
 - Both `ins` and terminal paste offer the following choices. Importing
   with `c-v` waits for insertion, and stripping leaves the clipboard intact.
-- A paste on a headline that is one URL and nothing else asks "URL: into the
-  note? (Y/N)", or "Path: into the note? (Y/N)" for a local path. `Y` puts
-  it at the end of the headline's note, on a line of its own; `N` or `esc`
-  puts it into the headline's text at the cursor, as any pasted line. An
-  open note takes the paste at the cursor.
+- A paste on a headline made up entirely of URLs or local paths goes to
+  the end of the headline's note, one link per line. This leaves the
+  headline intact even if it is empty or has a selection. An open note
+  takes the paste at the cursor. Links in prose stay with the prose.
 - A paste into the outline or a note offers to strip the query from each
   `http://` or `https://` address, including addresses in prose. The preview
   highlights the query in bold amber and leaves any visible fragment
@@ -745,16 +746,15 @@ is an ordinary note.
   the paste while reviewing queries.
 - Stripping removes the `?` and query text and preserves any `#fragment`.
   A `?` inside a fragment, a file URL, or a local path is left alone.
-  Once the queries have been reviewed, a single URL pasted on a headline
-  still gets the destination question. All choices are applied in one
-  paste, so one undo takes them back together.
+  The last answer applies the paste. One undo takes it all back.
 - A URL longer than a line of a note, 248 characters, is pasted all the
   same, where any other word that long is refused: it goes on lines of its
   own, cut after each 248 characters. otled reads it as one again, because
   a URL that fills its line to the last column goes on with the next line,
   up to that line's first space. SKPlus shows the same lines and leaves them
-  as they are. The cost: a URL of exactly 248 characters, followed by a line
-  that starts with text, is read as one with that line's first word.
+  as they are. A URL ending on a full line can run into the first word on
+  the next line. When appending links to a note, otled leaves a blank
+  line in that case to keep consecutive links separate.
 
 ## WikiWords
 
