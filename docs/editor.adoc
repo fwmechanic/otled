@@ -171,10 +171,15 @@ releases the lock when the writer switches outlines, exits or crashes.
   WikiWord you type or select. Quote a path containing spaces.
   Relative paths are resolved beside the current outline. These commands
   send local files, including `.OTL` files, to `xdg-open`.
+* Both `ins` and direct terminal paste offer URL choices. After importing
+  with `c-v`, press `ins` to see them. The session clipboard keeps the original.
 * When a paste into a headline or note includes a web URL with a query,
   `S` strips the query and `K` or `enter` keeps it. With several queries,
   `A` strips all remaining queries and `N` keeps them. Stripping preserves
   any `#fragment`.
+* For a single URL or path pasted on a headline, `Y` appends it to the
+  note and leaves the headline intact. `N` or `esc` pastes into the headline.
+  In an open note, the address goes at the cursor.
 
 == WikiWords
 

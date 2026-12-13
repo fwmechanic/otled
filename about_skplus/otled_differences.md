@@ -727,6 +727,8 @@ is an ordinary note.
     such file" and which. For a `file://` address the file is the path in
     it, its `%20` and the like read as characters; one that names another
     computer cannot be looked for and is handed over as it is.
+- Both `ins` and terminal paste offer the following choices. Importing
+  with `c-v` waits for insertion, and stripping leaves the clipboard intact.
 - A paste on a headline that is one URL and nothing else asks "URL: into the
   note? (Y/N)", or "Path: into the note? (Y/N)" for a local path. `Y` puts
   it at the end of the headline's note, on a line of its own; `N` or `esc`

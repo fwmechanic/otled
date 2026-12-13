@@ -369,6 +369,8 @@ pub enum Outcome {
     ClipText,
     /// Paste into a Search Replace or file name prompt.
     Paste,
+    /// Insert needs the same URL choices as a direct terminal paste.
+    ReviewPaste(String),
     CopiedText,
     CutText,
     NeedSelection,
@@ -1836,6 +1838,19 @@ impl Editor {
             return Err(NotPasted::ReadOnly);
         }
         self.step(|ed| ed.do_paste_url(url))
+    }
+
+    /// Insert into a note leaves the headline alone, even at a date word.
+    pub fn insert_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
+        if self.read_only {
+            return Err(NotPasted::ReadOnly);
+        }
+        let result = self.one_step(|ed| ed.do_paste_url(url));
+        if matches!(result, Ok(Pasted::InNote { .. })) {
+            // Insert with a selection can choose the note instead of replacing text.
+            self.argument = None;
+        }
+        result
     }
 
     fn do_paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
@@ -8892,6 +8907,26 @@ mod tests {
         keys(&mut ed, "f9 text:uniq esc f10 text:uniq f3 esc");
         assert_eq!(keys(&mut ed, "f3 f3"), [Outcome::NoMatch, Outcome::NoMatch]);
         assert!(ed.note.is_none());
+    }
+
+    #[test]
+    fn insert_url_leaves_a_date_word_alone_even_when_the_note_is_full() {
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        keys(&mut ed, "text:@wed");
+        let url = "https://a.example";
+        ed.import_clipboard(url).unwrap();
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::ReviewPaste(url.into())]);
+        ed.insert_url(url).unwrap();
+        assert_eq!(ed.text(), b"@wed");
+        assert_eq!(ed.urls(), [url]);
+        keys(&mut ed, "a-bksp");
+        assert!(ed.lines[0].note.is_none());
+        ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
+        let before = ed.to_otl();
+        assert!(ed.insert_url(url).is_err());
+        assert_eq!(ed.to_otl(), before);
+        assert_eq!(ed.text(), b"@wed");
     }
 
     #[test]

@@ -6,12 +6,20 @@ use super::{
 };
 use crate::format::MAX_TEXT_CHARS;
 use crate::search::{Matcher, RegexTerm};
+use crate::url;
 use std::ops::Range;
 
 pub(super) struct Argument {
     anchor: Option<Place>,
     literal: Option<Field>,
     count: u8,
+}
+
+enum Replacement<'a> {
+    Cut,
+    Clipboard,
+    Reviewed(&'a [Vec<u8>]),
+    LongUrl(Vec<u8>),
 }
 
 impl Editor {
@@ -191,8 +199,8 @@ impl Editor {
                     _ => Outcome::MultilineField,
                 }
             }
-            Base::Insert if plain => self.replace_selection(false),
-            Base::Char('x') if ctrl => self.replace_selection(true),
+            Base::Insert if plain => self.insert_clipboard(),
+            Base::Char('x') if ctrl => self.replace_selection(Replacement::Cut),
             Base::Char('c') if ctrl && !self.argument_active() => {
                 Self::export(&self.text_clipboard)
             }
@@ -297,12 +305,15 @@ impl Editor {
         if lines.is_empty() {
             return Outcome::EmptyClipboard;
         }
-        let text = lines
+        Outcome::Export(Self::clipboard_text(lines))
+    }
+
+    fn clipboard_text(lines: &[Vec<u8>]) -> String {
+        lines
             .iter()
             .map(|line| line.iter().copied().map(screen_char).collect::<String>())
             .collect::<Vec<_>>()
-            .join("\n");
-        Outcome::Export(text)
+            .join("\n")
     }
 
     pub(super) fn argument_literal(&mut self) -> &mut Field {
@@ -527,9 +538,55 @@ impl Editor {
         }
     }
 
-    fn replace_selection(&mut self, cut: bool) -> Outcome {
+    fn insert_clipboard(&mut self) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
+        if self.text_clipboard.is_empty() || self.current().is_none() {
+            return Outcome::EmptyClipboard;
+        }
+        if self.text_clipboard.iter().any(|line| line.contains(&b'/')) {
+            let text = Self::clipboard_text(&self.text_clipboard);
+            if url::is_url(text.trim()) || url::pasted_queries(&text).next().is_some() {
+                return Outcome::ReviewPaste(text);
+            }
+        }
+        self.replace_selection(Replacement::Clipboard)
+    }
+
+    /// Complete Insert after query review. Preserve the selection until the
+    /// edit succeeds, and leave the original session clipboard untouched.
+    pub fn insert_reviewed(&mut self, text: &str, strip: &[Range<usize>]) -> Outcome {
+        let url = text.trim();
+        if self.note.is_some() && url::is_url(url) && url.chars().count() > super::MAX_LINE_CHARS {
+            if let Ok(bytes) = line_bytes(url, 0) {
+                return self.one_step(|ed| ed.replace_selection(Replacement::LongUrl(bytes)));
+            }
+        }
+        if strip.is_empty() {
+            return self.one_step(|ed| ed.replace_selection(Replacement::Clipboard));
+        }
+        // Review uses UTF-8 offsets in clipboard_text. Keep the actual CP437
+        // bytes, including controls that display as spaces, outside the queries.
+        let mut lines = self.text_clipboard.clone();
+        let mut queries = strip.iter().peekable();
+        let mut bytes = 0;
+        for (row, line) in lines.iter_mut().enumerate() {
+            line.retain(|&b| {
+                let at = bytes + row; // one newline per preceding line
+                bytes += screen_char(b).len_utf8();
+                while queries.peek().is_some_and(|q| q.end <= at) {
+                    queries.next();
+                }
+                queries.peek().is_none_or(|q| at < q.start)
+            });
+        }
+        self.one_step(|ed| ed.replace_selection(Replacement::Reviewed(&lines)))
+    }
+
+    fn replace_selection(&mut self, replacement: Replacement<'_>) -> Outcome {
         let selection = self.argument_selection();
-        let removed = if cut {
+        let removed = if matches!(replacement, Replacement::Cut) {
             let Some(range) = selection.clone() else {
                 return Outcome::NeedSelection;
             };
@@ -540,20 +597,24 @@ impl Editor {
         if self.read_only {
             return Outcome::ReadOnly;
         }
-        if (!cut && self.text_clipboard.is_empty()) || self.current().is_none() {
+        if self.current().is_none() || (removed.is_none() && self.text_clipboard.is_empty()) {
             return Outcome::EmptyClipboard;
         }
         let empty = [Vec::new()];
-        let pasted = if cut {
-            &empty[..]
-        } else {
-            &self.text_clipboard[..]
+        let pasted = match &replacement {
+            Replacement::Cut => &empty[..],
+            Replacement::Clipboard => &self.text_clipboard,
+            Replacement::Reviewed(lines) => *lines,
+            Replacement::LongUrl(line) => std::slice::from_ref(line),
         };
         if let Some(note) = &mut self.note {
             let range = selection.and_then(|range| {
                 Some((range.start.note?, range.start.at)..(range.end.note?, range.end.at))
             });
-            let result = note.paste_text(pasted, range);
+            let result = match &replacement {
+                Replacement::LongUrl(line) => note.paste_long_url_over(line, range),
+                _ => note.paste_text(pasted, range),
+            };
             match result {
                 Step::LineFull => return Outcome::NoteLineFull,
                 Step::NoteFull => return Outcome::NoteFull,

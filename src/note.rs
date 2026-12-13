@@ -948,17 +948,30 @@ impl Note {
     /// their own: what is before the cursor on its line stays there, and what is
     /// after it follows on a line of its own.
     pub(crate) fn paste_long_url(&mut self, url: &[u8]) -> Step {
-        let line = &self.lines[self.row];
-        self.col = self.col.min(line.len());
+        self.paste_long_url_over(url, None)
+    }
+
+    pub(crate) fn paste_long_url_over(
+        &mut self,
+        url: &[u8],
+        selected: Option<Range<(usize, usize)>>,
+    ) -> Step {
+        let here = self.place();
+        let range = selected.clone().unwrap_or(here..here);
         let mut lines = Vec::new();
-        if self.col > 0 {
+        if range.start.1 > 0 {
             lines.push(Vec::new());
         }
         lines.extend(url::cut(url));
-        if self.col < line.len() {
+        if range.end.1 < self.lines[range.end.0].len() {
             lines.push(Vec::new());
         }
-        self.paste(&lines)
+        if selected.is_some() {
+            self.paste_text(&lines, selected)
+        } else {
+            self.col = here.1;
+            self.paste(&lines)
+        }
     }
 
     /// The same at the note's end, on a line of its own: after a last line that
