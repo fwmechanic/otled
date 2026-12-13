@@ -185,6 +185,8 @@ releases the lock when the writer switches outlines, exits or crashes.
 * Both `ins` and direct terminal paste offer URL choices. After importing
   with `c-v`, press `ins` to see them. The session clipboard keeps the original.
 * When a paste into a headline or note includes a web URL with a query,
+  the preview shows the query in bold amber, starting at `?`.
+  When `NO_COLOR` has a nonempty value, the query is bold and underlined.
   `S` strips the query and `K` or `enter` keeps it. With several queries,
   `A` strips all remaining queries and `N` keeps them. Stripping preserves
   any `#fragment`.

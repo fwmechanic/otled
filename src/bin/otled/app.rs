@@ -97,10 +97,10 @@ struct QueryReview {
 }
 
 impl QueryReview {
-    fn preview(&self, width: usize) -> String {
+    fn preview(&self, width: usize, query_style: Style) -> Line<'static> {
         let (url, query) = &self.queries[self.next];
         let count = format!("{}/{} ", self.next + 1, self.queries.len());
-        let room = width.saturating_sub(count.len() + 1);
+        let room = width.saturating_sub(count.len());
         let address = &self.text[url.start..query.start];
         let address = address.split_once("://").map_or(address, |(_, host)| host);
         let short = |text: &str, width| {
@@ -113,9 +113,21 @@ impl QueryReview {
             }
             shown
         };
-        let address = short(address, room * 3 / 5);
-        let query = short(&self.text[query.clone()], room - address.chars().count());
-        format!("{count}{address} {query}")
+        // Give a short query's spare columns back to the address. Highlight
+        // the same range that strip removes, leaving any fragment plain.
+        let fragment = &self.text[query.end..url.end];
+        let query = &self.text[query.clone()];
+        let reserved = query.chars().take(room - room * 3 / 5).count();
+        let address = short(address, room - reserved);
+        let remaining = room - address.chars().count();
+        let query = short(query, remaining);
+        let fragment = short(fragment, remaining - query.chars().count());
+        Line::from(vec![
+            Span::raw(count),
+            Span::raw(address),
+            Span::styled(query, query_style),
+            Span::raw(fragment),
+        ])
     }
 
     fn finish(mut self) -> (String, usize, PasteSource) {
@@ -596,6 +608,8 @@ struct Look {
     rule: Style,
     /// A URL in an open note.
     link: Style,
+    /// The part of a pasted URL that S would remove.
+    query: Style,
     /// The text that *Search Replace* asks about, on the cursor's headline,
     /// and in a note, where there is no bar.
     asked: Style,
@@ -681,6 +695,7 @@ impl Look {
             refusal: Style::new().fg(Color::Red),
             rule,
             link: Style::new().add_modifier(Modifier::UNDERLINED),
+            query: Style::new().fg(amber).add_modifier(Modifier::BOLD),
             asked: match colors {
                 Some(_) => reversed,
                 None => Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -881,6 +896,9 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
 
     let session = Session::start(true)?;
     app.look = Look::new(session.colors());
+    if crossterm::style::Colored::ansi_color_disabled() {
+        app.look.query = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
     if let Ok(name) = std::env::var(WIKI_COLOR) {
         match named_color(&name) {
             Some(color) => app.look = app.look.with_wiki_color(color),
@@ -1931,7 +1949,7 @@ impl App {
                 };
                 lines.push(Line::styled(bulk, self.look.title));
             }
-            lines.push(Line::raw(review.preview(width)));
+            lines.push(review.preview(width, self.look.query));
             frame.render_widget(Paragraph::new(lines), area);
             return;
         }
@@ -4976,13 +4994,50 @@ mod tests {
     }
 
     #[test]
+    fn query_preview_colors_only_what_strip_removes() {
+        let (mut app, _scratch) = app("query-preview");
+        app.ed
+            .import_clipboard("https://example.org/clip/1777?view_id=1#top")
+            .unwrap();
+        keys(&mut app, "ins");
+        let prefix = "1/1 example.org/clip/1777";
+        let query = "?view_id=1";
+        let expected = format!("{prefix}{query}#top");
+        for colors in [Some(DARK), Some(LIGHT), None] {
+            app.look = Look::new(colors);
+            let width = expected.len() as u16;
+            let (buffer, _) = cells(&mut app, width, 3);
+            assert_eq!(draw(&mut app, width, 3).rows[1], expected);
+            let amber = app.look.changed.fg.unwrap();
+            let highlighted = where_cells(&buffer, |cell| cell.fg == amber);
+            let start = prefix.len() as u16;
+            assert_eq!(
+                highlighted,
+                (start..start + query.len() as u16)
+                    .map(|x| (x, 1))
+                    .collect::<Vec<_>>()
+            );
+            for at in highlighted {
+                assert!(buffer[at].modifier.contains(Modifier::BOLD));
+            }
+        }
+        let small = draw(&mut app, 20, 3);
+        assert!(small.rows[1].contains("…?view"));
+        keys(&mut app, "s y");
+        assert_eq!(app.ed.urls(), ["https://example.org/clip/1777#top"]);
+    }
+
+    #[test]
     fn a_pasted_url_can_go_in_without_its_query_string() {
         let (mut app, _scratch) = app("url-query");
         let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3#details";
         app.paste(shop);
         let shown = draw(&mut app, 80, 6);
         assert!(shown.rows[0].contains("S strip  K/Enter keep"));
-        assert!(shown.rows[1].contains("shop.example/item/123 ?tag=abc-20"));
+        assert_eq!(
+            shown.rows[1],
+            "1/1 shop.example/item/123?tag=abc-20&ref=sr_1_3#details"
+        );
         keys(&mut app, "x s");
         assert_eq!(app.asking, Some(Asking::UrlIntoNote));
         assert!(!app.ed.changed());

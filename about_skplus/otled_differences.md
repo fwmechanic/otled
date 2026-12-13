@@ -737,8 +737,10 @@ is an ordinary note.
   open note takes the paste at the cursor.
 - A paste into the outline or a note offers to strip the query from each
   `http://` or `https://` address, including addresses in prose. The preview
-  shows the address and query, shortened to fit. `S` strips the current
-  query, and `K` or `enter` keeps it. With several queries, `A` strips
+  highlights the query in bold amber and leaves any visible fragment
+  in the normal text color. With a nonempty `NO_COLOR`, the query is
+  bold and underlined. `S` strips the current query, and `K` or `enter`
+  keeps it. With several queries, `A` strips
   all remaining queries and `N` keeps all remaining queries. `esc` cancels
   the paste while reviewing queries.
 - Stripping removes the `?` and query text and preserves any `#fragment`.
