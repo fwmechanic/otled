@@ -8553,19 +8553,34 @@ mod tests {
     }
 
     #[test]
-    fn arg_end_delete_in_a_note_removes_only_the_selected_suffix() {
+    fn arg_end_delete_in_a_note_trims_exposed_spaces_and_keeps_the_cursor_column() {
         let mut ed = Editor::new();
         keys(&mut ed, "f9");
         ed.paste("one two\nnext").unwrap();
         keys(&mut ed, "c-pgup c-f f10 end del");
-        assert_eq!(note_of(&ed).unwrap(), "one \r\nnext");
-        assert_eq!(ed.note().unwrap().place(), (0, 4));
+        assert_eq!(note_of(&ed).unwrap(), "one\r\nnext");
+        assert_eq!(ed.note().unwrap().line_and_col(), (1, 5));
         assert!(!ed.argument_active());
         // With no suffix, Delete must not join the next line.
         assert_eq!(keys(&mut ed, "f10 end del")[2], Outcome::NeedSelection);
-        assert_eq!(note_of(&ed).unwrap(), "one \r\nnext");
+        assert_eq!(note_of(&ed).unwrap(), "one\r\nnext");
         keys(&mut ed, "esc a-bksp");
         assert_eq!(note_of(&ed).unwrap(), "one two\r\nnext");
+        keys(&mut ed, "as-bksp esc");
+        let saved = Editor::from_otl(&ed.to_otl()).unwrap();
+        assert_eq!(note_of(&saved).unwrap(), "one\r\nnext");
+    }
+
+    #[test]
+    fn cutting_the_last_word_of_a_note_copies_only_the_selection() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "f9 text:one space space text:two f10 c-a");
+        assert_eq!(keys(&mut ed, "kp-"), [Outcome::CutText]);
+        assert_eq!(note_of(&ed).unwrap(), "one");
+        assert_eq!(ed.text_clipboard, [b"two"]);
+        // The cursor stayed at the cut, so Insert restores the gap too.
+        keys(&mut ed, "ins");
+        assert_eq!(note_of(&ed).unwrap(), "one  two");
     }
 
     #[test]
@@ -9349,11 +9364,8 @@ mod tests {
         ),
         ("tab-at-end", &["key", "changed", "cursor"]),
         ("previous-kept-tab", &["key", "file", "rows", "changed"]),
-        // Arg End Delete moves back from a virtual column to the actual
-        // end. In notes it keeps spaces before the selection.
+        // Arg End Delete moves back from a virtual column to the actual end.
         ("col-past-end-delete-rest", &["cursor"]),
-        ("note-delete-rest-last-word", &["file"]),
-        ("note-trail-delete-rest", &["file"]),
         // Dedicated movement and deletion keys leave the note's previous
         // position alone, unlike the retired SKPlus letter shortcuts.
         (

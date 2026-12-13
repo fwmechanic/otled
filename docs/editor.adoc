@@ -77,6 +77,11 @@ and make, cut, join, delete, promote, demote or move headlines.
   alone. Use Arg then `end del` to delete from the cursor to the end of
   a headline or note line. If the cursor is already at the end, nothing
   is selected. Move to select text or press `esc` to cancel Arg.
+* When a selection reaches the end of a note line, Delete and Cut trim
+  the spaces just before it if it includes a non-space character.
+  Selecting only spaces or line breaks leaves other spaces intact.
+  The cursor returns to the start of the selection, even if that column
+  is now beyond the text.
 * Edit a typed argument with `left`, `right`, `home`, `end`, `bksp` and `del`.
   Use `f3` or `f4` to find it, `f2` to follow a reference,
   `c-o` to switch outlines, or `esc` to cancel.

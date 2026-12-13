@@ -83,11 +83,9 @@ in the 16 `note-position-set-` cases for delete, delete-before, delete-rest, dow
 left, line-end, line-start, note-end, note-start, page-down, page-up, right,
 up, window-end and window-start.
 
-Arg then `end del` deletes the selected suffix. In a note, spaces just
-before the selection stay in the file (`note-delete-rest-last-word`,
-`note-trail-delete-rest`). From beyond the text, `end` moves back to
-its end (`col-past-end-delete-rest`). With nothing selected, `del`
-leaves Arg active.
+Arg then `end del` deletes the selected suffix. From beyond the text,
+`end` moves back to its end (`col-past-end-delete-rest`). With nothing
+selected, `del` leaves Arg active.
 
 Two SKPlus insertion commands are unassigned in the outline. The replay
 checks the resulting differences in these recordings.

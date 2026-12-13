@@ -750,9 +750,10 @@ impl Note {
         let (first, start) = range.start;
         let (last, end) = range.end;
         let tail = self.lines[last].len().saturating_sub(end);
+        let deleting = !range.is_empty() && matches!(pasted, [part] if part.is_empty());
         // Deleting within a long imported line can only shorten it.
         // Joining two lines still has to respect the normal limit.
-        let limit = if first == last && start < end && matches!(pasted, [part] if part.is_empty()) {
+        let limit = if deleting && first == last {
             MAX_LINE_CHARS.max(self.lines[first].len())
         } else {
             MAX_LINE_CHARS
@@ -773,6 +774,12 @@ impl Note {
             let back = lines.last_mut().expect("clipboard has at least one line");
             let cursor = (first + pasted.len() - 1, back.len());
             back.extend_from_slice(&note.lines[last][end.min(note.lines[last].len())..]);
+            if deleting && tail == 0 {
+                // Keep the cursor at the cut, just as Delete does. A line
+                // break alone does not count as deleted text.
+                let gone = note.lines[first..=last].iter().flatten().skip(start);
+                end_after_delete(back, gone);
+            }
             note.lines.splice(first..=last, lines);
             note.previous = match note.previous {
                 (row, col) if row > last => (cursor.0 + (row - last), col),
@@ -1071,8 +1078,8 @@ fn is_blank(line: &[u8]) -> bool {
 /// A line has lost its last characters, `gone`. If there was anything but spaces
 /// among them, the spaces the line now ends in go as well; if only spaces were
 /// deleted, those before them stay.
-fn end_after_delete(line: &mut Vec<u8>, gone: &[u8]) {
-    if gone.iter().any(|&b| b != b' ') {
+fn end_after_delete<'a>(line: &mut Vec<u8>, gone: impl IntoIterator<Item = &'a u8>) {
+    if gone.into_iter().any(|&b| b != b' ') {
         while line.last() == Some(&b' ') {
             line.pop();
         }
@@ -1125,6 +1132,23 @@ mod tests {
 
     fn text(note: &Note) -> String {
         String::from_utf8(note.bytes().unwrap_or_default()).unwrap()
+    }
+
+    #[test]
+    fn a_selection_trims_only_spaces_exposed_by_deleting_text_at_the_end() {
+        for (before, range, after) in [
+            ("a   ", (0, 2)..(0, 4), "a "),
+            ("a  x!", (0, 3)..(0, 4), "a  !"),
+            ("a  x\r\ny", (0, 3)..(1, 1), "a"),
+            ("a  x\r\ny!", (0, 3)..(1, 1), "a  !"),
+            ("a  \r\n", (0, 3)..(1, 0), "a  "),
+        ] {
+            let mut n = note(before.as_bytes());
+            assert_eq!(n.paste_text(&[vec![]], Some(range)), Step::Done);
+            assert_eq!(text(&n), after, "{before:?}");
+            keys(&mut n, "a-bksp");
+            assert_eq!(text(&n), before);
+        }
     }
 
     /// Lines part at CR LF and nowhere else, and come back as they were.
