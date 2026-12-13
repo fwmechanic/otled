@@ -123,7 +123,7 @@ commands! {
     WriteBlock [NOARG] "c-k w" "Block Write to a new .OTL file";
     Arg [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "kp-center, F10" "Arg (twice for regex find)";
     LastText [NOARG, NULLARG, BOXARG] "a-d" "Lasttext: edit last Arg or selection";
-    Cut [BOXARG, STREAMARG] "c-x" "Cut selection to session clipboard";
+    Cut [BOXARG, STREAMARG] "kp-, as-x" "Cut selection to session clipboard";
     Copy [BOXARG, STREAMARG] "kp+, as-c" "Copy selection to session clipboard";
     Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text into OTL or Arg";
     Export [NOARG, BOXARG, STREAMARG] "c-c" "Selection or session text → desktop";
@@ -613,12 +613,12 @@ impl Keymap {
                 return Input::Ignore;
             }
         }
-        // The keypad copy shortcut asks for a selection after empty Arg.
-        // Printable keys assigned only to selections still start literals.
+        // The keypad copy and cut shortcuts ask for a selection after
+        // empty Arg. Other printable keys can still start literals.
         if form == Form::NullArg
             && plain
-            && key.base == Base::Keypad('+')
-            && result == Input::Invalid(Copy)
+            && matches!(key.base, Base::Keypad('+' | '-'))
+            && matches!(result, Input::Invalid(Copy | Cut))
         {
             return result;
         }

@@ -32,6 +32,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-r` | run the filter again |
 | `kp-center`, `f10` | start Arg for a selection or editable text |
 | `as-c` | copy a selection to the session clipboard |
+| `as-x` | cut a selection to the session clipboard |
 | `a-y` | use the first line of the desktop clipboard as an editable argument |
 | `a-t` | Tell shows what the next key or two-key sequence does in the current view without running it |
 
@@ -46,7 +47,6 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | Key | In SKPlus | In otled |
 |-----|-----------|----------|
 | `c-c` | *Go to Next Screen*, as `pgdn` | export the selection or the session clipboard to the desktop |
-| `c-x` | *Go to Next Headline* | cut a selection to the session clipboard |
 | `c-s` | *Go to Previous Character* | swap the current and next character or reverse a one-line selection |
 | `c-v` | *Options Insert Mode*, as `ins` | import desktop text into the session clipboard |
 | `ins` | *Options Insert Mode* | paste from the session's text clipboard |
@@ -62,7 +62,8 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 Use the dedicated keys below in the outline and in notes. The replay
 translates SKPlus shortcuts only when they are commands. In particular,
 the former otled aliases `a-c` and `a-d` for page down and right are gone.
-Shift distinguishes Alt commands, so Alt+Shift+X leaves a done mark alone.
+With a selection, Alt+Shift+X cuts it. Alt+X toggles the done mark
+on a headline without Arg.
 
 | SKPlus shortcut | Current key |
 |---|---|
@@ -618,11 +619,14 @@ match through the end of the outline. The Search Options menu has six rows.
 
 ## The clipboards
 
-In otled, `kp+` or `as-c` copies an Arg selection to the session's
-clipboard. `ins` pastes it at the cursor or replaces a selection, as one
-undo step. An open note accepts multiline text. With a selection, `c-x`
-cuts to the session clipboard and `c-c` exports the selection to the
-desktop, leaving the session clipboard intact. Without a selection,
+In otled, `kp+` or `as-c` copies an Arg selection to the session clipboard
+and `kp-` or `as-x` cuts it there. Without Arg, `kp+` and `kp-` open and
+close headlines or type their characters in a note. `ins` pastes at the
+cursor or replaces a selection as one undo step. An open note accepts
+multiline text.
+
+With a selection, `c-c` exports it to the desktop, leaving the session
+clipboard intact. Without a selection,
 `c-c` exports the session clipboard. In the document, `c-v` imports
 desktop text into the session clipboard without inserting it.
 

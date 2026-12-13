@@ -6928,7 +6928,7 @@ mod tests {
             "c-s",
             "f2",
             "ins",
-            "c-x",
+            "as-x",
             "a-d",
             "as-c",
             "c-c",
@@ -8550,7 +8550,7 @@ mod tests {
     fn cutting_and_exchanging_text_is_atomic() {
         let mut ed = Editor::new();
         keys(&mut ed, "text:abc home f10 right right");
-        assert_eq!(keys(&mut ed, "c-x"), [Outcome::CutText]);
+        assert_eq!(keys(&mut ed, "kp-"), [Outcome::CutText]);
         assert_eq!(ed.text(), b"c");
         keys(&mut ed, "a-bksp f10 text:xy left ins");
         assert_eq!(ed.text(), b"abc");
@@ -8559,7 +8559,7 @@ mod tests {
             &mut ed,
             "esc f9 text:abc enter text:def c-pgup right f10 right right right right",
         );
-        assert_eq!(keys(&mut ed, "c-x"), [Outcome::CutText]);
+        assert_eq!(keys(&mut ed, "as-x"), [Outcome::CutText]);
         assert_eq!(note_of(&ed).unwrap(), "aef");
         keys(&mut ed, "ins");
         assert_eq!(note_of(&ed).unwrap(), "abc\r\ndef");
@@ -8576,9 +8576,31 @@ mod tests {
         assert_eq!(note_of(&ed).unwrap(), "hi\r\nthereabc\r\ndef");
         let mut view = Editor::open(Some(&ed.to_otl()), true).unwrap();
         keys(&mut view, "f10 right");
-        assert_eq!(keys(&mut view, "c-x"), [Outcome::ReadOnly]);
+        assert_eq!(
+            keys(&mut view, "kp- as-x"),
+            [Outcome::ReadOnly, Outcome::ReadOnly]
+        );
         assert_eq!(keys(&mut view, "c-c"), [Outcome::Export("a".into())]);
         assert!(!view.changed());
+    }
+
+    #[test]
+    fn keypad_cut_and_copy_need_a_selection_after_empty_arg() {
+        for view in ["", "f9"] {
+            let mut ed = Editor::new();
+            keys(&mut ed, view);
+            keys(&mut ed, "text:abc home f10");
+            for key in ["kp+", "kp-", "as-c", "as-x"] {
+                assert_eq!(keys(&mut ed, key), [Outcome::NeedSelection], "{key}");
+                assert_eq!(ed.argument_form(), Form::NullArg);
+            }
+            keys(&mut ed, "x kp- kp+");
+            assert_eq!(ed.argument_field().unwrap().text, b"x-+");
+            keys(&mut ed, "esc f10 right");
+            assert_eq!(keys(&mut ed, "c-x"), [Outcome::BadArgument]);
+            assert_eq!(keys(&mut ed, "as-x"), [Outcome::CutText]);
+            assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("a".into())]);
+        }
     }
 
     #[test]
@@ -9122,14 +9144,17 @@ mod tests {
             if in_note {
                 commands.remove("F9");
             }
-            let mut ed = fresh();
-            assert_eq!(keys(&mut ed, "f10 right c-x")[2], Outcome::CutText);
-            commands.insert("c-x".to_string());
-            let mut ed = fresh();
-            assert_eq!(keys(&mut ed, "f10 right as-c")[2], Outcome::CopiedText);
-            commands.insert("as-c".to_string());
-            assert_eq!(keys(&mut ed, "f10 left kp+")[2], Outcome::CopiedText);
-            commands.insert("kp+".to_string());
+            for (key, expected) in [
+                ("kp+", Outcome::CopiedText),
+                ("as-c", Outcome::CopiedText),
+                ("kp-", Outcome::CutText),
+                ("as-x", Outcome::CutText),
+            ] {
+                let mut ed = fresh();
+                keys(&mut ed, "f10 right");
+                assert_eq!(keys(&mut ed, key), [expected], "{key}");
+                commands.insert(key.to_string());
+            }
             let place = if in_note {
                 "in a note"
             } else {

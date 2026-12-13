@@ -3045,6 +3045,9 @@ mod tests {
             ("f3", "F3  FindForward (NOARG+TEXTARG+NULLEOW+BOXSTR)"),
             ("a-y", "a-y  ClipText (NOARG+NULLARG)"),
             ("kp+", "kp+  OpenOneLevel (NOARG)  Copy (BOXARG)"),
+            ("kp-", "kp-  CloseOneLevel (NOARG)  Cut (BOXARG)"),
+            ("as-x", "as-x  Cut (BOXARG)"),
+            ("c-x", "c-x  unassigned"),
             ("c-s", "c-s  Reverse (NOARG+BOXARG)"),
             ("a-t", "a-t  Tell (NOARG)"),
             ("x", "x  type 'x' (NOARG)"),
@@ -3064,6 +3067,12 @@ mod tests {
             app.message,
             "kp+  type '+' (NOARG)  Copy (BOXARG+STREAMARG)"
         );
+        keys(&mut app, "a-t kp-");
+        assert_eq!(app.message, "kp-  type '-' (NOARG)  Cut (BOXARG+STREAMARG)");
+        keys(&mut app, "a-t as-x");
+        assert_eq!(app.message, "as-x  Cut (BOXARG+STREAMARG)");
+        keys(&mut app, "a-t c-x");
+        assert_eq!(app.message, "c-x  unassigned");
         keys(&mut app, "a-t c-k d");
         assert_eq!(app.message, "c-k d  unassigned");
         keys(&mut app, "b a-bksp");
@@ -3317,7 +3326,7 @@ mod tests {
             assert_eq!(section("Arguments"), ["kp-center, F10", "a-d", "a-y"]);
             assert_eq!(
                 section("OTL text ↔ session clipboard"),
-                ["kp+, as-c", "c-x", "ins"]
+                ["kp+, as-c", "kp-, as-x", "ins"]
             );
             assert_eq!(
                 section("Session clipboard ↔ desktop clipboard"),

@@ -89,10 +89,12 @@ The session clipboard belongs to otled. Press Arg and use `left` or
 |===
 |Key |Action
 |`kp+` or `as-c` (Alt+Shift+C) |Copy selected text to the session clipboard.
-|`c-x` |Cut selected text to the session clipboard.
+|`kp-` or `as-x` (Alt+Shift+X) |Cut selected text to the session clipboard.
 |`ins` |Paste session text at the cursor or replace the selection.
 |===
 
+* Without Arg, `kp+` and `kp-` open and close headlines or type `+` and
+  `-` in a note. After an empty Arg, both keys ask for a selection.
 * Each cut or insertion is one undo step. Open a note to paste multiline text.
 * If the pasted text contains only links, `ins` and terminal paste append
   them to the current headline's note, even if headline text is selected.
