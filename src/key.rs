@@ -39,10 +39,10 @@ pub enum Base {
 /// command's keys and name. Keys are written as everywhere here, with ", "
 /// between keys that do the same thing and a space before a command's second
 /// key: "pgup, c-r", "c-q r".
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeyGroup {
     pub title: &'static str,
-    pub commands: &'static [(&'static str, &'static str)],
+    pub commands: Vec<(String, &'static str)>,
 }
 
 /// One press: a key and the modifiers held with it.

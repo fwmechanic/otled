@@ -47,7 +47,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 |-----|-----------|----------|
 | `c-c` | *Go to Next Screen*, as `pgdn` | export the selection or the session clipboard to the desktop |
 | `c-x` | *Go to Next Headline* | cut a selection to the session clipboard |
-| `c-s` | *Go to Previous Character* | swap the current and next character, reverse a one-line selection, or save with an empty Arg |
+| `c-s` | *Go to Previous Character* | swap the current and next character or reverse a one-line selection |
 | `c-v` | *Options Insert Mode*, as `ins` | import desktop text into the session clipboard |
 | `ins` | *Options Insert Mode* | paste from the session's text clipboard |
 | `f3`, `f4` | *New Outline*, *Print* | find forward and backward |
@@ -95,7 +95,7 @@ up, window-end and window-start.
   failure or cancellation. Switching resets undo and jump histories.
 - The first file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
-- `c-k d` saves from the outline. Arg then `c-s` and three Arg presses
+- `c-k d` saves from the outline. Three Arg presses
   before `f2` save from either view. Bare `f2` opens the target at
   the cursor, as it does with an empty Arg.
 - Only one otled session can edit an outline at a time, including a new

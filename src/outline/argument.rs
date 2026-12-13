@@ -4,6 +4,7 @@ use super::{
     line_bytes, screen_char, split_lines, Base, Direction, Editor, Field, FindTerm, Key, NotPasted,
     Outcome, Pasted, Place, Step,
 };
+use crate::command::{Command, Form};
 use crate::format::MAX_TEXT_CHARS;
 use crate::search::{Matcher, RegexTerm};
 use crate::url;
@@ -35,12 +36,29 @@ enum Replacement<'a> {
 }
 
 impl Editor {
-    pub(super) fn starts_argument(key: Key) -> bool {
-        matches!(key.base, Base::F(10) | Base::KeypadCenter) && !(key.alt || key.ctrl || key.shift)
+    pub fn argument_form(&self) -> Form {
+        match &self.argument {
+            None => Form::Bare,
+            Some(arg) if arg.count == 3 => Form::Triple,
+            Some(arg) if arg.literal.is_some() => Form::Text,
+            Some(_) => match self.argument_selection() {
+                None => Form::Empty,
+                Some(range) if range.start.note == range.end.note => Form::Selection,
+                Some(_) => Form::Stream,
+            },
+        }
     }
 
-    pub(super) fn plain_f2(key: Key) -> bool {
-        key.base == Base::F(2) && !(key.alt || key.ctrl || key.shift)
+    pub(super) fn invalid_argument(command: Command, form: Form) -> Outcome {
+        use Command::*;
+        match (command, form) {
+            (FindForward | FindBackward, Form::Stream) => Outcome::MultilineSearch,
+            (OpenTarget | OpenLink | OpenOutline, Form::Stream) => Outcome::MultilineArgument,
+            (Reverse, Form::Stream) => Outcome::MultilineReverse,
+            (LastText, Form::Stream) => Outcome::MultilineField,
+            (Copy | Cut | Export, Form::Empty | Form::Text) => Outcome::NeedSelection,
+            _ => Outcome::BadArgument,
+        }
     }
 
     pub fn argument_active(&self) -> bool {
@@ -91,33 +109,6 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn recalls_argument(key: Key) -> bool {
-        key.alt && !key.ctrl && !key.shift && key.base == Base::Char('d')
-    }
-
-    pub(super) fn opens_outline(key: Key) -> bool {
-        key.ctrl && !key.alt && !key.shift && key.base == Base::Char('o')
-    }
-
-    pub(super) fn ctrl_s(key: Key) -> bool {
-        key.ctrl && !key.alt && !key.shift && key.base == Base::Char('s')
-    }
-
-    fn null_argument(&self) -> bool {
-        self.argument_count() == 1
-            && self.argument_field().is_none()
-            && self.argument_selection().is_none()
-    }
-
-    pub(super) fn desktop_key(key: Key) -> bool {
-        !key.shift
-            && match key.base {
-                Base::Char('c' | 'v') => key.ctrl && !key.alt,
-                Base::Char('y') => key.alt && !key.ctrl,
-                _ => false,
-            }
-    }
-
     /// Ctrl+V. Convert the entire import before replacing the session clipboard.
     pub fn import_clipboard(&mut self, text: &str) -> Result<Pasted, NotPasted> {
         // A final line ending terminates the last line. Keep interior blanks.
@@ -144,11 +135,7 @@ impl Editor {
         Ok(())
     }
 
-    pub(super) fn saving_argument(&self) -> bool {
-        self.argument_count() == 3
-    }
-
-    fn finish_argument(&mut self) {
+    pub(super) fn finish_argument(&mut self) {
         let Some(arg) = self.argument.take() else {
             return;
         };
@@ -167,108 +154,33 @@ impl Editor {
         }
     }
 
-    // The third Arg is a save prefix. Double Arg selects regex for find
-    // only. A literal has its own cursor and never edits the document.
-    pub(super) fn argument_key(&mut self, key: Key) -> Option<Outcome> {
-        let plain = !(key.ctrl || key.alt || key.shift);
-        let start = Self::starts_argument(key);
-        let recall = Self::recalls_argument(key);
-        if !self.argument_active()
-            && !start
-            && !recall
-            && !Self::desktop_key(key)
-            && !Self::opens_outline(key)
-            && !Self::ctrl_s(key)
-            && !(plain && matches!(key.base, Base::F(2..=4) | Base::Insert))
-        {
-            return None;
-        }
-        if let Some(note) = &mut self.note {
-            note.end_typing();
-        }
-        if plain && key.base == Base::Esc {
-            self.finish_argument();
-            return Some(Outcome::Done);
-        }
-        if self.argument_count() == 3 {
-            if Self::plain_f2(key) {
-                self.finish_argument();
-                return Some(Outcome::Save);
-            }
-            return Some(Outcome::BadArgument);
-        }
-        if start || recall {
-            return Some(self.begin_argument(recall));
-        }
-        let ctrl = key.ctrl && !key.alt && !key.shift;
-        let alt = key.alt && !key.ctrl && !key.shift;
-        let done = match key.base {
-            Base::Char('s') if ctrl && self.null_argument() => {
-                self.finish_argument();
-                Outcome::Save
-            }
-            Base::Char('s') if ctrl => self.reverse(),
-            Base::F(3) if plain => self.find_direction(Direction::Forward),
-            Base::F(4) if plain => self.find_direction(Direction::Backward),
-            Base::Char('o') if ctrl && !self.argument_active() => Outcome::OpenOutline(None),
-            Base::Char('o') if ctrl => self.follow_argument(true),
-            Base::F(2) if plain => self.follow_argument(false),
-            Base::Char('u') if alt => self.follow_argument(false),
-            Base::Insert
-                if plain && self.argument_active() && self.argument_selection().is_none() =>
-            {
-                match self.text_clipboard.as_slice() {
-                    [] => Outcome::EmptyClipboard,
-                    [line] => {
-                        let line = line.clone();
-                        self.argument_literal().insert(&line);
-                        Outcome::Done
-                    }
-                    _ => Outcome::MultilineField,
-                }
-            }
-            Base::Insert if plain => self.insert_clipboard(),
-            Base::Char('x') if ctrl => self.replace_selection(Replacement::Cut),
-            Base::Char('c') if ctrl && !self.argument_active() => {
-                Self::export(&self.text_clipboard)
-            }
-            Base::Char('c') if ctrl => self.copy_selection(true),
-            Base::Char('v') if ctrl && !self.argument_active() => Outcome::Import,
-            Base::Char('y')
-                if alt
-                    && self.argument_count() < 2
-                    && self.argument_field().is_none()
-                    && self.argument_selection().is_none() =>
-            {
-                Outcome::ClipText
-            }
-            Base::Char('c') if key.alt && key.shift && !key.ctrl => self.copy_selection(false),
-            Base::Keypad('+') if plain && self.argument_field().is_none() => {
-                self.copy_selection(false)
-            }
-            Base::Left | Base::Right if plain && self.argument_field().is_none() => {
-                self.move_argument(key.base == Base::Right);
+    pub(super) fn insert_in_argument(&mut self) -> Outcome {
+        match self.text_clipboard.as_slice() {
+            [] => Outcome::EmptyClipboard,
+            [line] => {
+                let line = line.clone();
+                self.argument_literal().insert(&line);
                 Outcome::Done
             }
-            _ if plain && self.argument_field().is_some() => self.edit_argument(key),
-            Base::Char(_) | Base::Keypad(_) if plain && self.argument_selection().is_none() => {
-                self.argument_literal().key(key, usize::MAX)
-            }
-            _ => Outcome::BadArgument,
-        };
-        Some(done)
+            _ => Outcome::MultilineField,
+        }
     }
 
-    fn begin_argument(&mut self, recall: bool) -> Outcome {
+    pub(super) fn export_clipboard(&self) -> Outcome {
+        Self::export(&self.text_clipboard)
+    }
+
+    pub(super) fn cut_selection(&mut self) -> Outcome {
+        self.replace_selection(Replacement::Cut)
+    }
+
+    pub(super) fn begin_argument(&mut self, recall: bool) -> Outcome {
         let selection = self.argument_selection();
         if recall {
             if let Some(range) = selection {
-                let parts = self.selected_text(range);
-                let [line] = parts.as_slice() else {
-                    return Outcome::MultilineField;
-                };
+                let bytes = self.argument_line(range.start)[range.start.at..range.end.at].to_vec();
                 // Editing the selection keeps the anchor and the Arg count.
-                *self.argument_literal() = Field::with(line.clone());
+                *self.argument_literal() = Field::with(bytes);
                 return Outcome::Done;
             }
             if self.argument_field().is_some() {
@@ -297,7 +209,10 @@ impl Editor {
         Outcome::Done
     }
 
-    fn edit_argument(&mut self, key: Key) -> Outcome {
+    pub(super) fn edit_argument(&mut self, key: Key) -> Outcome {
+        if self.argument_field().is_none() && !matches!(key.base, Base::Char(_) | Base::Keypad(_)) {
+            return Outcome::BadArgument;
+        }
         let field = self.argument_literal();
         match key.base {
             Base::Left => field.cursor = field.cursor.saturating_sub(1),
@@ -315,7 +230,7 @@ impl Editor {
         Outcome::Done
     }
 
-    fn copy_selection(&mut self, desktop: bool) -> Outcome {
+    pub(super) fn copy_selection(&mut self, desktop: bool) -> Outcome {
         let Some(range) = self.argument_selection() else {
             return Outcome::NeedSelection;
         };
@@ -329,17 +244,12 @@ impl Editor {
         }
     }
 
-    fn reverse(&mut self) -> Outcome {
+    pub(super) fn reverse(&mut self) -> Outcome {
         if self.read_only {
             return Outcome::ReadOnly;
         }
         let (start, end) = if let Some(range) = self.argument_selection() {
-            if range.start.note != range.end.note {
-                return Outcome::MultilineReverse;
-            }
             (range.start, range.end.at)
-        } else if self.argument_active() {
-            return Outcome::BadArgument;
         } else {
             let Some(at) = self.argument_place() else {
                 return Outcome::Done;
@@ -388,17 +298,23 @@ impl Editor {
             .get_or_insert_with(|| Field::with(Vec::new()))
     }
 
-    fn follow_argument(&mut self, outline: bool) -> Outcome {
-        let target = if let Some(range) = self.argument_selection() {
-            let lines = self.selected_text(range);
-            let [line] = lines.as_slice() else {
-                return Outcome::MultilineArgument;
-            };
-            Some(line.iter().copied().map(screen_char).collect())
-        } else if let Some(field) = self.argument_field() {
-            Some(field.text.iter().copied().map(screen_char).collect())
+    /// BOXSTR and TEXTARG supply the same bytes. Only the selection
+    /// additionally supplies a starting position for directional search.
+    fn explicit_text(&self) -> Option<(Option<Place>, &[u8])> {
+        if let Some(range) = self.argument_selection() {
+            debug_assert_eq!(range.start.note, range.end.note);
+            let line = self.argument_line(range.start);
+            Some((Some(range.start), &line[range.start.at..range.end.at]))
         } else {
-            self.target_at_cursor(outline)
+            self.argument_field()
+                .map(|field| (None, field.text.as_slice()))
+        }
+    }
+
+    pub(super) fn follow_argument(&mut self, outline: bool) -> Outcome {
+        let target = match self.explicit_text() {
+            Some((_, bytes)) => Some(bytes.iter().copied().map(screen_char).collect()),
+            None => self.target_at_cursor(outline),
         };
         if outline && target.as_deref().is_none_or(|s| s.trim().is_empty()) {
             // Leave Arg active so a filename can still be typed or canceled.
@@ -456,7 +372,7 @@ impl Editor {
         Some(at)
     }
 
-    fn move_argument(&mut self, right: bool) {
+    pub(super) fn move_argument(&mut self, right: bool) {
         let Some(at) = self.argument_place() else {
             return;
         };
@@ -500,25 +416,21 @@ impl Editor {
         }
     }
 
-    fn find_direction(&mut self, direction: Direction) -> Outcome {
+    pub(super) fn find_direction(&mut self, direction: Direction) -> Outcome {
         if self.current().is_none() {
             return Outcome::NoSearchText;
         }
-        let selected = self.argument_selection();
-        let mut source = selected
-            .as_ref()
-            .map(|range| range.start)
-            .or_else(|| self.search.resume.filter(|_| self.note.is_none()))
+        let mut source = self
+            .search
+            .resume
+            .filter(|_| self.note.is_none())
             .unwrap_or_else(|| self.cursor_place());
         if self.argument.is_some() {
-            let text = if let Some(range) = selected {
-                let parts = self.selected_text(range);
-                let [part] = parts.as_slice() else {
-                    return Outcome::MultilineSearch;
-                };
-                part.clone()
-            } else if let Some(field) = self.argument_field() {
-                field.text.clone()
+            let text = if let Some((start, text)) = self.explicit_text() {
+                if let Some(start) = start {
+                    source = start;
+                }
+                text.to_vec()
             } else if let Some((start, word)) = self.word_for_find() {
                 source = start;
                 word.to_vec()
@@ -602,7 +514,7 @@ impl Editor {
         }
     }
 
-    fn insert_clipboard(&mut self) -> Outcome {
+    pub(super) fn insert_clipboard(&mut self) -> Outcome {
         if self.read_only {
             return Outcome::ReadOnly;
         }

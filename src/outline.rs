@@ -6,6 +6,7 @@
 //! `about_skplus/outliner_behavior.md`; the tests at the end replay every one of
 //! them and must arrive at the same file and the same screen.
 
+use crate::command::{Command, DatePolicy, Form, Input, Keymap, View};
 use crate::format::{
     depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
@@ -22,6 +23,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 mod argument;
 use crate::search::{Direction, RegexTerm};
@@ -463,153 +465,6 @@ pub enum Outcome {
     Unknown(Key),
 }
 
-/// The outline's keys, for the list that `f1` shows: every key `Editor::key`
-/// takes as a command while no note is open, under the handbook's name for the
-/// command. The last three have no name there. A test holds the list to what
-/// the keys do.
-pub const KEYS: &[KeyGroup] = &[
-    KeyGroup {
-        title: "Moving",
-        commands: &[
-            ("up", "Go to Previous Headline"),
-            ("down", "Go to Next Headline"),
-            ("pgup", "Go to Previous Screen"),
-            ("pgdn", "Go to Next Screen"),
-            ("c-home", "Go to Start of Window"),
-            ("c-end", "Go to End of Window"),
-            ("c-pgup", "Go to Start of File"),
-            ("c-pgdn", "Go to End of File"),
-            ("c-q p", "Go to Previous Position"),
-            ("c-q b", "Go to Start of Block"),
-            ("c-q k", "Go to End of Block"),
-            ("c-w", "Scroll Up"),
-            ("c-z", "Scroll Down"),
-            ("left", "Go to Previous Character"),
-            ("right", "Go to Next Character"),
-            ("c-a", "Go to Previous Word"),
-            ("c-f", "Go to Next Word"),
-            ("home", "Go to Start of Line"),
-            ("end", "Go to End of Line"),
-        ],
-    },
-    KeyGroup {
-        title: "Inserting",
-        commands: &[
-            ("c-i", "Insert Tab"),
-            ("c-d", "Insert Time & Date at Cursor"),
-            ("c-q u", "Insert Time & Date at End of File"),
-            ("enter", "Insert Headline Current Level"),
-            ("a-enter", "Insert Headline Deeper Level"),
-        ],
-    },
-    KeyGroup {
-        title: "Deleting",
-        commands: &[
-            ("bksp", "Delete Previous Character"),
-            ("del", "Delete Character"),
-            ("c-t", "Delete Word"),
-            ("c-q y", "Delete Rest of Headline"),
-            ("c-y", "Delete Headline"),
-        ],
-    },
-    KeyGroup {
-        title: "Undo",
-        commands: &[
-            ("a-bksp", "Undo last change to the outline"),
-            ("as-bksp", "Redo it"),
-        ],
-    },
-    KeyGroup {
-        title: "Hoist",
-        commands: &[
-            ("a-[", "Hoist Headline: work in it alone"),
-            ("c-k [", "Hoist the block's headlines"),
-            ("a-]", "Leave the hoist"),
-        ],
-    },
-    KeyGroup {
-        title: "Headlines",
-        commands: &[
-            ("kp+, a-=", "Headline Open One Level"),
-            ("kp-, a--", "Headline Close One Level"),
-            ("c-kp+, ca-=", "Headline Open All Levels"),
-            ("c-kp-, ca--", "Headline Close All Levels"),
-            ("c-left, s-tab", "Headline Promote"),
-            ("c-right, tab", "Headline Demote"),
-            ("c-up", "Headline Move Up"),
-            ("c-down", "Headline Move Down"),
-        ],
-    },
-    KeyGroup {
-        title: "Notes",
-        commands: &[
-            ("F9, kp*", "Insert Attached Note"),
-            ("c-q w", "Go to Previous Attached Note"),
-            ("c-q z", "Go to Next Attached Note"),
-            ("a-u", "Open URL or WikiWord (Arg)"),
-            ("a-left", "Go back to where a-u came from"),
-            ("a-right", "Go forward again"),
-        ],
-    },
-    KeyGroup {
-        title: "Searching",
-        commands: &[
-            ("F3", "Find forward"),
-            ("F4", "Find backward"),
-            ("c-q a", "Search Replace"),
-            ("c-q o", "Search Options"),
-        ],
-    },
-    KeyGroup {
-        title: "Block",
-        commands: &[
-            ("c-k l", "Block Mark Line"),
-            ("F7", "Block Mark Start"),
-            ("F8", "Block Mark End"),
-            ("c-k h", "Block Mark Hide/Display"),
-            ("c-k c", "Block Copy"),
-            ("c-k v", "Block Transfer"),
-            ("c-k y", "Block Delete"),
-            ("c-k w", "Block Write to a new .OTL file"),
-        ],
-    },
-    KeyGroup {
-        title: "Clipboard",
-        commands: &[
-            ("kp-center, F10", "Arg (twice for regex find)"),
-            ("a-d", "Lasttext: edit last Arg or selection"),
-            ("c-x", "With Arg: cut selected text"),
-            ("kp+, as-c", "With Arg: copy selected text"),
-            ("ins", "Paste session text or fill Arg"),
-            ("c-c", "Selection or clipboard to desktop"),
-            ("c-v", "Desktop to session clipboard"),
-            ("a-y", "Cliptext: desktop first line as Arg"),
-        ],
-    },
-    KeyGroup {
-        title: "Tags",
-        commands: &[
-            ("a-x", "Mark headline done, or not done"),
-            ("a-f", "Filter headlines by their tags"),
-            ("a-r", "Filter again"),
-        ],
-    },
-    KeyGroup {
-        title: "File",
-        commands: &[
-            ("F2", "Open target (three Args save)"),
-            ("c-s", "Swap or reverse (empty Arg saves)"),
-            ("c-o", "Open outline (list or Arg filename)"),
-            ("c-k d", "Save Outline to File"),
-            ("a-h", "Bring back what a save took away"),
-            ("c-4", "Save changes and exit"),
-            ("esc", "Show the exit key"),
-            ("c-k q", "Leave without saving"),
-            ("F1", "This list of keys"),
-        ],
-    },
-];
-
 /// The marks SKPlus draws before a headline's text.
 pub const MARK_CLOSED: char = '►';
 pub const MARK_NOTE: char = '≡';
@@ -789,58 +644,6 @@ pub enum Hoisted<'a> {
 pub struct Wiki {
     pub word: String,
     pub headlines: Vec<(usize, String)>,
-}
-
-/// A command of the outliner, by the handbook's name for it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Command {
-    PreviousHeadline,
-    NextHeadline,
-    PreviousScreen,
-    NextScreen,
-    StartOfFile,
-    EndOfFile,
-    StartOfWindow,
-    EndOfWindow,
-    ScrollUp,
-    ScrollDown,
-    PreviousPosition,
-    PreviousChar,
-    NextChar,
-    PreviousWord,
-    NextWord,
-    StartOfLine,
-    EndOfLine,
-    InsertTab,
-    DeletePreviousChar,
-    DeleteChar,
-    DeleteWord,
-    DeleteRest,
-    OpenOneLevel,
-    CloseOneLevel,
-    OpenAllLevels,
-    CloseAllLevels,
-    InsertHeadline,
-    InsertHeadlineDeeper,
-    DeleteHeadline,
-    Promote,
-    Demote,
-    MoveUp,
-    MoveDown,
-    Note,
-    PreviousNote,
-    NextNote,
-    MarkLine,
-    MarkStart,
-    MarkEnd,
-    MarkHide,
-    StartOfBlock,
-    EndOfBlock,
-    BlockCopy,
-    BlockTransfer,
-    BlockDelete,
-    SearchReplace,
-    SearchOptions,
 }
 
 impl Command {
@@ -1056,6 +859,7 @@ struct Before {
 }
 
 pub struct Editor {
+    keymap: Arc<Keymap>,
     read_only: bool,
     /// The headlines in the file's order. An outline can have none.
     lines: Vec<Headline>,
@@ -1113,7 +917,7 @@ pub struct Editor {
     /// the cursor and opening or closing headlines do not count: SKPlus leaves on
     /// `esc` without writing those, and only *Save* puts them in the file.
     changed: bool,
-    /// `c-k` or `c-q`, waiting for its second key.
+    /// First key of a pending two-key command.
     prefix: Option<Key>,
     argument: Option<Argument>,
     last_text: Vec<u8>,
@@ -1220,6 +1024,7 @@ impl Editor {
         next.set_indent(self.indent);
         next.set_size(self.rows, self.cols);
         next.clock = self.clock;
+        next.keymap = Arc::clone(&self.keymap);
         next.text_clipboard = std::mem::take(&mut self.text_clipboard);
         next.last_text = std::mem::take(&mut self.last_text);
         next.search = Search {
@@ -1239,6 +1044,7 @@ impl Editor {
 
     fn with(lines: Vec<Headline>) -> Editor {
         let mut ed = Editor {
+            keymap: Keymap::defaults(),
             read_only: false,
             history: History::default(),
             kept: lines.clone(),
@@ -1522,13 +1328,33 @@ impl Editor {
         &self.search.options
     }
 
-    /// The keys that are commands where the cursor is: the outline's, or the
-    /// note's while its window is open.
-    pub fn key_list(&self) -> &'static [KeyGroup] {
-        match self.note {
-            Some(_) => note::KEYS,
-            None => KEYS,
+    pub fn view(&self) -> View {
+        if self.note.is_some() {
+            View::Note
+        } else {
+            View::Outline
         }
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    /// Reassignment belongs to this editor session, including later files.
+    pub fn rebind(
+        &mut self,
+        view: View,
+        command: Command,
+        forms: &[Form],
+        keys: &str,
+    ) -> Result<(), String> {
+        Arc::make_mut(&mut self.keymap).rebind(view, command, forms, keys)?;
+        self.prefix = None;
+        Ok(())
+    }
+
+    pub fn key_list(&self) -> &[KeyGroup] {
+        self.keymap.help(self.view())
     }
 
     // ---- the host's clipboard ----
@@ -1558,7 +1384,7 @@ impl Editor {
         self.prefix = None;
         let mut lines = split_lines(text);
         // Into the text that a box asks for goes the first line that has any.
-        if self.saving_argument() {
+        if self.argument_form() == Form::Triple {
             return Ok(Pasted::Nothing);
         }
         if self.argument_active() {
@@ -2177,59 +2003,29 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
-        // An extra Esc after canceling or closing a note is harmless.
-        // Keep even an unfinished date word and the search continuation.
-        if key.base == Base::Esc
-            && !(key.ctrl || key.alt || key.shift)
-            && self.note.is_none()
-            && self.notice.is_none()
-            && self.prompt.is_none()
-            && self.prefix.is_none()
-            && self.argument.is_none()
-        {
+        // Resolve exactly once, before any automatic edit can move the
+        // cursor or change what was selected.
+        let form = self.argument_form();
+        let input = if self.notice.is_some() || self.prompt.is_some() {
+            Input::Modal
+        } else {
+            self.keymap.resolve(self.view(), form, self.prefix, key)
+        };
+        // An extra Esc must not even break a run of typing or reset find.
+        if input == Input::Run(Command::ExitHint) {
+            self.prefix = None;
             return Outcome::ExitHint;
         }
-        // A word behind an `@` that stands for a date becomes that date
-        // when the cursor leaves it (`date_step`). The keys that work inside
-        // a word are taken first, and may have left the cursor at the word
-        // or not: a typed character, the two that delete a character, the
-        // two that go by a character. Any other key finds the date made. An
-        // undo makes none: it leaves the word as it brought it back.
-        // Selection and internal paste work on the original text. A rejected
-        // paste must leave even an unexpanded date word where it was.
-        let text_edit = if Self::plain_f2(key) {
-            !self.saving_argument()
-        } else {
-            self.argument.is_some()
-                || Self::ctrl_s(key)
-                || Self::starts_argument(key)
-                || Self::recalls_argument(key)
-                || Self::desktop_key(key)
-                || Self::opens_outline(key)
-                || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift))
-        };
-        let here = (!text_edit).then(|| self.word_here()).flatten();
+        let policy = input.date_policy(form);
+        let here = (policy != DatePolicy::Keep)
+            .then(|| self.word_here())
+            .flatten();
         let was = (!self.lines.is_empty()).then(|| self.pos());
-        let alone = !key.ctrl && !key.alt && !key.shift;
-        let by_a_character = self.prefix.is_none()
-            && match key.base {
-                Base::Backspace | Base::Delete | Base::Left | Base::Right => alone,
-                _ => false,
-            };
-        let inside = self.typed_char(key).is_some() || by_a_character;
-        let undo = key.base == Base::Backspace && key.alt && !key.ctrl;
-        if let Some(word) = here.filter(|_| !inside && !undo) {
+        if let Some(word) = here.filter(|_| policy == DatePolicy::Before) {
             self.date_step(word, None);
         }
-        let done = self.one_step(|ed| ed.do_key(key));
-        // Expanding a date can move the cursor and make an empty Arg look
-        // like a selection. Resolve Ctrl+S before making the date for a save.
-        if Self::ctrl_s(key) && done == Outcome::Save {
-            if let Some(word) = self.word_here() {
-                self.date_step(word, None);
-            }
-        }
-        if let Some(word) = here.filter(|_| inside) {
+        let done = self.one_step(|ed| ed.do_key(key, input, form));
+        if let Some(word) = here.filter(|_| policy == DatePolicy::OnLeaving) {
             if self.word_here() != Some(word) {
                 self.date_step(word, was);
             }
@@ -2257,21 +2053,6 @@ impl Editor {
             self.date_step(word, None);
         }
         self.one_step(act)
-    }
-
-    /// The character that a key types into the cursor's headline, if it is
-    /// to type one there now.
-    fn typed_char(&self, key: Key) -> Option<char> {
-        let quiet = self.notice.is_none()
-            && self.prompt.is_none()
-            && self.prefix.is_none()
-            && self.note.is_none();
-        let alone = !key.ctrl && !key.alt && !key.shift;
-        match key.base {
-            Base::Char(c) if quiet && alone => Some(c),
-            Base::Keypad(c) if quiet && alone && !matches!(c, '+' | '-' | '*') => Some(c),
-            _ => None,
-        }
     }
 
     /// For a log of the keys (`OTLED_KEYLOG`): where the typing is. None
@@ -3474,11 +3255,11 @@ impl Editor {
         Outcome::Done
     }
 
-    fn do_key(&mut self, key: Key) -> Outcome {
+    fn do_key(&mut self, key: Key, input: Input, form: Form) -> Outcome {
         // Keep the note's continuation while entering a search or changing
         // Search Options.
         let held = self.note.is_some() || self.prompt.is_some();
-        let outcome = self.take_key(key);
+        let outcome = self.take_key(key, input, form);
         if !held
             && !matches!(outcome, Outcome::NoMatch | Outcome::ClipText)
             && self.prefix.is_none()
@@ -3490,8 +3271,7 @@ impl Editor {
         outcome
     }
 
-    fn take_key(&mut self, key: Key) -> Outcome {
-        use Command::*;
+    fn take_key(&mut self, key: Key, input: Input, form: Form) -> Outcome {
         if let Some(notice) = self.notice.take() {
             let outcome = self.answer(notice, key);
             if let Some(to) = self.after_box.take() {
@@ -3502,134 +3282,97 @@ impl Editor {
         if self.prompt.is_some() {
             return self.prompt_key(key);
         }
-        if let Some(first) = self.prefix.take() {
-            return self.second_key(first, key);
+        self.prefix = None;
+        // A failed or canceled exit also leaves note undo grouping intact.
+        if let Some(note) = self
+            .note
+            .as_mut()
+            .filter(|_| input != Input::Run(Command::Exit))
+        {
+            note.end_typing();
         }
-        if let Some(outcome) = self.argument_key(key) {
-            return outcome;
-        }
-        if key.base == Base::Char('4') && key.ctrl && !key.alt && !key.shift {
-            return Outcome::Leave;
-        }
-        if self.note.is_some() {
-            return self.note_key(None, key);
-        }
-        let none = !key.ctrl && !key.alt && !key.shift;
-        let shift = !key.ctrl && !key.alt && key.shift;
-        let ctrl = key.ctrl && !key.alt && !key.shift;
-        let alt = !key.ctrl && key.alt && !key.shift;
-        let alt_shift = !key.ctrl && key.alt && key.shift;
-        let ctrl_alt = key.ctrl && key.alt && !key.shift;
-        let command = match key.base {
-            Base::Up if none => PreviousHeadline,
-            Base::Down if none => NextHeadline,
-            Base::PageUp if none => PreviousScreen,
-            Base::PageDown if none => NextScreen,
-            Base::PageUp if ctrl => StartOfFile,
-            Base::PageDown if ctrl => EndOfFile,
-            Base::Home if ctrl => StartOfWindow,
-            Base::End if ctrl => EndOfWindow,
-            Base::Char('w') if ctrl => ScrollUp,
-            Base::Char('z') if ctrl => ScrollDown,
-            Base::Left if none => PreviousChar,
-            Base::Right if none => NextChar,
-            Base::Char('a') if ctrl => PreviousWord,
-            Base::Char('f') if ctrl => NextWord,
-            Base::Home if none => StartOfLine,
-            Base::End if none => EndOfLine,
-            // Not the tab key, which is Headline Demote.
-            Base::Char('i') if ctrl => InsertTab,
-            Base::Backspace if none => DeletePreviousChar,
-            Base::Delete if none => DeleteChar,
-            Base::Char('t') if ctrl => DeleteWord,
-            Base::Keypad('+') if none => OpenOneLevel,
-            Base::Keypad('-') if none => CloseOneLevel,
-            Base::Keypad('+') if ctrl => OpenAllLevels,
-            Base::Keypad('-') if ctrl => CloseAllLevels,
-            // For a keyboard without a keypad; SKPlus has no such keys.
-            Base::Char('=') if alt => OpenOneLevel,
-            Base::Char('-') if alt => CloseOneLevel,
-            Base::Char('=') if ctrl_alt => OpenAllLevels,
-            Base::Char('-') if ctrl_alt => CloseAllLevels,
-            Base::Enter if none => InsertHeadline,
-            Base::Enter if alt => InsertHeadlineDeeper,
-            Base::Char('y') if ctrl => DeleteHeadline,
-            Base::Left if ctrl => Promote,
-            Base::Tab if shift => Promote,
-            Base::Right if ctrl => Demote,
-            Base::Tab if none => Demote,
-            Base::Up if ctrl => MoveUp,
-            Base::Down if ctrl => MoveDown,
-            Base::F(9) | Base::Keypad('*') if none => Note,
-            Base::F(7) if none => MarkStart,
-            Base::F(8) if none => MarkEnd,
-            Base::F(1) if none => return Outcome::Help,
-            Base::Char('u') if alt => return Outcome::Url,
-            // Nor versions that its saves have replaced.
-            Base::Char('h') if alt => return Outcome::Lost,
-            // *Insert Time & Date at Cursor*, which SKPlus has on `c-q t` only.
-            Base::Char('d') if ctrl => return Outcome::Date,
-            Base::Char('k' | 'q') if ctrl => {
+        match input {
+            Input::Modal => unreachable!("handled above"),
+            Input::Prefix(_) => {
                 self.prefix = Some(key);
-                return Outcome::Prefix;
+                Outcome::Prefix
             }
-            // Nor an undo of whatever was changed.
-            Base::Backspace if (alt || alt_shift) && self.read_only => return Outcome::ReadOnly,
-            Base::Backspace if alt => return self.undo(),
-            Base::Backspace if alt_shift => return self.redo(),
-            // Nor tags that say when a headline matters, or that it is done.
-            Base::Char('x') if alt => return self.mark_done(),
-            Base::Char('f') if alt => return Outcome::Filters,
-            Base::Char('r') if alt => return self.filter_again(),
-            // Nor a hoist.
-            Base::Char('[') if alt => return self.hoist(),
-            Base::Char(']') if alt => return self.unhoist(),
-            // Nor a way back from a WikiWord's headline, and forward again.
-            Base::Left if alt => return self.go_back(),
-            Base::Right if alt => return self.go_forward(),
-            // Any other character goes into the headline.
-            Base::Char(c) | Base::Keypad(c) if none => return self.type_char(c),
-            _ => return Outcome::Unknown(key),
-        };
-        self.run(command)
+            Input::Run(command) => self.execute(command, form),
+            Input::Ignore => Outcome::Done,
+            Input::Cancel => {
+                self.finish_argument();
+                Outcome::Done
+            }
+            Input::Field => self.edit_argument(key),
+            Input::Invalid(cmd) => Self::invalid_argument(cmd, form),
+            Input::Unknown if form != Form::Bare => Outcome::BadArgument,
+            Input::Unknown => Outcome::Unknown(key),
+            Input::Type(_) if self.note.is_some() => self.note_edit(input),
+            Input::Type(c) => self.type_char(c),
+        }
     }
 
-    /// The second key of `c-k` or `c-q`. It counts the same with or without Ctrl.
-    fn second_key(&mut self, first: Key, key: Key) -> Outcome {
-        if self.note.is_some() {
-            return self.note_key(Some(first), key);
+    /// Both immediate and argument-taking commands arrive here. Only the
+    /// keymap knows which keystrokes (or sequences) select them.
+    fn execute(&mut self, command: Command, form: Form) -> Outcome {
+        use Command::*;
+        match command {
+            ExitHint => Outcome::ExitHint,
+            Exit => Outcome::Leave,
+            Save => {
+                self.finish_argument();
+                Outcome::Save
+            }
+            Abandon => Outcome::Abandon,
+            Help => Outcome::Help,
+            Lost => Outcome::Lost,
+            WriteBlock => self.write_asks(),
+            Date => Outcome::Date,
+            DateAtEnd => Outcome::DateAtEnd,
+            MarkDone => self.mark_done(),
+            Filters => Outcome::Filters,
+            FilterAgain => self.filter_again(),
+            Hoist => self.hoist(),
+            HoistBlock => self.hoist_block(),
+            Unhoist => self.unhoist(),
+            Back => self.go_back(),
+            Forward => self.go_forward(),
+            Arg | LastText => self.begin_argument(command == LastText),
+            ClipText if self.argument_count() < 2 => Outcome::ClipText,
+            ClipText => Outcome::BadArgument,
+            FindForward => self.find_direction(Direction::Forward),
+            FindBackward => self.find_direction(Direction::Backward),
+            OpenOutline if form == Form::Bare => Outcome::OpenOutline(None),
+            OpenLink if form == Form::Bare => Outcome::Url,
+            OpenTarget | OpenLink | OpenOutline => self.follow_argument(command == OpenOutline),
+            Reverse => self.reverse(),
+            Insert if matches!(form, Form::Empty | Form::Text) => self.insert_in_argument(),
+            Insert => self.insert_clipboard(),
+            Cut => self.cut_selection(),
+            Export if form == Form::Bare => self.export_clipboard(),
+            Export | Copy => self.copy_selection(command == Export),
+            Import => Outcome::Import,
+            PreviousChar | NextChar if form != Form::Bare => {
+                self.move_argument(command == NextChar);
+                Outcome::Done
+            }
+            CloseNote => {
+                self.close_note();
+                Outcome::Done
+            }
+            PreviousNote | NextNote if self.note.is_some() => {
+                self.close_note();
+                self.other_note(command == NextNote);
+                Outcome::Done
+            }
+            Undo | Redo if self.read_only => Outcome::ReadOnly,
+            SearchReplace | SearchOptions => self.run(command),
+            _ if self.note.is_some() => self.note_edit(Input::Run(command)),
+            Undo => self.undo(),
+            Redo => self.redo(),
+            PreviousPosition if self.previous.is_none() => Outcome::NoPrevious,
+            _ => self.run(command),
         }
-        let letter = match key.base {
-            Base::Char(c) if !key.alt => c.to_ascii_lowercase(),
-            _ => return Outcome::Unknown(key),
-        };
-        let command = match (first.base, letter) {
-            (Base::Char('k'), 'd') => return Outcome::Save,
-            (Base::Char('k'), 'q') => return Outcome::Abandon,
-            // SKPlus's writes the block to a text file.
-            (Base::Char('k'), 'w') => return self.write_asks(),
-            (Base::Char('k'), '[') => return self.hoist_block(),
-            (Base::Char('q'), 'p') => Command::PreviousPosition,
-            (Base::Char('q'), 'y') => Command::DeleteRest,
-            (Base::Char('q'), 'w') => Command::PreviousNote,
-            (Base::Char('q'), 'z') => Command::NextNote,
-            (Base::Char('k'), 'l') => Command::MarkLine,
-            (Base::Char('k'), 'h') => Command::MarkHide,
-            (Base::Char('q'), 'b') => Command::StartOfBlock,
-            (Base::Char('q'), 'k') => Command::EndOfBlock,
-            (Base::Char('k'), 'c') => Command::BlockCopy,
-            (Base::Char('k'), 'v') => Command::BlockTransfer,
-            (Base::Char('k'), 'y') => Command::BlockDelete,
-            (Base::Char('q'), 'a') => Command::SearchReplace,
-            (Base::Char('q'), 'o') => Command::SearchOptions,
-            (Base::Char('q'), 'u') => return Outcome::DateAtEnd,
-            _ => return Outcome::Unknown(key),
-        };
-        // SKPlus takes no more keys after this; see `previous`.
-        if command == Command::PreviousPosition && self.previous.is_none() {
-            return Outcome::NoPrevious;
-        }
-        self.run(command)
     }
 
     fn run(&mut self, command: Command) -> Outcome {
@@ -3725,6 +3468,7 @@ impl Editor {
                 self.prompt = Some(Prompt::Replace { text, with: None });
             }
             Command::SearchOptions => self.prompt = Some(Prompt::Options { row: 0 }),
+            _ => unreachable!("not an outline edit: {command:?}"),
         }
         self.keep_last_column_clear();
         Outcome::Done
@@ -4411,56 +4155,24 @@ impl Editor {
         self.open_note();
     }
 
-    /// A key while a note's window is open; `first` is the `c-k` or `c-q` it
-    /// completes. What the key changed in the note is in the headline at once,
-    /// and a note left without text is no note. `esc` closes the window; from
-    /// inside it `c-q w` and `c-q z` close it and then go on to another note.
-    fn note_key(&mut self, first: Option<Key>, key: Key) -> Outcome {
-        let note = self.note.as_mut().expect("a note's window is open");
-        let step = note.key(first, key, self.read_only);
+    /// Reflect edits in the headline immediately, including undo in an open note.
+    fn note_edit(&mut self, input: Input) -> Outcome {
+        let note = self.note.as_mut().expect("a note is open");
+        let step = note.edit(input, self.read_only);
         if note.edited() {
             self.lines[self.cur].note = note.bytes();
-            self.changed = key.base != Base::Backspace || !key.alt || self.differs_from_save();
+            self.changed = !matches!(input, Input::Run(Command::Undo | Command::Redo))
+                || self.differs_from_save();
         }
         match step {
             Step::ReadOnly => Outcome::ReadOnly,
             Step::Done => Outcome::Done,
-            Step::Prefix => {
-                self.prefix = Some(key);
-                Outcome::Prefix
-            }
-            Step::Close => {
-                self.close_note();
-                Outcome::Done
-            }
-            Step::PreviousNote | Step::NextNote => {
-                self.close_note();
-                self.other_note(step == Step::NextNote);
-                Outcome::Done
-            }
-            Step::Help => Outcome::Help,
             Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
             Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
-            Step::Url => Outcome::Url,
-            Step::Back => self.go_back(),
-            Step::Forward => self.go_forward(),
-            Step::Date => Outcome::Date,
-            // The outline's search, from the note's cursor on.
-            Step::Replace if self.read_only => Outcome::ReadOnly,
-            Step::Replace => {
-                let text = Field::offer(&self.search.replace_text);
-                self.prompt = Some(Prompt::Replace { text, with: None });
-                Outcome::Done
-            }
-            Step::Options => {
-                self.prompt = Some(Prompt::Options { row: 0 });
-                Outcome::Done
-            }
             Step::NothingToUndo => Outcome::NothingToUndo,
             Step::NothingToRedo => Outcome::NothingToRedo,
             Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
-            Step::Unknown(key) => Outcome::Unknown(key),
         }
     }
 
@@ -5744,7 +5456,7 @@ mod tests {
                 }
                 let key = otled_key(&mut ed, key);
                 let outcome = if !second
-                    && Editor::plain_f2(key)
+                    && key == Key::parse("f2").unwrap()
                     && ed.notice().is_none()
                     && ed.prompt().is_none()
                 {
@@ -9029,8 +8741,10 @@ mod tests {
         let mut ed = Editor::new();
         ed.set_clock(monday_noon());
         keys(&mut ed, "text:@wed");
-        assert_eq!(keys(&mut ed, "kp-center c-s")[1], Outcome::Save);
-        assert_eq!(ed.text(), b"@261209");
+        assert_eq!(keys(&mut ed, "kp-center c-s")[1], Outcome::BadArgument);
+        assert!(ed.argument_active());
+        assert_eq!(ed.text(), b"@wed");
+        keys(&mut ed, "esc");
         for prefix in ["f10 x", "f10 x bksp", "f10 f10", "f10 f10 f10"] {
             keys(&mut ed, prefix);
             assert_eq!(keys(&mut ed, "c-s"), [Outcome::BadArgument]);
@@ -9164,6 +8878,111 @@ mod tests {
         assert_eq!(ed.note().unwrap().line_and_col(), (3, 21));
     }
 
+    #[test]
+    fn assignments_only_capture_keys_in_the_requested_context() {
+        let mut ed = Editor::new();
+        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "c-p e")
+            .unwrap();
+        ed.rebind(View::Outline, Command::Copy, &[Form::Selection], "x")
+            .unwrap();
+        keys(&mut ed, "f10 x");
+        assert_eq!(ed.argument_field().unwrap().text, b"x");
+        keys(&mut ed, "esc a f10 left x");
+        assert_eq!(ed.text_clipboard, [b"a"]);
+        keys(&mut ed, "f9 c-p x");
+        assert_eq!(ed.note().unwrap().bytes().as_deref(), Some(&b"x"[..]));
+        keys(&mut ed, "esc");
+        assert_eq!(keys(&mut ed, "c-p e"), [Outcome::Prefix, Outcome::Leave]);
+    }
+
+    #[test]
+    fn extra_escape_preserves_the_current_typing_run() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "a esc b a-bksp");
+        assert_eq!(ed.text(), b"");
+    }
+
+    #[test]
+    fn aliases_can_be_reassigned_by_view_and_argument_form() {
+        let mut ed = Editor::new();
+        ed.rebind(
+            View::Outline,
+            Command::Reverse,
+            &[Form::Selection],
+            "F6, c-p r",
+        )
+        .unwrap();
+        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "F6")
+            .unwrap();
+        keys(&mut ed, "text:abc home f10 right right");
+        assert_eq!(keys(&mut ed, "c-s"), [Outcome::BadArgument]);
+        assert_eq!(keys(&mut ed, "f6"), [Outcome::Done]);
+        assert_eq!(ed.text(), b"bac");
+        keys(&mut ed, "home f10 right right c-p c-r");
+        assert_eq!(ed.text(), b"abc");
+        keys(&mut ed, "home c-s");
+        assert_eq!(ed.text(), b"bac");
+        assert_eq!(keys(&mut ed, "f6"), [Outcome::Leave]);
+        keys(&mut ed, "f9 text:abc home f10 right right c-s");
+        assert_eq!(ed.note().unwrap().bytes().as_deref(), Some(&b"bac"[..]));
+        assert_eq!(keys(&mut ed, "c-4"), [Outcome::Leave]);
+        ed.switch_to(Editor::new());
+        assert_eq!(keys(&mut ed, "f6"), [Outcome::Leave]);
+        assert!(matches!(keys(&mut ed, "c-4")[0], Outcome::Unknown(_)));
+        assert_eq!(keys(&mut Editor::new(), "c-4"), [Outcome::Leave]);
+    }
+
+    #[test]
+    fn remapped_commands_keep_date_and_note_undo_rules() {
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        ed.rebind(
+            View::Outline,
+            Command::Arg,
+            &Command::Arg.forms(View::Outline),
+            "c-p a",
+        )
+        .unwrap();
+        ed.rebind(
+            View::Outline,
+            Command::Copy,
+            &Command::Copy.forms(View::Outline),
+            "F6",
+        )
+        .unwrap();
+        ed.rebind(View::Outline, Command::Save, &[Form::Triple], "F6")
+            .unwrap();
+        keys(&mut ed, "text:@wed c-p a left left left left F6");
+        assert_eq!(ed.text_clipboard, [b"@wed"]);
+        assert_eq!(ed.text(), b"@261209");
+        keys(&mut ed, "a-bksp c-p a c-p a c-p a");
+        assert_eq!(keys(&mut ed, "F2"), [Outcome::BadArgument]);
+        assert_eq!(keys(&mut ed, "F6"), [Outcome::Save]);
+        assert_eq!(ed.text(), b"@261209");
+        assert!(!ed.argument_active());
+        ed.rebind(View::Note, Command::Undo, &[Form::Bare], "F6")
+            .unwrap();
+        keys(&mut ed, "f9");
+        ed.set_changed(false);
+        keys(&mut ed, "text:abc F6");
+        assert!(!ed.changed());
+        assert!(ed.note().unwrap().bytes().is_none());
+    }
+
+    #[test]
+    fn a_remapped_command_cannot_bypass_an_argument_or_question() {
+        let mut ed = Editor::new();
+        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "F6")
+            .unwrap();
+        keys(&mut ed, "f10 text:abc");
+        assert_eq!(keys(&mut ed, "F6"), [Outcome::BadArgument]);
+        assert_eq!(ed.argument_field().unwrap().text, b"abc");
+        keys(&mut ed, "esc c-q a F6");
+        assert!(ed.prompt().is_some());
+        keys(&mut ed, "esc");
+        assert_eq!(keys(&mut ed, "F6"), [Outcome::Leave]);
+    }
+
     /// The list that `f1` shows has every key that is a command and no other,
     /// in the outline and in a note.
     #[test]
@@ -9222,8 +9041,8 @@ mod tests {
             let listed: BTreeSet<String> = fresh()
                 .key_list()
                 .iter()
-                .flat_map(|group| group.commands)
-                .flat_map(|(keys, _)| keys.split(", "))
+                .flat_map(|group| &group.commands)
+                .flat_map(|(keys, _)| keys.trim_start_matches("Arg x3 ").split(", "))
                 .map(String::from)
                 .collect();
 

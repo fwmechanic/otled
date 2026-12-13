@@ -6,8 +6,8 @@
 //! of the real program (the `note-` cases under `testdata/cases/`, described in
 //! `about_skplus/outliner_behavior.md`); the outline's tests replay them.
 
+use crate::command::{Command, Input};
 use crate::history::History;
-use crate::key::{Base, Key, KeyGroup};
 use crate::outline::{cp437_byte, screen_char};
 use crate::url::{self, Url};
 use crate::wiki;
@@ -40,153 +40,15 @@ const LINE_END: &[u8] = b"\r\n";
 pub(crate) enum Step {
     ReadOnly,
     Done,
-    /// `c-k` or `c-q`: the next key completes the command.
-    Prefix,
-    /// `esc`: back to the outline.
-    Close,
-    /// `c-q w` and `c-q z`: to the note of another headline.
-    PreviousNote,
-    NextNote,
-    /// `f1`: show the list of keys.
-    Help,
     /// The key would have made a line, or the note, longer than it can be.
     LineFull,
     NoteFull,
     /// The key was taken, and the note is now longer than SKPlus's Notepad holds.
     BeyondSkplus,
-    /// `a-u`: open a URL of the note.
-    Url,
-    /// `a-left` and `a-right`: back to where `a-u` left for a WikiWord's
-    /// headline, and forward again. The outline's.
-    Back,
-    Forward,
-    /// `c-d`: type the time and date at the cursor.
-    Date,
-    /// `c-q a`: the outline's *Search Replace*, which starts at the note's
-    /// cursor; and `c-q o`, its *Search Options*.
-    Replace,
-    Options,
     /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
     NothingToUndo,
     NothingToRedo,
     NoSuchChar(char),
-    Unknown(Key),
-}
-
-/// A note's keys, for the list that `f1` shows while a note's window is open:
-/// every key `Note::key` takes as a command. The names are otled's, after the
-/// handbook's names for what the same keys do in a headline; its chapter on the
-/// Notepad is not in about_skplus/cmds_key_mappings.md.
-pub const KEYS: &[KeyGroup] = &[
-    KeyGroup {
-        title: "Moving in a note",
-        commands: &[
-            ("up", "Go to Previous Line"),
-            ("down", "Go to Next Line"),
-            ("pgup", "Go to Previous Screen"),
-            ("pgdn", "Go to Next Screen"),
-            ("c-home", "Go to Start of Window"),
-            ("c-end", "Go to End of Window"),
-            ("c-pgup", "Go to Start of Note"),
-            ("c-pgdn", "Go to End of Note"),
-            ("c-q p", "Go to Previous Position"),
-            ("c-w", "Scroll Up"),
-            ("c-z", "Scroll Down"),
-            ("left", "Go to Previous Character"),
-            ("right", "Go to Next Character"),
-            ("c-a", "Go to Previous Word"),
-            ("c-f", "Go to Next Word"),
-            ("home", "Go to Start of Line"),
-            ("end", "Go to End of Line"),
-        ],
-    },
-    KeyGroup {
-        title: "Inserting",
-        commands: &[
-            ("c-d", "Insert Time & Date at Cursor"),
-            ("enter", "New Line"),
-            ("tab, c-i", "Tab, to under the line above"),
-        ],
-    },
-    KeyGroup {
-        title: "Deleting",
-        commands: &[
-            ("bksp", "Delete Previous Character"),
-            ("del", "Delete Character"),
-            ("c-t", "Delete Word"),
-            ("c-q y", "Delete Rest of Line"),
-            ("c-y", "Delete Line"),
-        ],
-    },
-    KeyGroup {
-        title: "Undo",
-        commands: &[
-            ("a-bksp", "Undo last change to the note"),
-            ("as-bksp", "Redo it"),
-        ],
-    },
-    KeyGroup {
-        title: "Searching",
-        commands: &[
-            ("F3", "Find forward"),
-            ("F4", "Find backward"),
-            ("c-q a", "Search Replace"),
-            ("c-q o", "Search Options"),
-        ],
-    },
-    KeyGroup {
-        title: "Notes",
-        commands: &[
-            ("esc", "Close the note"),
-            ("c-4", "Save changes and exit"),
-            ("c-c", "Selection or clipboard to desktop"),
-            ("c-v", "Desktop to session clipboard"),
-            ("a-y", "Cliptext: desktop first line as Arg"),
-            ("kp-center, F10", "Arg (twice for regex find)"),
-            ("a-d", "Lasttext: edit last Arg or selection"),
-            ("c-x", "With Arg: cut selected text"),
-            ("kp+, as-c", "With Arg: copy selected text"),
-            ("ins", "Paste session text or fill Arg"),
-            ("a-u", "Open URL or WikiWord (Arg)"),
-            ("F2", "Open target (three Args save)"),
-            ("c-s", "Swap or reverse (empty Arg saves)"),
-            ("c-o", "Open outline (list or Arg filename)"),
-            ("a-left", "Go back to where a-u came from"),
-            ("a-right", "Go forward again"),
-            ("c-q w", "Go to Previous Attached Note"),
-            ("c-q z", "Go to Next Attached Note"),
-            ("F1", "This list of keys"),
-        ],
-    },
-];
-
-/// A command of the Notepad, by the handbook's name for it where it has one.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Command {
-    Up,
-    Down,
-    Left,
-    Right,
-    WordLeft,
-    WordRight,
-    LineStart,
-    LineEnd,
-    PageUp,
-    PageDown,
-    Start,
-    End,
-    WindowStart,
-    WindowEnd,
-    ScrollUp,
-    ScrollDown,
-    Previous,
-    NewLine,
-    Tab,
-    DeleteBefore,
-    Delete,
-    DeleteWord,
-    DeleteLine,
-    DeleteRest,
 }
 
 /// The text of one note, cut into its lines, with the cursor and the window on it.
@@ -454,102 +316,53 @@ impl Note {
 
     // ---- keys ----
 
-    /// Give the note a key; `first` is the `c-k` or `c-q` it completes, if any.
-    pub(crate) fn key(&mut self, first: Option<Key>, key: Key, read_only: bool) -> Step {
+    /// Execute an already resolved edit. Shared commands stay in Editor.
+    pub(crate) fn edit(&mut self, input: Input, read_only: bool) -> Step {
         use Command::*;
         self.edited = false;
-        // Any key but a typed character ends a stretch of typing.
-        self.history.key();
-        let none = !key.ctrl && !key.alt && !key.shift;
-        let ctrl = key.ctrl && !key.alt && !key.shift;
-        let alt = !key.ctrl && key.alt && !key.shift;
-        let alt_shift = !key.ctrl && key.alt && key.shift;
-        let command = match first {
-            // The second key counts the same with or without Ctrl.
-            Some(first) => {
-                let letter = match key.base {
-                    Base::Char(c) if !key.alt => c.to_ascii_lowercase(),
-                    _ => return Step::Unknown(key),
+        let command = match input {
+            Input::Type(c) => {
+                if read_only {
+                    return Step::ReadOnly;
+                }
+                let Some(byte) = cp437_byte(c) else {
+                    return Step::NoSuchChar(c);
                 };
-                match (first.base, letter) {
-                    (Base::Char('q'), 'p') => Previous,
-                    (Base::Char('q'), 'y') => DeleteRest,
-                    (Base::Char('q'), 'a') => return Step::Replace,
-                    (Base::Char('q'), 'o') => return Step::Options,
-                    (Base::Char('q'), 'w') => return Step::PreviousNote,
-                    (Base::Char('q'), 'z') => return Step::NextNote,
-                    _ => return Step::Unknown(key),
-                }
+                self.history.typed();
+                return self.change(|note| note.put(byte));
             }
-            None => match key.base {
-                Base::Up if none => Up,
-                Base::Down if none => Down,
-                Base::Left if none => Left,
-                Base::Right if none => Right,
-                Base::Char('d') if ctrl => return Step::Date,
-                Base::Char('a') if ctrl => WordLeft,
-                Base::Char('f') if ctrl => WordRight,
-                Base::Home if none => LineStart,
-                Base::End if none => LineEnd,
-                Base::PageUp if none => PageUp,
-                Base::PageDown if none => PageDown,
-                Base::PageUp if ctrl => Start,
-                Base::PageDown if ctrl => End,
-                Base::Home if ctrl => WindowStart,
-                Base::End if ctrl => WindowEnd,
-                Base::Char('w') if ctrl => ScrollUp,
-                Base::Char('z') if ctrl => ScrollDown,
-                Base::Enter if none => NewLine,
-                Base::Tab if none => Tab,
-                Base::Char('i') if ctrl => Tab,
-                Base::Backspace if none => DeleteBefore,
-                Base::Delete if none => Delete,
-                Base::Char('t') if ctrl => DeleteWord,
-                Base::Char('y') if ctrl => DeleteLine,
-                Base::Esc if none => return Step::Close,
-                Base::F(1) if none => return Step::Help,
-                Base::Char('u') if alt => return Step::Url,
-                Base::Left if alt => return Step::Back,
-                Base::Right if alt => return Step::Forward,
-                Base::Backspace if (alt || alt_shift) && read_only => return Step::ReadOnly,
-                Base::Backspace if alt => return self.undo(),
-                Base::Backspace if alt_shift => return self.redo(),
-                Base::Char('k' | 'q') if ctrl => return Step::Prefix,
-                // The key that opened the window does nothing in it.
-                Base::F(9) if none => return Step::Done,
-                // Any other character goes into the note, the keypad's `*` too.
-                Base::Char(c) | Base::Keypad(c) if none => {
-                    if read_only {
-                        return Step::ReadOnly;
-                    }
-                    let Some(byte) = cp437_byte(c) else {
-                        return Step::NoSuchChar(c);
-                    };
-                    self.history.typed();
-                    return self.change(|note| note.put(byte));
-                }
-                _ => return Step::Unknown(key),
-            },
+            Input::Run(Undo) => return self.undo(),
+            Input::Run(Redo) => return self.redo(),
+            Input::Run(command) => command,
+            _ => unreachable!("expected a note edit"),
         };
         if read_only
             && matches!(
                 command,
-                NewLine | Tab | DeleteBefore | Delete | DeleteWord | DeleteLine | DeleteRest
+                NewLine
+                    | Tab
+                    | DeletePreviousChar
+                    | DeleteChar
+                    | DeleteWord
+                    | DeleteLine
+                    | DeleteRest
             )
         {
             return Step::ReadOnly;
         }
-        // The previous position is the cursor's place before a command that came
-        // by a letter key, the second key of `c-q` included. The same command
-        // by an arrow or another named key leaves it alone, and so do `c-i`
-        // and Enter.
-        let by_letter = match (first, key.base) {
-            (Some(_), _) => true,
-            (None, Base::Char(c)) => ctrl && c != 'i',
-            _ => false,
-        };
+        // SKPlus's word, scroll and deletion commands remember the
+        // previous position. Reassigning a command keeps this behavior.
         self.change(|note| {
-            if by_letter && command != Previous {
+            if matches!(
+                command,
+                PreviousWord
+                    | NextWord
+                    | ScrollUp
+                    | ScrollDown
+                    | DeleteWord
+                    | DeleteLine
+                    | DeleteRest
+            ) {
                 note.previous = (note.row, note.col);
             }
             note.run(command)
@@ -645,31 +458,31 @@ impl Note {
         // A page is the window less one row.
         let page = self.rows - 1;
         match command {
-            Command::Up => self.row = self.row.saturating_sub(1),
-            Command::Down => self.row = (self.row + 1).min(last),
-            Command::Left => self.col = self.col.saturating_sub(1),
-            Command::Right => self.col += 1,
-            Command::WordLeft => self.word_left(),
-            Command::WordRight => self.word_right(),
-            Command::LineStart => self.col = 0,
-            Command::LineEnd => self.col = len,
+            Command::PreviousLine => self.row = self.row.saturating_sub(1),
+            Command::NextLine => self.row = (self.row + 1).min(last),
+            Command::PreviousChar => self.col = self.col.saturating_sub(1),
+            Command::NextChar => self.col += 1,
+            Command::PreviousWord => self.word_left(),
+            Command::NextWord => self.word_right(),
+            Command::StartOfLine => self.col = 0,
+            Command::EndOfLine => self.col = len,
             // The window and the cursor both go a page; the cursor keeps its row.
-            Command::PageUp => {
+            Command::PreviousScreen => {
                 self.top = self.top.saturating_sub(page);
                 self.row = self.row.saturating_sub(page);
             }
             // Going down the window may end up with the note's last line alone
             // on its first row.
-            Command::PageDown => {
+            Command::NextScreen => {
                 self.top = (self.top + page).min(last);
                 self.row = (self.row + page).min(last);
             }
-            Command::Start => (self.row, self.col) = (0, 0),
-            Command::End => (self.row, self.col) = (last, self.lines[last].len()),
+            Command::StartOfNote => (self.row, self.col) = (0, 0),
+            Command::EndOfNote => (self.row, self.col) = (last, self.lines[last].len()),
             // The window's first row, and the row before its last: the cursor
             // keeps its column.
-            Command::WindowStart => self.row = self.top,
-            Command::WindowEnd => self.row = (self.top + self.rows - 2).min(last),
+            Command::StartOfWindow => self.row = self.top,
+            Command::EndOfWindow => self.row = (self.top + self.rows - 2).min(last),
             // The window goes a line toward the note's start. The cursor stays
             // on its line, but keeps off the window's last row.
             Command::ScrollUp => {
@@ -688,15 +501,15 @@ impl Note {
             }
             // The two places change: the cursor goes to the previous position,
             // and where it was is the previous position then.
-            Command::Previous => {
+            Command::PreviousPosition => {
                 let to = self.previous;
                 self.previous = (self.row, self.col);
                 (self.row, self.col) = (to.0.min(last), to.1);
             }
             Command::NewLine => self.new_line(),
             Command::Tab => self.tab(),
-            Command::DeleteBefore => self.delete_before(),
-            Command::Delete => self.delete(),
+            Command::DeletePreviousChar => self.delete_before(),
+            Command::DeleteChar => self.delete(),
             Command::DeleteWord => self.delete_word(),
             // The line goes, and the cursor to the start of the one that takes
             // its place. The note's last line is only emptied.
@@ -713,8 +526,8 @@ impl Note {
                 if self.col < len {
                     self.delete_from(self.col, len);
                 }
-            } // The line is again as it was when the cursor came to it. The
-              // cursor keeps its column.
+            }
+            _ => unreachable!("not a note edit: {command:?}"),
         }
     }
 
@@ -1261,6 +1074,8 @@ fn end_after_delete(line: &mut Vec<u8>, gone: &[u8]) {
 )]
 mod tests {
     use super::*;
+    use crate::command::{Form, Keymap, View};
+    use crate::key::{Base, Key};
 
     fn note(text: &[u8]) -> Note {
         let text = Some(text).filter(|t| !t.is_empty());
@@ -1280,10 +1095,16 @@ mod tests {
                 None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
             };
             for key in typed {
-                let step = note.key(first.take(), key, false);
-                if step == Step::Prefix {
-                    first = Some(key);
-                }
+                let input = Keymap::defaults().resolve(View::Note, Form::Bare, first.take(), key);
+                note.end_typing();
+                let step = match input {
+                    Input::Prefix(_) => {
+                        first = Some(key);
+                        Step::Done
+                    }
+                    Input::Unknown | Input::Ignore => Step::Done,
+                    _ => note.edit(input, false),
+                };
                 steps.push(step);
             }
         }

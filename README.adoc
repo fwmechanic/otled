@@ -51,9 +51,9 @@ cargo build --release
 Run the editor in a terminal that supports the kitty keyboard protocol.
 For WezTerm, set `enable_kitty_keyboard = true`.
 Press `f1` for the key list and `f9` to open a headline's note.
-To save from either view, press Arg (keypad center or `f10`) once,
-then Ctrl+S. *Ctrl+S by itself swaps two characters.*
-`c-k d` also saves from the outline.
+To save from the outline, press `c-k d`. From either view you can press
+Arg (keypad center or `f10`) three times, then `f2`. *Ctrl+4 saves changes
+and exits.* Ctrl+S swaps two characters or reverses a selection.
 `otled --keytest` reports how the terminal sends each key. Opening links
 uses `xdg-open`.
 
@@ -77,6 +77,8 @@ The built editor runs directly without this runner.
   commands, and editing state. Its editor takes named keys and returns
   rows and outcomes. Both binaries use the library, and regression tests
   can drive the editor without a terminal.
+* The link:src/command.rs[command table] declares which arguments each
+  function accepts. Both the editor and F1 Help use the same key assignments.
 * The link:src/bin/otled/[terminal application] uses Ratatui for rendering
   and Crossterm for input. Terminal input and clipboard operations stay in
   the application, with outline and note undo in the shared editor.

@@ -3,6 +3,7 @@
 use crate::file::{is_outline, OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
+use otl::command::{Command as EditorCommand, Form};
 use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
@@ -170,9 +171,6 @@ const HEADLINE_LIST_KEYS: &str = "Headlines: up, down; enter goes there, esc goe
 /// What the status line says while the list of filters is up.
 const FILTER_KEYS: &str = "Filters: up, down; enter or a letter runs one, esc goes back";
 
-/// What the status line says while the list of what the saves took away is up.
-const LOST_KEYS: &str = "Arg, f3/f4 find, enter restores, esc closes";
-
 /// What the saves took away, listed in the outline's place (`a-h`).
 struct LostList {
     rows: Vec<Lost>,
@@ -182,6 +180,7 @@ struct LostList {
     again: Vec<bool>,
     /// A text to find is being typed (Arg).
     typing: Option<String>,
+    prefix: Option<Key>,
     /// The text that was last looked for, for `f3` and `f4`.
     find: String,
 }
@@ -777,13 +776,13 @@ fn key_list_pages(
     title: Style,
 ) -> Vec<Vec<Vec<(char, Style)>>> {
     let len = |s: &str| s.chars().count();
-    let commands = || groups.iter().flat_map(|group| group.commands);
+    let commands = || groups.iter().flat_map(|group| &group.commands);
     let keys_width = commands().map(|(keys, _)| len(keys)).max().unwrap_or(0);
     // A line of the list: its text, and whether it is a title.
     let mut columns: Vec<Vec<(String, bool)>> = vec![Vec::new()];
     for group in groups {
         let mut lines = vec![(group.title.to_string(), true)];
-        for (keys, name) in group.commands {
+        for (keys, name) in &group.commands {
             lines.push((format!("  {keys:keys_width$}  {name}"), false));
         }
         let column = columns.last().expect("there is a column");
@@ -1304,6 +1303,21 @@ impl App {
         }
     }
 
+    fn binding(&self, command: EditorCommand, form: Form) -> String {
+        self.ed
+            .keymap()
+            .label(self.ed.view(), command, form)
+            .unwrap_or_else(|| command.name().to_owned())
+    }
+
+    fn find_keys(&self, form: Form) -> String {
+        format!(
+            "{}/{}",
+            self.binding(EditorCommand::FindForward, form),
+            self.binding(EditorCommand::FindBackward, form)
+        )
+    }
+
     fn key(&mut self, key: Key) {
         if self.query_review.is_some() {
             return self.query_review_key(key);
@@ -1433,7 +1447,14 @@ impl App {
             Outcome::ReviewPaste(text) => self.begin_paste(&text, PasteSource::Session(Vec::new())),
             Outcome::ReadOnly => self.refuse_read_only(),
             Outcome::Save => self.save(AfterSave::Stay, false),
-            Outcome::ExitHint => self.say("Ctrl+4 saves changes and exits"),
+            Outcome::ExitHint => {
+                let key = self.binding(EditorCommand::Exit, Form::Bare);
+                let label = key
+                    .strip_prefix("c-")
+                    .filter(|s| s.len() == 1)
+                    .map_or(key.clone(), |c| format!("Ctrl+{c}"));
+                self.say(format!("{label} saves changes and exits"));
+            }
             Outcome::Leave if self.ed.changed() => self.save(AfterSave::Leave, false),
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
@@ -1616,6 +1637,7 @@ impl App {
             rows,
             chosen: 0,
             typing: None,
+            prefix: None,
             find: String::new(),
         });
     }
@@ -1626,26 +1648,62 @@ impl App {
         self.message.clear();
         let options = *self.ed.search_options();
         let plain = !key.ctrl && !key.alt && !key.shift;
-        // A text to find is typed on the status line.
+        use EditorCommand::{Arg, FindBackward, FindForward};
+        let typing = list.typing.is_some();
+        let pending = list.prefix.is_some();
+        let command = if plain && key.base == Base::Esc {
+            list.prefix = None;
+            None
+        } else {
+            self.ed.keymap().list_command(
+                self.ed.view(),
+                if typing { Form::Text } else { Form::Bare },
+                &mut list.prefix,
+                key,
+                if typing {
+                    &[FindForward, FindBackward]
+                } else {
+                    &[Arg, FindForward, FindBackward]
+                },
+            )
+        };
+        let command = command.or_else(|| {
+            (plain && typing && !pending && list.prefix.is_none() && key.base == Base::Enter)
+                .then_some(FindForward)
+        });
+        match command {
+            Some(Arg) => {
+                list.typing = Some(String::new());
+                return;
+            }
+            Some(FindForward | FindBackward) => {
+                if let Some(text) = list.typing.take() {
+                    if text.is_empty() {
+                        return;
+                    }
+                    list.find = text;
+                }
+                let found = if command == Some(FindBackward) {
+                    list.find_row((0..list.chosen + usize::from(typing)).rev(), &options)
+                } else {
+                    list.find_row(
+                        list.chosen + usize::from(!typing)..list.rows.len(),
+                        &options,
+                    )
+                };
+                if !found {
+                    self.refuse("Search string not found");
+                }
+                return;
+            }
+            _ if pending || list.prefix.is_some() => return,
+            _ => {}
+        }
         if let Some(text) = &mut list.typing {
             match key.base {
                 Base::Char(c) if plain => text.push(c),
                 Base::Backspace => drop(text.pop()),
                 Base::Esc => list.typing = None,
-                Base::Enter | Base::F(3) | Base::F(4) if plain => {
-                    let text = list.typing.take().unwrap_or_default();
-                    if !text.is_empty() {
-                        list.find = text;
-                        let found = if key.base == Base::F(4) {
-                            list.find_row((0..=list.chosen).rev(), &options)
-                        } else {
-                            list.find_row(list.chosen..list.rows.len(), &options)
-                        };
-                        if !found {
-                            self.refuse("Search string not found");
-                        }
-                    }
-                }
                 _ => {}
             }
             return;
@@ -1657,17 +1715,6 @@ impl App {
             Base::Down => list.chosen = (list.chosen + 1).min(last),
             Base::PageUp => list.chosen = list.chosen.saturating_sub(page),
             Base::PageDown => list.chosen = (list.chosen + page).min(last),
-            Base::KeypadCenter | Base::F(10) if plain => list.typing = Some(String::new()),
-            Base::F(3) if plain => {
-                if !list.find_row(list.chosen + 1..list.rows.len(), &options) {
-                    self.refuse("Search string not found");
-                }
-            }
-            Base::F(4) if plain => {
-                if !list.find_row((0..list.chosen).rev(), &options) {
-                    self.refuse("Search string not found");
-                }
-            }
             Base::Esc => self.lost = None,
             Base::Enter if self.file.read_only_reason().is_some() => self.refuse_read_only(),
             Base::Enter => {
@@ -1871,7 +1918,26 @@ impl App {
                 return self.refuse_read_only();
             }
             if self.file.is_kept() {
-                return self.refuse("A kept version is not saved over: c-k q leaves it as it is");
+                let abandon = self
+                    .ed
+                    .keymap()
+                    .label(
+                        otl::command::View::Outline,
+                        EditorCommand::Abandon,
+                        Form::Bare,
+                    )
+                    .unwrap();
+                let leave = if self.ed.note().is_some() {
+                    format!(
+                        "{} then {abandon}",
+                        self.binding(EditorCommand::CloseNote, Form::Bare)
+                    )
+                } else {
+                    abandon
+                };
+                return self.refuse(format!(
+                    "A kept version is not saved over: {leave} leaves it as it is"
+                ));
             }
             match self.file.save(&self.ed.to_otl(), confirmed) {
                 Ok(Save::Changed) => {
@@ -2319,7 +2385,7 @@ impl App {
             (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
                 let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
                 (
-                    format!("Taken away by a save, {at} of {of}: {LOST_KEYS}"),
+                    format!("Taken away by a save, {at} of {of}: Arg, {} find, enter restores, esc closes", self.find_keys(Form::Text)),
                     false,
                 )
             }
@@ -2342,11 +2408,20 @@ impl App {
             }
             (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
                 let text = match self.ed.argument_count() {
-                    2 => "Arg x2: F3/F4 use regex",
-                    3.. => "Arg x3: F2 saves the outline",
-                    _ => "Arg: select or type",
+                    2 if self.ed.argument_form() == Form::Stream => {
+                        "Arg x2: select a single line to find".to_owned()
+                    }
+                    2 => format!(
+                        "Arg x2: {} use regex",
+                        self.find_keys(self.ed.argument_form())
+                    ),
+                    3.. => format!(
+                        "Arg x3: {} saves the outline",
+                        self.binding(EditorCommand::Save, Form::Triple)
+                    ),
+                    _ => "Arg: select or type".to_owned(),
                 };
-                (text.to_string(), false)
+                (text, false)
             }
             // With nothing else to say, what the time tag at the cursor is
             // worth at this moment.
@@ -2867,6 +2942,86 @@ mod tests {
     }
 
     #[test]
+    fn help_and_hints_follow_session_assignments() {
+        use otl::command::{Command as Cmd, View};
+        let (mut app, scratch) = app("remap-help");
+        for (command, form, names) in [
+            (Cmd::Save, Form::Triple, "F6"),
+            (Cmd::Exit, Form::Bare, "c-5"),
+            (Cmd::FindBackward, Form::Empty, "F11"),
+        ] {
+            app.ed
+                .rebind(View::Outline, command, &[form], names)
+                .unwrap();
+        }
+        keys(&mut app, "esc");
+        assert_eq!(app.message, "Ctrl+5 saves changes and exits");
+        keys(&mut app, "f1");
+        let help = draw(&mut app, 200, 120).rows.join("\n");
+        assert!(help.contains("Arg x3 F6") && !help.contains("Arg x3 F2"));
+        assert!(help.contains("c-5") && !help.contains("c-4"));
+        keys(&mut app, "esc x f10 f10");
+        assert!(draw(&mut app, 80, 6).rows[0].contains("F3/F11 use regex"));
+        keys(&mut app, "f10");
+        assert!(draw(&mut app, 80, 6).rows[0].contains("F6 saves the outline"));
+        keys(&mut app, "f6");
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert!(!app.leaving);
+    }
+
+    #[test]
+    fn a_multiline_selection_does_not_offer_regex_find() {
+        let (mut app, _scratch) = app("stream-hint");
+        keys(&mut app, "f9 a enter b f10 f10 left left");
+        assert_eq!(app.ed.argument_form(), Form::Stream);
+        assert!(draw(&mut app, 80, 6).rows[0].contains("select a single line"));
+    }
+
+    #[test]
+    fn recovery_takes_a_bound_find_direction_before_the_enter_default() {
+        use otl::command::{Command as Cmd, View};
+        let (mut app, _scratch) = app("remap-recovery-enter");
+        app.ed
+            .rebind(View::Outline, Cmd::FindBackward, &[Form::Text], "enter")
+            .unwrap();
+        keys(&mut app, "down down c-y c-k d c-pgdn up c-y c-k d a-h");
+        assert!(draw(&mut app, 96, 8).rows[0].contains("F3/enter find"));
+        keys(&mut app, "down f10 c l o s e d enter");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn recovery_uses_remapped_find_keys_without_running_document_commands() {
+        use otl::command::{Command as Cmd, View};
+        let (mut app, _scratch) = app("remap-recovery");
+        app.ed
+            .rebind(
+                View::Outline,
+                Cmd::Arg,
+                &Cmd::Arg.forms(View::Outline),
+                "F6",
+            )
+            .unwrap();
+        app.ed
+            .rebind(
+                View::Outline,
+                Cmd::FindForward,
+                &Cmd::FindForward.forms(View::Outline),
+                "c-p s",
+            )
+            .unwrap();
+        keys(&mut app, "down down c-y c-k d a-h F6 d e e p c-p s");
+        assert_eq!(app.lost.as_ref().unwrap().find, "deep");
+        assert!(!app.ed.argument_active());
+        keys(&mut app, "c-p enter");
+        assert!(app.lost.is_some());
+        keys(&mut app, "esc");
+        assert!(app.lost.is_none() && app.ed.prefix().is_none());
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
     fn f1_lists_the_keys_until_the_next_key() {
         let (mut app, _scratch) = app("keys");
         keys(&mut app, "down f1");
@@ -2890,12 +3045,12 @@ mod tests {
         assert!(next.rows[0].starts_with("═ Keys, page 2 of 2:"));
         let (buffer, _) = cells(&mut app, 120, 50);
         let next_bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
-        let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
+        let titles: usize = app.ed.key_list().iter().map(|g| g.title.len()).sum();
         assert_eq!(bold.len() + next_bold.len(), titles);
 
         // Every command is on a page under its keys.
         let all: Vec<_> = rows.iter().chain(&next.rows).collect();
-        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
+        for (keys, name) in app.ed.key_list().iter().flat_map(|group| &group.commands) {
             assert!(
                 all.iter()
                     .any(|line| line.contains(name) && line.contains(keys)),
@@ -2937,7 +3092,7 @@ mod tests {
         assert!(app.help.is_none());
         // Between them the six pages have every command once.
         let seen = seen.join("\n");
-        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
+        for (keys, name) in app.ed.key_list().iter().flat_map(|group| &group.commands) {
             let lines = seen.lines().filter(|line| line.contains(name)).count();
             assert_eq!(lines, 1, "{keys}: {name}");
         }
@@ -2975,7 +3130,7 @@ mod tests {
             .any(|row| row.contains("esc") && row.contains("Close the note")));
         assert!(rows
             .iter()
-            .any(|row| row.contains("a-bksp") && row.contains("Undo last change to the note")));
+            .any(|row| row.contains("a-bksp") && row.contains("Undo last change")));
         // The note is as it was, and still open.
         keys(&mut app, "x");
         let Drawn { rows, cursor, .. } = draw(&mut app, 120, 40);
@@ -4663,7 +4818,9 @@ mod tests {
         assert!(whens.iter().all(stamped), "{whens:?}");
         let Drawn { rows, cursor, bar } = draw(&mut app, 100, 8);
         assert!(
-            rows[0].starts_with(&format!("═ Taken away by a save, 1 of 4: {LOST_KEYS} ═")),
+            rows[0].starts_with(
+                "═ Taken away by a save, 1 of 4: Arg, F3/F4 find, enter restores, esc closes ═"
+            ),
             "{}",
             rows[0]
         );
@@ -4845,7 +5002,9 @@ mod tests {
         keys(&mut old, "c-4");
         assert!(old.refused && !old.leaving);
         assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
-        keys(&mut old, "c-k q y");
+        keys(&mut old, "f9 c-4");
+        assert!(old.message.contains("esc then c-k q"));
+        keys(&mut old, "esc c-k q y");
         assert!(old.leaving);
         assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
         // Unchanged, it is left as any outline is.
@@ -6121,22 +6280,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_arg_ctrl_s_saves_in_both_views_and_bare_ctrl_s_does_not() {
-        let (mut app, scratch) = app("save-ctrl-s");
-        keys(&mut app, "c-s");
+    fn ctrl_s_only_swaps_or_reverses_and_an_empty_arg_never_saves() {
+        let (mut app, scratch) = app("no-save-ctrl-s");
+        keys(&mut app, "c-s kp-center c-s");
         assert_eq!(app.ed.current().unwrap().text, b" Atop");
-        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        keys(&mut app, "kp-center c-s");
-        assert_eq!(app.message, "Saved");
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
-        assert_eq!(scratch.kept(), [OUTLINE]);
-        keys(&mut app, "f9 a b home c-s f10 c-s");
-        assert_eq!(app.message, "Saved");
+        assert!(app.ed.argument_active() && app.refused);
+        keys(&mut app, "esc f9 a b home c-s f10 c-s");
+        assert!(app.ed.argument_active() && app.refused);
         assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"ba"[..]));
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
-        assert!(!app.ed.changed() && app.ed.note().is_some());
-        keys(&mut app, "a-bksp");
         assert!(app.ed.changed());
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        assert!(scratch.kept().is_empty());
+        keys(&mut app, "esc a-bksp");
         assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"ab"[..]));
     }
 
@@ -6308,6 +6463,18 @@ mod tests {
         let (mut clean, _scratch) = self::app("abandon-clean");
         keys(&mut clean, "c-k q");
         assert!(clean.leaving);
+    }
+
+    #[test]
+    fn canceling_exit_keeps_the_current_note_typing_run() {
+        let (mut app, scratch) = app("cancel-exit");
+        fs::write(&scratch.path, b"external change").unwrap();
+        keys(&mut app, "f9 a c-4");
+        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Leave)));
+        keys(&mut app, "esc b a-bksp");
+        assert!(app.ed.note().is_some() && !app.ed.changed());
+        assert!(app.ed.current().unwrap().note.is_none());
+        assert_eq!(fs::read(&scratch.path).unwrap(), b"external change");
     }
 
     #[test]
