@@ -3172,7 +3172,12 @@ mod tests {
         assert!(next.rows[0].starts_with("═ Keys, page 2 of 2:"));
         let (buffer, _) = cells(&mut app, 120, 50);
         let next_bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
-        let titles: usize = app.ed.key_list().iter().map(|g| g.title.len()).sum();
+        let titles: usize = app
+            .ed
+            .key_list()
+            .iter()
+            .map(|g| g.title.chars().count())
+            .sum();
         assert_eq!(bold.len() + next_bold.len(), titles);
 
         // Every command is on a page under its keys.
@@ -3236,6 +3241,32 @@ mod tests {
         assert_eq!(app.help, Some(5));
         keys(&mut app, "pgup pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
+    }
+
+    #[test]
+    fn f1_separates_clipboard_transfers_from_text_edits_in_both_views() {
+        let (mut app, _scratch) = app("help-clipboards");
+        for view in ["f1", "esc f9 f1"] {
+            keys(&mut app, view);
+            let rows = draw(&mut app, 80, 130).rows;
+            let section = |title: &str| {
+                let start = rows.iter().position(|row| row == title).unwrap();
+                rows[start + 1..]
+                    .iter()
+                    .take_while(|row| row.starts_with("  "))
+                    .map(|row| row.trim_start().split_once("  ").unwrap().0)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(section("Arguments"), ["kp-center, F10", "a-d", "a-y"]);
+            assert_eq!(
+                section("OTL text ↔ session clipboard"),
+                ["kp+, as-c", "c-x", "ins"]
+            );
+            assert_eq!(
+                section("Session clipboard ↔ desktop clipboard"),
+                ["c-c", "c-v"]
+            );
+        }
     }
 
     #[test]

@@ -123,11 +123,11 @@ commands! {
     WriteBlock [NOARG] "c-k w" "Block Write to a new .OTL file";
     Arg [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "kp-center, F10" "Arg (twice for regex find)";
     LastText [NOARG, NULLARG, BOXARG] "a-d" "Lasttext: edit last Arg or selection";
-    Cut [BOXARG, STREAMARG] "c-x" "With Arg: cut selected text";
-    Copy [BOXARG, STREAMARG] "kp+, as-c" "With Arg: copy selected text";
-    Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text or fill Arg";
-    Export [NOARG, BOXARG, STREAMARG] "c-c" "Selection or clipboard to desktop";
-    Import [NOARG] "c-v" "Desktop to session clipboard";
+    Cut [BOXARG, STREAMARG] "c-x" "Cut selection to session clipboard";
+    Copy [BOXARG, STREAMARG] "kp+, as-c" "Copy selection to session clipboard";
+    Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text into OTL or Arg";
+    Export [NOARG, BOXARG, STREAMARG] "c-c" "Selection or session text → desktop";
+    Import [NOARG] "c-v" "Desktop → session clipboard (no paste)";
     ClipText [NOARG, NULLARG] "a-y" "Cliptext: desktop first line as Arg";
     MarkDone [NOARG] "a-x" "Mark headline done, or not done";
     Filters [NOARG] "a-f" "Filter headlines by their tags";
@@ -634,6 +634,10 @@ impl Keymap {
     }
 }
 
+const ARGUMENTS: Group = ("Arguments", &[Arg, LastText, ClipText]);
+const OTL_CLIPBOARD: Group = ("OTL text ↔ session clipboard", &[Copy, Cut, Insert]);
+const DESKTOP_CLIPBOARD: Group = ("Session clipboard ↔ desktop clipboard", &[Export, Import]);
+
 const OUTLINE: &[Group] = &[
     (
         "Moving",
@@ -695,6 +699,7 @@ const OUTLINE: &[Group] = &[
         ],
     ),
     ("Notes", &[Note, PreviousNote, NextNote, Back, Forward]),
+    ARGUMENTS,
     (
         "Searching",
         &[FindForward, FindBackward, SearchReplace, SearchOptions],
@@ -712,10 +717,8 @@ const OUTLINE: &[Group] = &[
             WriteBlock,
         ],
     ),
-    (
-        "Clipboard",
-        &[Arg, LastText, Cut, Copy, Insert, Export, Import, ClipText],
-    ),
+    OTL_CLIPBOARD,
+    DESKTOP_CLIPBOARD,
     ("Tags", &[MarkDone, Filters, FilterAgain]),
     (
         "File",
@@ -769,23 +772,18 @@ const NOTE: &[Group] = &[
         ],
     ),
     ("Undo", &[Undo, Redo]),
+    ARGUMENTS,
     (
         "Searching",
         &[FindForward, FindBackward, SearchReplace, SearchOptions],
     ),
+    OTL_CLIPBOARD,
+    DESKTOP_CLIPBOARD,
     (
         "Notes",
         &[
             CloseNote,
             Exit,
-            Export,
-            Import,
-            ClipText,
-            Arg,
-            LastText,
-            Cut,
-            Copy,
-            Insert,
             OpenTarget,
             Save,
             Reverse,

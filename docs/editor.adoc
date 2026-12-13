@@ -80,7 +80,10 @@ With Num Lock on, the key types `5`.
   characters reverse (`abc` becomes `cba`). Undo either edit with `a-bksp`.
 * With an empty Arg, Ctrl+S leaves the argument active. Select text or press `esc` to cancel.
 
-== Session and desktop clipboards
+== OTL text and the session clipboard
+
+The session clipboard belongs to otled. Press Arg and use `left` or
+`right` to select text in a headline or note.
 
 [cols="1,3",options="header"]
 |===
@@ -88,17 +91,27 @@ With Num Lock on, the key types `5`.
 |`kp+` or `as-c` (Alt+Shift+C) |Copy selected text to the session clipboard.
 |`c-x` |Cut selected text to the session clipboard.
 |`ins` |Paste session text at the cursor or replace the selection.
-|`c-c` |Export the selection to the desktop. With no selection, export the session clipboard.
-|`c-v` |Import desktop text into the session clipboard. Press `ins` to insert it.
 |===
 
-* Exporting a selection leaves the session clipboard intact. Importing
-  text leaves the document alone. You can do either in a read-only session.
-* When the clipboard contains only links, `ins` and terminal paste append
+* Each cut or insertion is one undo step. Open a note to paste multiline text.
+* If the pasted text contains only links, `ins` and terminal paste append
   them to the current headline's note, even if headline text is selected.
-* Paste multiline session text into an open note. Each cut or insertion
-  is one undo step. While entering an Arg, `ins` inserts one line of session
-  text into the argument. Use `a-y` to start an Arg from the desktop.
+* In an Arg field, `ins` accepts only single-line session text.
+
+== Session and desktop clipboards
+
+[cols="1,3",options="header"]
+|===
+|Key |Action
+|`c-c` |Copy the session clipboard to the desktop. With a selection, copy it directly to the desktop and leave the session clipboard intact.
+|`c-v` |Copy desktop text to the session clipboard. Press `ins` to insert it.
+|===
+
+Neither command pastes into a headline or note. Both work in a read-only session.
+
+=== Using desktop text directly
+
+* `a-y` starts an Arg with the first line of the desktop clipboard.
 * To paste directly, use your terminal's paste shortcut. For ordinary text,
   a single line goes into the headline and multiple lines go into its note.
   In an open note, the text goes at the cursor. In an Arg field, a terminal
