@@ -1471,7 +1471,6 @@ impl App {
         self.ed.set_clock(Clock::of((self.now)()));
         let outcome = match self.ed.key(key) {
             Outcome::Date => self.ed.date(&date_text((self.now)())),
-            Outcome::DateAtEnd => self.ed.date_at_end(&date_text((self.now)())),
             outcome => outcome,
         };
         self.respond(outcome);
@@ -1479,7 +1478,7 @@ impl App {
 
     fn respond(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Done | Outcome::Prefix | Outcome::Date | Outcome::DateAtEnd => {}
+            Outcome::Done | Outcome::Prefix | Outcome::Date => {}
             Outcome::ReviewPaste(text) => self.begin_paste(&text, PasteSource::Session(Vec::new())),
             Outcome::ReadOnly => self.refuse_read_only(),
             Outcome::Save => self.save(AfterSave::Stay, false),
@@ -2743,7 +2742,7 @@ mod tests {
         let original = content(&view);
         keys(&mut view, "right down up f7 f8 a-[ a-]");
         for command in [
-            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "ins", "a-bksp", "c-k d",
+            "x", "del", "enter", "a-x", "c-d", "c-q a", "c-k y", "ins", "a-bksp", "c-k d",
         ] {
             keys(&mut view, command);
             assert!(
@@ -3048,6 +3047,8 @@ mod tests {
             ("kp-", "kp-  CloseOneLevel (NOARG)  Cut (BOXARG)"),
             ("as-x", "as-x  Cut (BOXARG)"),
             ("c-x", "c-x  unassigned"),
+            ("c-i", "c-i  unassigned"),
+            ("c-q u", "c-q u  unassigned"),
             ("c-s", "c-s  Reverse (NOARG+BOXARG)"),
             ("a-t", "a-t  Tell (NOARG)"),
             ("x", "x  type 'x' (NOARG)"),
@@ -3073,6 +3074,8 @@ mod tests {
         assert_eq!(app.message, "as-x  Cut (BOXARG+STREAMARG)");
         keys(&mut app, "a-t c-x");
         assert_eq!(app.message, "c-x  unassigned");
+        keys(&mut app, "a-t c-i");
+        assert_eq!(app.message, "c-i  Tab (NOARG)");
         keys(&mut app, "a-t c-k d");
         assert_eq!(app.message, "c-k d  unassigned");
         keys(&mut app, "b a-bksp");
@@ -4624,9 +4627,7 @@ mod tests {
         assert_eq!(opened.borrow().len(), 4);
     }
 
-    /// `c-d` types the time and date as k_edit does, by this machine's clock:
-    /// into a headline, into a note, and with `c-q u` as a new headline at the
-    /// outline's end.
+    /// `c-d` types the time and date at the cursor in a headline or a note.
     #[test]
     fn c_d_types_the_time_and_date() {
         let (mut app, _scratch) = app("date");
@@ -4650,12 +4651,6 @@ mod tests {
         // Another timestamp inserts without overwriting.
         keys(&mut app, "home ins c-d");
         assert_eq!(text(&app, 0), format!("{date}A{date} top"));
-        // At the outline's end, as a headline of its own.
-        let headlines = app.ed.headlines().len();
-        keys(&mut app, "c-q u");
-        assert_eq!(app.ed.headlines().len(), headlines + 1);
-        assert_eq!(text(&app, headlines), date.trim_end());
-        assert_eq!(app.ed.line_and_level(), Some((headlines + 1, 1)));
         // In a note, at the cursor; the note's undo takes it back.
         keys(&mut app, "f9 c-d");
         assert_eq!(app.ed.note().unwrap().window()[0], date.trim_end());

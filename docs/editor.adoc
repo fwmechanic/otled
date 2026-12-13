@@ -278,8 +278,8 @@ outlines inside otled.
 
 == Dates and filters
 
-* `c-d` inserts the date, time and weekday (`20261205_1254 Sat`). `c-q u`
-  starts a new headline with them at the end of the outline.
+* `c-d` inserts the date, time and weekday (`20261205_1254 Sat`) at the
+  cursor in a headline or note.
 * Recognized time tags appear in cyan in a headline. `@261209` means December 9, 2026.
   `@20261209` also works, and `@261209_1500` adds a time. `@<261209`
   means before that day and `@>261209` means from then on. With the cursor

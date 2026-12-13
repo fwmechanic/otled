@@ -82,6 +82,17 @@ in the 15 `note-position-set-` cases for delete, delete-before, down, join,
 left, line-end, line-start, note-end, note-start, page-down, page-up, right,
 up, window-end and window-start.
 
+Two SKPlus insertion commands are unassigned in the outline. The replay
+checks the resulting differences in these recordings.
+
+- `c-i` (*Insert Tab*) used to add spaces to the next tab stop in a
+  headline (`tab-at-start`, `tab-mid`, `tab-twice`, `tab-at-end`,
+  `previous-kept-tab`). In an open note, `c-i` still works like `tab`.
+- `c-q u` (*Insert Time & Date at End of File*) used to append a dated
+  headline (`date-at-end`, `date-at-end-deep`, `date-at-end-hidden`,
+  `date-at-end-previous`). An empty outline stays empty in both programs
+  (`date-at-end-empty`).
+
 ## The file
 
 - SKPlus exits on `esc` in the outline. In otled, pressing `esc` once
@@ -243,14 +254,12 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 
 ## The time and date
 
-- *Insert Time & Date at Cursor* (`c-d`) and *Insert Time & Date at
-  End of File* (`c-q u`) are SKPlus's commands in all but the text they
-  type. SKPlus types `12:54pm Dec 05,2026`; otled types `20261205_1254 Sat `,
+- *Insert Time & Date at Cursor* is on `c-d` in otled and `c-q t` in
+  SKPlus. SKPlus types `12:54pm Dec 05,2026`. otled types `20261205_1254 Sat `,
   the date, the time and the weekday by this machine's clock, with a space
   behind for what is typed next. That is what k_edit's `dttag` types.
-- At a headline's end, and in a headline of its own, the space is not in
-  the text, since a headline's text does not end in spaces; the cursor is
-  behind it all the same.
+- At a headline's end, the cursor moves past the trailing space even
+  though the headline's text omits it.
 - A headline without room for all of it gets none of it, and the status
   line says that a headline holds 254 characters. SKPlus puts its date in
   and cuts the headline off behind its 255th character (`date-no-room`).
@@ -270,8 +279,8 @@ SKPlus counts these as changes too, though they change nothing:
   `col-past-end-delete`, `no-join-on-del`, `no-join-on-del-wordstar`);
 - `bksp` beyond the end, which only moves the cursor
   (`col-past-end-delete-before`);
-- a space or `c-i` at the end, which is not kept (`trail-type`,
-  `trail-type-home-end`, `trail-type-leave-and-back`, `tab-at-end`);
+- a space at the end, which is not kept (`trail-type`,
+  `trail-type-home-end`, `trail-type-leave-and-back`);
 - *Block Mark Start* or *Block Mark End* that marks what is marked already
   (`block-start-after-save`);
 - *Block Transfer* that leaves the block where it is

@@ -81,9 +81,7 @@ commands! {
     NextWord [NOARG] "c-f" "Go to Next Word";
     StartOfLine [NOARG] "home" "Go to Start of Line";
     EndOfLine [NOARG] "end" "Go to End of Line";
-    InsertTab [NOARG] "c-i" "Insert Tab";
     Date [NOARG] "c-d" "Insert Time & Date at Cursor";
-    DateAtEnd [NOARG] "c-q u" "Insert Time & Date at End of File";
     InsertHeadline [NOARG] "enter" "Insert Headline Current Level";
     InsertHeadlineDeeper [NOARG] "a-enter" "Insert Headline Deeper Level";
     DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
@@ -664,16 +662,7 @@ const OUTLINE: &[Group] = &[
             EndOfLine,
         ],
     ),
-    (
-        "Inserting",
-        &[
-            InsertTab,
-            Date,
-            DateAtEnd,
-            InsertHeadline,
-            InsertHeadlineDeeper,
-        ],
-    ),
+    ("Inserting", &[Date, InsertHeadline, InsertHeadlineDeeper]),
     (
         "Deleting",
         &[

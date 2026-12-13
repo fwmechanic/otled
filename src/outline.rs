@@ -409,9 +409,6 @@ pub enum Outcome {
     /// `c-d`: type the time and date at the cursor: give
     /// `Editor::date` the text, which the host's clock has.
     Date,
-    /// `c-q u`: the time and date as a new headline at the outline's end: give
-    /// `Editor::date_at_end` the text.
-    DateAtEnd,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
     /// `a-bksp` with no change to take back, and `as-bksp` with none to put
@@ -969,7 +966,7 @@ pub const SKPLUS_COLS: usize = 78;
 /// The column of a top-level headline's text.
 const TEXT_COL: usize = 3;
 
-/// Tab stops are this far apart, counted from `TEXT_COL`.
+/// The distance between tab stops when pasting text.
 const TAB: usize = 8;
 
 /// The most characters two headlines may have together to be joined.
@@ -1549,44 +1546,6 @@ impl Editor {
             }) => Outcome::NoteBeyondSkplus,
             Ok(_) => Outcome::Done,
         }
-    }
-
-    /// *Insert Time & Date at End of File* (`c-q u`): a new headline of the top
-    /// level at the outline's end, with the text; the cursor goes behind it.
-    /// The previous position stays what it was. An outline without a headline
-    /// gets none, as in SKPlus. Not while a note's window is open.
-    pub fn date_at_end(&mut self, text: &str) -> Outcome {
-        if self.read_only {
-            return Outcome::ReadOnly;
-        }
-        self.step(|ed| ed.do_date_at_end(text))
-    }
-
-    fn do_date_at_end(&mut self, text: &str) -> Outcome {
-        let busy = self.notice.is_some() || self.prompt.is_some() || self.note.is_some();
-        if busy || self.lines.is_empty() {
-            return Outcome::Done;
-        }
-        let mut bytes = match line_bytes(text, 0) {
-            Ok(bytes) => bytes,
-            Err(NotPasted::NoSuchChar(c)) => return Outcome::NoSuchChar(c),
-            Err(_) => return Outcome::Done,
-        };
-        bytes.truncate(MAX_TEXT_CHARS);
-        // A headline's text does not end in spaces; the cursor can be behind them.
-        let behind = bytes.len();
-        while bytes.last() == Some(&b' ') {
-            bytes.pop();
-        }
-        self.prefix = None;
-        let mut new = Headline::empty(0, self.lines[self.lines.len() - 1].no_indent);
-        new.text = bytes;
-        self.lines.push(new);
-        self.changed = true;
-        self.jump_to(self.lines.len() - 1);
-        self.set_pos(behind);
-        self.keep_last_column_clear();
-        Outcome::Done
     }
 
     /// Bring back a headline that a save took away, with those below it that
@@ -3348,7 +3307,6 @@ impl Editor {
             Lost => Outcome::Lost,
             WriteBlock => self.write_asks(),
             Date => Outcome::Date,
-            DateAtEnd => Outcome::DateAtEnd,
             MarkDone => self.mark_done(),
             Filters => Outcome::Filters,
             FilterAgain => self.filter_again(),
@@ -3400,8 +3358,7 @@ impl Editor {
         if self.read_only
             && matches!(
                 command,
-                InsertTab
-                    | DeletePreviousChar
+                DeletePreviousChar
                     | DeleteChar
                     | DeleteWord
                     | DeleteRest
@@ -3436,7 +3393,6 @@ impl Editor {
             Command::NextWord => self.next_word(),
             Command::StartOfLine => self.set_pos(0),
             Command::EndOfLine => self.set_pos(self.text().len()),
-            Command::InsertTab => self.insert_tab(),
             Command::DeletePreviousChar => self.delete_previous_char(),
             Command::DeleteChar => self.delete_char(),
             Command::DeleteWord => self.delete_word(),
@@ -4571,13 +4527,6 @@ impl Editor {
         Outcome::Done
     }
 
-    /// *Insert Tab*: spaces up to the next tab stop. The stops are eight columns
-    /// apart.
-    fn insert_tab(&mut self) {
-        let stop = TEXT_COL + ((self.col - TEXT_COL) / TAB + 1) * TAB;
-        while self.col < stop && self.put(b' ') == Outcome::Done {}
-    }
-
     /// *Delete Previous Character*. Beyond the end of the text there is none, and
     /// the cursor only steps back. At the start of the text the headline joins
     /// the one before it.
@@ -5502,12 +5451,9 @@ mod tests {
                     Outcome::Save => ed.set_changed(false),
                     // The program types the time and date; here they are the
                     // ones SKPlus typed, if it typed any.
-                    Outcome::Date | Outcome::DateAtEnd => {
+                    Outcome::Date => {
                         let text = skplus_date(&read("out.OTL")).unwrap_or_default();
-                        match outcome {
-                            Outcome::Date => ed.date(&text),
-                            _ => ed.date_at_end(&text),
-                        };
+                        ed.date(&text);
                     }
                     _ => {}
                 }
@@ -6203,11 +6149,11 @@ mod tests {
         assert_eq!(ed.bring_back(&lost[0]), None);
     }
 
-    /// The time and date: the keys ask the program for them, and `Editor::date`
-    /// and `Editor::date_at_end` put its text in. What SKPlus does with its own
+    /// `c-d` asks the program for the time and date, and `Editor::date`
+    /// puts the text at the cursor. What SKPlus does with its own
     /// is in the recordings (`date-...`, `note-date`).
     #[test]
-    fn the_date_goes_in_where_the_keys_say() {
+    fn the_date_goes_in_at_the_cursor() {
         let texts = |ed: &Editor| -> Vec<String> {
             let lines = ed.lines.iter();
             lines
@@ -6221,10 +6167,6 @@ mod tests {
         // The keys only ask; nothing has changed yet.
         assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
         assert!(matches!(keys(&mut ed, "c-q t")[1], Outcome::Unknown(_)));
-        assert_eq!(
-            keys(&mut ed, "c-q u"),
-            [Outcome::Prefix, Outcome::DateAtEnd]
-        );
         assert!(!ed.changed());
         // At the cursor, which goes behind it.
         assert_eq!(ed.date(date), Outcome::Done);
@@ -6251,22 +6193,13 @@ mod tests {
         assert_eq!(ed.date(date), Outcome::Done);
         assert_eq!(ed.headlines()[1].text.len(), MAX_TEXT_CHARS - 1);
         assert_eq!(ed.pos(), MAX_TEXT_CHARS);
-        // At the end: a new headline of the top level, the cursor behind the text.
-        keys(&mut ed, "c-pgup");
-        assert_eq!(ed.date_at_end(date), Outcome::Done);
-        assert_eq!(texts(&ed)[2], date.trim_end());
-        assert_eq!(ed.line_and_level(), Some((3, 1)));
-        assert_eq!(ed.cursor_col(), 3 + date.len());
-        // In a note, at the cursor; not as a headline at the end while it is open.
+        // In a note, at the cursor.
         keys(&mut ed, "c-pgup f9 text:on space");
         assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
         assert_eq!(ed.date(date), Outcome::Done);
         assert_eq!(ed.note().unwrap().window()[0], "on 20261205_1146 Sat");
         assert_eq!(ed.note().unwrap().line_and_col(), (1, 22));
-        assert_eq!(ed.date_at_end(date), Outcome::Done);
-        assert_eq!(texts(&ed).len(), 3);
-        // (An outline without a headline gets none: `date-empty`,
-        // `date-at-end-empty`.)
+        assert_eq!(texts(&ed).len(), 2);
     }
 
     /// An outline for the searches in notes: "apple pie" with a note of three
@@ -7065,7 +6998,6 @@ mod tests {
                 }
                 let outcome = match ed.key(Key::parse(key).unwrap()) {
                     Outcome::Date => ed.date("20261205_1146 Sat "),
-                    Outcome::DateAtEnd => ed.date_at_end("20261205_1146 Sat "),
                     outcome => outcome,
                 };
                 if outcome == Outcome::Save {
@@ -8499,20 +8431,27 @@ mod tests {
         }
     }
 
-    /// Keys beyond the recordings: the keypad's characters are typed (but for
-    /// `*`, which opens the note), and the two-key commands take their second
-    /// key with or without Ctrl.
     #[test]
-    fn keys_that_no_recording_has() {
+    fn keypad_characters_can_be_typed() {
         let mut ed = editor("type-insert");
         keys(&mut ed, "kp7 kp/ kp.");
         assert!(ed.headlines()[0].text.starts_with(b"7/.alpha"));
+    }
+
+    #[test]
+    fn retired_insert_keys_leave_the_outline_alone() {
         let mut ed = editor("tab-mid");
-        keys(&mut ed, "down right right right c-i home");
-        assert_eq!(ed.headlines()[1].text, b"sho   rt");
-        assert_eq!(ed.cursor_col(), 5);
-        assert_eq!(keys(&mut ed, "end text:Z"), [Outcome::Done, Outcome::Done]);
-        assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
+        keys(&mut ed, "down right right right");
+        let before = (ed.to_otl(), ed.cursor_place());
+        for command in ["c-i", "c-q u", "c-q c-u"] {
+            assert!(
+                matches!(keys(&mut ed, command).last(), Some(Outcome::Unknown(_))),
+                "{command}"
+            );
+            assert_eq!((ed.to_otl(), ed.cursor_place()), before);
+            assert!(!ed.changed());
+            assert!(ed.prefix().is_none());
+        }
     }
 
     #[test]
@@ -9197,12 +9136,41 @@ mod tests {
         }
     }
 
+    // SKPlus appended a dated headline. otled leaves the outline and cursor alone.
+    const NO_DATE_HEADLINE: &[&str] = &[
+        "key",
+        "file",
+        "line and level",
+        "rows",
+        "bar",
+        "changed",
+        "cursor",
+    ];
+
     /// Recordings that otled must NOT replay the same, each for a difference listed
     /// in about_skplus/otled_differences.md, with what the replay is to differ in:
     /// that and nothing else (named as `replay` names it, in its order). They are
     /// kept as the record of what SKPlus does; `at_the_limit` and
     /// `the_window_comes_back` say what otled does instead.
     const DIFFERENT_ON_PURPOSE: &[(&str, &[&str])] = &[
+        // Retired outline insert commands. Each unassigned key is reported
+        // once. The note's Tab command still accepts Ctrl+I.
+        ("date-at-end", NO_DATE_HEADLINE),
+        ("date-at-end-deep", NO_DATE_HEADLINE),
+        ("date-at-end-hidden", NO_DATE_HEADLINE),
+        ("date-at-end-empty", &["key"]),
+        ("date-at-end-previous", &["key", "file", "rows", "changed"]),
+        (
+            "tab-at-start",
+            &["key", "file", "rows", "changed", "cursor"],
+        ),
+        ("tab-mid", &["key", "file", "rows", "changed", "cursor"]),
+        (
+            "tab-twice",
+            &["key", "key", "file", "rows", "changed", "cursor"],
+        ),
+        ("tab-at-end", &["key", "changed", "cursor"]),
+        ("previous-kept-tab", &["key", "file", "rows", "changed"]),
         // Dedicated movement and deletion keys leave the note's previous
         // position alone, unlike the retired SKPlus letter shortcuts.
         (
@@ -9317,11 +9285,10 @@ mod tests {
         ("no-join-on-del-wordstar", &["changed"]),
         // bksp beyond the end, which only moves the cursor:
         ("col-past-end-delete-before", &["changed"]),
-        // a space or a tab at the end, which is not kept:
+        // a space at the end, which is not kept:
         ("trail-type", &["changed"]),
         ("trail-type-home-end", &["changed"]),
         ("trail-type-leave-and-back", &["changed"]),
-        ("tab-at-end", &["changed"]),
         // Block Mark Start that marks what is marked already, a transfer that
         // leaves the block where it is, and a copy that finds nothing to copy,
         // the marked headlines being hidden:
@@ -9706,11 +9673,10 @@ mod tests {
             ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "..a1", "C"]
         );
 
-        // The time and date at the outline's end are behind the last part,
-        // wherever the cursor is.
+        // A sibling inserted after the closed last part follows its descendants.
         let mut ed = parts_hoisted();
-        keys(&mut ed, "up");
-        ed.date_at_end("20261207_1200 Mon ");
+        keys(&mut ed, "kp- end enter");
+        assert_eq!(ed.date("20261207_1200 Mon "), Outcome::Done);
         assert_eq!(
             shape(&ed),
             [
@@ -9719,7 +9685,7 @@ mod tests {
                 ".a2",
                 "B",
                 ".b1",
-                ".b2",
+                ".b2+",
                 "..deep",
                 ".20261207_1200 Mon",
                 "C"
@@ -10515,12 +10481,12 @@ mod tests {
         );
         assert_eq!(sound(&ed), Ok(()));
 
-        // A paste of several lines and the time and date at the outline's end
-        // are each one change.
+        // A multiline paste and a date at the cursor are each one change.
         ed.paste("first\nsecond").unwrap();
         assert_eq!(shape(&ed), ["top", ".kid[first/second]"]);
-        ed.date_at_end("20261205_1146 Sat ");
-        assert_eq!(shape(&ed).len(), 3);
+        keys(&mut ed, "end");
+        assert_eq!(ed.date("20261205_1146 Sat "), Outcome::Done);
+        assert_eq!(shape(&ed), ["top", ".kid20261205_1146 Sat[first/second]"]);
         keys(&mut ed, "a-bksp");
         assert_eq!(shape(&ed), ["top", ".kid[first/second]"]);
         keys(&mut ed, "a-bksp");
