@@ -1395,6 +1395,14 @@ impl App {
                 Ok(text) => self.paste(&text),
                 Err(why) => self.refuse(format!("Not pasted: {why}")),
             },
+            Outcome::CopySelection(text) => {
+                self.copied = Some(text);
+                self.say("Copied selection to both clipboards");
+            }
+            Outcome::CutText => self.say("Cut to the internal clipboard"),
+            Outcome::NeedSelection => self.refuse("Select text first"),
+            Outcome::BadArgument => self.refuse("That key cannot use this Arg. Esc cancels"),
+            Outcome::MultilineField => self.refuse("Arg takes one line"),
             Outcome::CopiedText => self.say("Copied selected text"),
             Outcome::PastedText => self.say("Pasted from the internal clipboard"),
             Outcome::EmptyClipboard => self.refuse("The internal clipboard is empty"),
@@ -1634,6 +1642,9 @@ impl App {
                 self.ed.go_to_headline(*at);
             }
             [] if self.file.read_only_reason().is_some() => self.refuse_read_only(),
+            [] if wiki.word.chars().count() > otl::format::MAX_TEXT_CHARS => {
+                self.refuse("A headline holds 254 characters")
+            }
             [] => {
                 self.wiki_word = Some(wiki.word);
                 self.asking = Some(Asking::MakeHeadline);
@@ -2039,8 +2050,7 @@ impl App {
         // until a key answers.
         let notice = self.ed.notice();
         // A box that asks for a text is on the status line too: SKPlus's words
-        // for it, and the text so far, with the cursor behind it. Of a text
-        // too long for the window its end shows. A refusal takes the box's
+        // for it and the text around the cursor. A refusal takes the box's
         // place until the next key.
         let prompt = self.ed.prompt().filter(|_| self.help.is_none());
         let field = match prompt {
@@ -2055,7 +2065,7 @@ impl App {
             Some(Prompt::Options { .. }) => None,
             None if self.help.is_none() => {
                 let asks = match self.ed.argument_count() {
-                    2 => "Regex:",
+                    2 => "Arg x2:",
                     3.. => "Arg x3:",
                     _ => "Arg:",
                 };
@@ -2064,6 +2074,7 @@ impl App {
             None => None,
         };
         let boxed = field.is_some();
+        let mut after_cursor = 0;
         let field = field
             .filter(|_| self.message.is_empty())
             .map(|(asks, field)| {
@@ -2086,8 +2097,16 @@ impl App {
                     asks
                 };
                 let room = width.saturating_sub(before + len(asks) + 4);
-                let from = field.text.len().saturating_sub(room);
-                let text: String = field.text[from..].iter().map(|&b| screen_char(b)).collect();
+                let from = field
+                    .cursor
+                    .saturating_sub(room / 2)
+                    .min(field.text.len().saturating_sub(room));
+                let end = (from + room).min(field.text.len());
+                after_cursor = end - field.cursor;
+                let text: String = field.text[from..end]
+                    .iter()
+                    .map(|&b| screen_char(b))
+                    .collect();
                 (asks, text, field.offered())
             });
         let options = matches!(prompt, Some(Prompt::Options { .. }));
@@ -2164,7 +2183,7 @@ impl App {
             }
             (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
                 let text = match self.ed.argument_count() {
-                    2 => "Regex: select or type",
+                    2 => "Arg x2: F3/F4 use regex",
                     3.. => "Arg x3: F2 saves the outline",
                     _ => "Arg: select or type",
                 };
@@ -2284,7 +2303,8 @@ impl App {
             put(&mut line, " ", plain);
         }
         // The cursor: a space behind a question, right behind a text.
-        let question_end = asks.then_some(line.len() - usize::from(typed));
+        let question_end =
+            asks.then_some(line.len().saturating_sub(usize::from(typed) + after_cursor));
         if asks {
             put(&mut line, "  ", plain);
         }
@@ -2692,7 +2712,10 @@ mod tests {
         assert!(!rows[0].contains("T.OTL"));
         assert_eq!(cursor.1, 0);
         assert!(bar.is_empty());
-        assert_eq!(rows[1], format!("Moving{}Headlines", " ".repeat(48)));
+        assert_eq!(
+            rows[1].split_whitespace().collect::<Vec<_>>(),
+            ["Moving", "Headlines"]
+        );
         assert!(rows[2].contains("Go to Previous Headline"));
         assert!(rows[2].contains("Headline Open One Level"));
         let (buffer, _) = cells(&mut app, 120, 50);
@@ -3947,8 +3970,8 @@ mod tests {
         let row = &draw(&mut app, 60, 6).rows[1];
         assert!(row.ends_with(&format!("A{date} top")), "{row}");
         assert_eq!(app.message, "");
-        // SKPlus's own key for it does the same, and nothing is typed over.
-        keys(&mut app, "home ins c-q t");
+        // Another timestamp inserts without overwriting.
+        keys(&mut app, "home ins c-d");
         assert_eq!(text(&app, 0), format!("{date}A{date} top"));
         // At the outline's end, as a headline of its own.
         let headlines = app.ed.headlines().len();
@@ -3961,8 +3984,7 @@ mod tests {
         assert_eq!(app.ed.note().unwrap().window()[0], date.trim_end());
         keys(&mut app, "a-bksp");
         assert_eq!(app.ed.note().unwrap().window()[0], "");
-        // What SKPlus has on c-d is on a-d.
-        keys(&mut app, "esc c-pgup home a-d a-d");
+        keys(&mut app, "esc c-pgup home right right");
         assert_eq!(draw(&mut app, 60, 6).cursor, (5, 1));
     }
 
@@ -5314,7 +5336,7 @@ mod tests {
         assert!(app.refused && !app.ed.changed());
         keys(&mut app, "x y a-bksp");
         assert_eq!(app.message, "");
-        assert!(app.ed.changed());
+        assert!(!app.ed.changed());
         assert_eq!(app.ed.current().unwrap().note, None);
         keys(&mut app, "as-bksp");
         assert_eq!(app.message, "");
@@ -5389,6 +5411,49 @@ mod tests {
     }
 
     #[test]
+    fn desktop_clipboard_and_editable_arg_use_the_selection_and_field_cursor() {
+        let (mut app, _scratch) = app("exchange");
+        keys(&mut app, "f10 right right c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("A "));
+        keys(&mut app, "f10 x y left ins");
+        let screen = draw(&mut app, 50, 8);
+        assert!(screen.rows[0].contains("Arg: xA y"));
+        assert_eq!(
+            screen.cursor.0 as usize,
+            screen.rows[0].chars().position(|c| c == 'y').unwrap()
+        );
+        app.clipboard = Box::new(|| Ok("from desktop".into()));
+        keys(&mut app, "esc f10 c-v esc end ins");
+        assert_eq!(app.ed.current().unwrap().text, b"A topfrom desktop");
+        keys(&mut app, "a-d left");
+        let screen = draw(&mut app, 20, 5);
+        assert_eq!(
+            screen.rows[0].chars().nth(screen.cursor.0 as usize),
+            Some('p')
+        );
+        keys(&mut app, "home right");
+        let screen = draw(&mut app, 20, 5);
+        assert!(screen.rows[0].contains("Arg: fro"));
+        assert_eq!(
+            screen.cursor.0 as usize,
+            screen.rows[0].chars().position(|c| c == 'f').unwrap() + 1
+        );
+    }
+
+    #[test]
+    fn an_overlong_wikiword_cannot_create_a_truncated_target() {
+        let (mut app, _scratch) = app("long-word");
+        keys(&mut app, "f10");
+        let word = "A".repeat(300);
+        app.paste(&word);
+        keys(&mut app, "f2");
+        assert!(app.asking.is_none());
+        assert!(app.message.contains("254"));
+        assert_eq!(app.ed.make_headline(&word), Outcome::Full);
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
     fn arg_opens_explicit_urls_paths_and_wiki_words() {
         let (mut app, scratch) = app("arg-link");
         let opened = opened(&mut app);
@@ -5436,6 +5501,15 @@ mod tests {
         keys(&mut app, "f10 left left left left left left left left a-u");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         assert_eq!(opened.borrow().len(), 6);
+        keys(&mut app, "f10");
+        app.paste("\"named file.OTL\"");
+        keys(&mut app, "f2");
+        assert_eq!(opened.borrow()[6], path.to_str().unwrap());
+        let link = format!("https://example.org/{}?foo=123", "q".repeat(270));
+        keys(&mut app, "f10");
+        app.paste(&link);
+        keys(&mut app, "a-u");
+        assert_eq!(opened.borrow()[7], link);
     }
 
     #[test]
@@ -5476,6 +5550,59 @@ mod tests {
         keys(&mut app, "as-bksp");
         assert_eq!(app.ed.to_otl(), saved);
         assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn retyping_a_saved_edit_and_more_cannot_lose_the_extra_text() {
+        for (name, suffix) in [("redo", "a-bksp as-bksp"), ("undo", "right z a-bksp")] {
+            let (mut app, scratch) = app(name);
+            keys(&mut app, "home x c-k d a-bksp x y");
+            keys(&mut app, suffix);
+            let wanted = app.ed.to_otl();
+            assert!(app.ed.current().unwrap().text.starts_with(b"xy"));
+            keys(&mut app, "esc");
+            assert!(app.leaving);
+            assert_eq!(fs::read(&scratch.path).unwrap(), wanted);
+        }
+    }
+
+    #[test]
+    fn undoing_a_note_edit_keeps_unsaved_marks() {
+        let (mut app, scratch) = app("note-mark");
+        keys(&mut app, "f7 f9 x a-bksp esc");
+        assert!(app.ed.changed());
+        keys(&mut app, "esc");
+        assert_ne!(fs::read(&scratch.path).unwrap(), OUTLINE);
+    }
+
+    #[test]
+    fn undoing_a_headline_change_restores_the_latest_note_redo() {
+        for hoist in [false, true] {
+            let (mut app, _scratch) = app("note-redo");
+            if hoist {
+                keys(&mut app, "down a-[");
+                assert!(app.ed.hoisted().is_some());
+            }
+            keys(
+                &mut app,
+                "f9 x f10 f10 f10 f2 y a-bksp esc z a-bksp f9 as-bksp",
+            );
+            assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"xy"[..]));
+        }
+    }
+
+    #[test]
+    fn note_history_and_dot_survive_an_open_note_save() {
+        let (mut app, _scratch) = app("note-dot");
+        keys(&mut app, "f9 x f10 f10 f10 f2 y a-bksp");
+        assert!(!app.ed.changed());
+        keys(&mut app, "as-bksp esc a-bksp f9 a-bksp");
+        assert!(app.ed.current().unwrap().note.is_none());
+        assert!(app.ed.changed());
+        keys(&mut app, "as-bksp esc");
+        assert!(!app.ed.changed());
+        keys(&mut app, "f9 end a b f10 esc c d a-bksp");
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"xab"[..]));
     }
 
     #[test]

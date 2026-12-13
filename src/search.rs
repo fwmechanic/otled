@@ -102,15 +102,13 @@ impl Options {
     }
 }
 
-/// A character of a word, for *Whole Words Only*: a letter or a digit.
-fn in_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
+/// Match regex-lite's ASCII word boundaries in every search mode.
+pub(crate) fn in_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn whole_word(text: &[u8], start: usize, end: usize) -> bool {
-    // As in SKPlus, a match at the end of a line counts whatever is before it.
-    text.get(end)
-        .is_none_or(|&after| !in_word(after) && (start == 0 || !in_word(text[start - 1])))
+    (start == 0 || !in_word(text[start - 1])) && text.get(end).is_none_or(|&b| !in_word(b))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,8 +236,7 @@ impl RegexTerm {
 
 /// Where `what` is in a headline's text, at `from` or after it.
 ///
-/// With *Whole Words Only*, a letter or digit before or after the match
-/// excludes it, except at the end of a line as in SKPlus.
+/// Whole Words Only checks both boundaries, even at the end of a line.
 pub fn find(text: &[u8], what: &[u8], from: usize, options: &Options) -> Option<usize> {
     Matcher { what, options }.find(text, from, Direction::Forward)
 }
@@ -314,18 +311,18 @@ mod tests {
         let text = b"pineapple and apple";
         assert_eq!(find(text, b"apple", 0, &whole), Some(14));
         assert_eq!(find(text, b"pine", 0, &whole), None);
-        // Anything but a letter or a digit parts words.
+        // Underscores belong to words.
         let seps = b"a.b:c s t1u 2v";
         assert_eq!(find(seps, b"b", 0, &whole), Some(2));
         assert_eq!(find(seps, b"s", 0, &whole), Some(6));
         assert_eq!(find(seps, b"t", 0, &whole), None);
         assert_eq!(find(seps, b"1", 0, &whole), None);
         assert_eq!(find(seps, b"u", 0, &whole), None);
-        assert_eq!(find(b"h;i_j*k", b"i", 0, &whole), Some(2));
+        assert_eq!(find(b"h;i_j*k", b"i", 0, &whole), None);
         assert_eq!(find(b"alpha beta, gamma", b"beta,", 0, &whole), Some(6));
-        // SKPlus's own: at the text's end, what is before it does not count.
-        assert_eq!(find(seps, b"v", 0, &whole), Some(13));
-        assert_eq!(find(text, b"pple", 0, &whole), Some(15));
+        assert_eq!(find(seps, b"v", 0, &whole), None);
+        assert_eq!(find(text, b"pple", 0, &whole), None);
+        assert_eq!(find(b"scat", b"cat", 0, &whole), None);
     }
 
     #[test]

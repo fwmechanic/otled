@@ -18,9 +18,11 @@ highlighted below.
 
 * Create, reorder, promote, and demote headlines. Fold branches one level at
   a time, mark and move blocks, or hoist part of the outline into its own view.
-* Edit notes attached to headlines, select and copy text, and paste from the
-  internal or desktop clipboard. Undo or redo changes in headlines and notes.
-* Find in either direction and replace text in headlines and notes. Follow
+* Edit notes attached to headlines, cut or copy selections, and exchange
+  text between the session and desktop clipboards. Undo or redo changes in
+  headlines and notes.
+* Recall and edit command arguments. Find literal text or regular expressions
+  in either direction and replace literal text in headlines and notes. Follow
   WikiWords to their defining headlines and open web links or local files
   from notes.
 * Add dates, deadlines, and done marks to headlines. Filter for what is

@@ -22,25 +22,44 @@ and make, cut, join, delete, promote, demote or move headlines.
 |===
 
 * `f9` or `kp*` opens the current headline's note. `esc` closes the note.
-* `a-c` runs SKPlus's _Go to Next Screen_. Typing always inserts. SKPlus's
-  _Options Insert Mode_ command has no key in `otled`.
+* Use `pgup` and `pgdn` to move by screen. Typing always inserts.
 
-== Text selection and the internal clipboard
+== Text arguments and selection
 
 * Keypad center (`kp-center`, keypad 5 with Num Lock off) or `f10` starts
-  Arg. Use `left` and `right` to select text or type an argument.
-  A selection can cross lines in the open note. `esc` cancels Arg.
-* With text selected, `kp+` or `as-c` copies it into the current session's
-  clipboard. `ins` pastes at the cursor or replaces the current selection.
-  Paste multiline text into a note. Each insertion is one undo step.
+  Arg. Type an argument on the status line, or use `left` and `right` to
+  select text in the document. A selection can cross lines in an open note.
+* Edit a typed argument with `left`, `right`, `home`, `end`, `bksp` and `del`.
+  Use `f3` or `f4` to find it, `f2` or `a-u` to open it, or `esc` to cancel.
+* `a-d` recalls the last editable argument, even if you canceled it.
+  With a single line of text selected, `a-d` lets you edit a copy of that
+  text as the argument. Use Arg then `a-d` to recall text for a regex find.
+  Recall is independent of the last valid find and the replacement fields.
 
 In WezTerm, keypad center works with the terminal's own keypad mapping.
 With Num Lock on, the key types `5`.
 
-== Desktop Clipboard interaction
+== Session and desktop clipboards
 
-* `c-c` copies the headline text or the open note. `c-v` or the terminal's
-  paste inserts one line into the headline or several lines into its note.
+[cols="1,3",options="header"]
+|===
+|Key |With text selected
+|`kp+` or `as-c` (Alt+Shift+C) |Copy to the session clipboard.
+|`c-c` |Copy to both clipboards.
+|`c-x` |Cut to the session clipboard.
+|`ins` |Replace the selection from the session clipboard.
+|===
+
+* Without a selection, `ins` pastes at the cursor. While entering an Arg,
+  it inserts a single line into the argument. Paste multiline text into a note.
+  Each cut or paste in the document is one undo step.
+* During Arg, `c-v` or a terminal paste puts the full text into the session
+  clipboard and inserts the first nonblank line into the argument.
+  To import desktop text without editing the document, press Arg, `c-v`, `esc`.
+
+* Outside Arg, `c-c` copies the headline text or the open note to the desktop.
+  `c-v` or the terminal's paste inserts one line into the headline or several
+  lines into its note.
   For characters outside code page 437, `otled` uses `iconv` and its own
   substitutions to find a plain equivalent, such as `"` for a curly quote
   or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
@@ -73,9 +92,10 @@ releases the lock when the writer exits, even after a crash.
 
 == Blocks and hoisting
 
-* `f7` and `f8` mark the start and end of a block. `c-k l` marks a single
-  headline. `c-k c` copies the block after the cursor's headline, `c-k v`
-  moves it there, and `c-k y` deletes it.
+* `f7` and `f8` mark the start and end of a block. `c-k l` toggles the mark
+  on a headline and its descendants. `c-k c` copies the block *without notes*
+  after the cursor's headline. `c-k v` moves it there with its notes.
+  `c-k y` deletes the block, including hidden marks. `a-bksp` undoes the deletion.
 * `a-[` hoists the cursor's headline. Only that headline and its descendants
   are in view, and commands and searches act within that view. `a-]` leaves
   the hoist.
@@ -90,9 +110,9 @@ releases the lock when the writer exits, even after a crash.
   typed text or a single-line selection. An empty Arg uses the whole word
   at the cursor. Press Arg twice to search with a regular expression,
   such as `^todo` or `a.`. Press either find key again to reuse the last
-  term and its matching mode. A single Arg searches literally. In regex
-  mode, Whole Words Only treats ASCII letters, digits, and `_` as word
-  characters.
+  term and its matching mode. A single Arg searches literally.
+  Whole Words Only checks both ends of a match, even at the end of a line.
+  Find, replace and empty Arg treat ASCII letters, digits and `_` as word characters.
 * A match in a note opens its window. Press `esc` to close it, then `f3`
   or `f4` to continue from the note's last cursor position.
 * `c-q a` asks about each replacement through the end of the outline.

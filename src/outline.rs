@@ -144,11 +144,13 @@ impl Notice {
 pub struct Field {
     pub text: Vec<u8>,
     offered: bool,
+    pub cursor: usize,
 }
 
 impl Field {
     fn offer(text: &[u8]) -> Field {
         Field {
+            cursor: text.len(),
             text: text.to_vec(),
             offered: true,
         }
@@ -157,6 +159,7 @@ impl Field {
     /// A field with a text to go on with: no character typed takes its place.
     fn with(text: Vec<u8>) -> Field {
         Field {
+            cursor: text.len(),
             text,
             offered: false,
         }
@@ -168,8 +171,18 @@ impl Field {
         self.offered && !self.text.is_empty()
     }
 
+    fn insert(&mut self, bytes: &[u8]) {
+        if std::mem::take(&mut self.offered) {
+            self.text.clear();
+            self.cursor = 0;
+        }
+        self.text
+            .splice(self.cursor..self.cursor, bytes.iter().copied());
+        self.cursor += bytes.len();
+    }
+
     /// A key in the field. `enter` and `esc` are not for it.
-    fn key(&mut self, key: Key) -> Outcome {
+    fn key(&mut self, key: Key, limit: usize) -> Outcome {
         match key.base {
             // What the clipboard holds goes into the field (`Editor::paste`).
             Base::Char('v') if key.ctrl && !key.alt && !key.shift => return Outcome::Paste,
@@ -177,16 +190,16 @@ impl Field {
                 let Some(byte) = cp437_byte(c) else {
                     return Outcome::NoSuchChar(c);
                 };
-                if std::mem::take(&mut self.offered) {
-                    self.text.clear();
-                }
-                if self.text.len() < MAX_TEXT_CHARS {
-                    self.text.push(byte);
+                if self.offered || self.text.len() < limit {
+                    self.insert(&[byte]);
                 }
             }
             Base::Backspace => {
                 self.offered = false;
-                self.text.pop();
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.text.remove(self.cursor);
+                }
             }
             _ => {}
         }
@@ -358,6 +371,11 @@ pub enum Outcome {
     /// `c-v`: paste: give `Editor::paste` what the host's clipboard holds.
     Paste,
     CopiedText,
+    CopySelection(String),
+    CutText,
+    NeedSelection,
+    BadArgument,
+    MultilineField,
     PastedText,
     EmptyClipboard,
     NoSearchText,
@@ -374,7 +392,7 @@ pub enum Outcome {
     /// `a-h`: list what the saves took away; `Editor::bring_back` puts one of
     /// them back.
     Lost,
-    /// `c-d` or `c-q t`: type the time and date at the cursor: give
+    /// `c-d`: type the time and date at the cursor: give
     /// `Editor::date` the text, which the host's clock has.
     Date,
     /// `c-q u`: the time and date as a new headline at the outline's end: give
@@ -447,42 +465,42 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Moving",
         commands: &[
-            ("up, c-e", "Go to Previous Headline"),
-            ("down, c-x", "Go to Next Headline"),
-            ("pgup, c-r", "Go to Previous Screen"),
-            ("pgdn, a-c", "Go to Next Screen"),
-            ("c-home, c-q e", "Go to Start of Window"),
-            ("c-end, c-q x", "Go to End of Window"),
-            ("c-pgup, c-q r", "Go to Start of File"),
-            ("c-pgdn, c-q c", "Go to End of File"),
+            ("up", "Go to Previous Headline"),
+            ("down", "Go to Next Headline"),
+            ("pgup", "Go to Previous Screen"),
+            ("pgdn", "Go to Next Screen"),
+            ("c-home", "Go to Start of Window"),
+            ("c-end", "Go to End of Window"),
+            ("c-pgup", "Go to Start of File"),
+            ("c-pgdn", "Go to End of File"),
             ("c-q p", "Go to Previous Position"),
             ("c-q b", "Go to Start of Block"),
             ("c-q k", "Go to End of Block"),
             ("c-w", "Scroll Up"),
             ("c-z", "Scroll Down"),
-            ("left, c-s", "Go to Previous Character"),
-            ("right, a-d", "Go to Next Character"),
+            ("left", "Go to Previous Character"),
+            ("right", "Go to Next Character"),
             ("c-a", "Go to Previous Word"),
             ("c-f", "Go to Next Word"),
-            ("home, c-q s", "Go to Start of Line"),
-            ("end, c-q d", "Go to End of Line"),
+            ("home", "Go to Start of Line"),
+            ("end", "Go to End of Line"),
         ],
     },
     KeyGroup {
         title: "Inserting",
         commands: &[
             ("c-i", "Insert Tab"),
-            ("c-d, c-q t", "Insert Time & Date at Cursor"),
+            ("c-d", "Insert Time & Date at Cursor"),
             ("c-q u", "Insert Time & Date at End of File"),
-            ("enter, c-m", "Insert Headline Current Level"),
+            ("enter", "Insert Headline Current Level"),
             ("a-enter", "Insert Headline Deeper Level"),
         ],
     },
     KeyGroup {
         title: "Deleting",
         commands: &[
-            ("bksp, c-h", "Delete Previous Character"),
-            ("del, c-g", "Delete Character"),
+            ("bksp", "Delete Previous Character"),
+            ("del", "Delete Character"),
             ("c-t", "Delete Word"),
             ("c-q y", "Delete Rest of Headline"),
             ("c-y", "Delete Headline"),
@@ -540,8 +558,8 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Block",
         commands: &[
             ("c-k l", "Block Mark Line"),
-            ("F7, c-k b", "Block Mark Start"),
-            ("F8, c-k k", "Block Mark End"),
+            ("F7", "Block Mark Start"),
+            ("F8", "Block Mark End"),
             ("c-k h", "Block Mark Hide/Display"),
             ("c-k c", "Block Copy"),
             ("c-k v", "Block Transfer"),
@@ -552,11 +570,13 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Clipboard",
         commands: &[
-            ("kp-center, F10", "Arg (twice for regex)"),
+            ("kp-center, F10", "Arg (twice for regex find)"),
+            ("a-d", "Edit last Arg or selection"),
+            ("c-x", "With Arg: cut selected text"),
             ("kp+, as-c", "With Arg: copy selected text"),
-            ("ins", "Paste from the internal clipboard"),
-            ("c-c", "Copy headline to the clipboard"),
-            ("c-v", "Paste from the clipboard"),
+            ("ins", "Paste session text or fill Arg"),
+            ("c-c", "Desktop copy of headline or selection"),
+            ("c-v", "Desktop paste (Arg also stores it)"),
         ],
     },
     KeyGroup {
@@ -1068,10 +1088,12 @@ pub struct Editor {
     /// `a-left` goes back to, and those that `a-left` left in turn, which
     /// `a-right` goes forward to: as a browser keeps its pages.
     jumps: Jumps,
-    /// How many changes were made when the outline was read or last saved:
-    /// with that many made it is what the file holds. `None` once it cannot
-    /// come to that again.
-    saved: Option<usize>,
+    /// Contents at the last save. Typing can revise a history entry in place,
+    /// so an undo stack length alone cannot identify the saved outline.
+    saved: Option<Vec<Headline>>,
+    /// F7 and F8 make marks count toward a save. Toggling a subtree
+    /// with Ctrl+K L alone does not, as in SKPlus.
+    marks_changed: bool,
     /// The window's size in rows and columns of text (SKPlus's own is 45 by 78).
     rows: usize,
     cols: usize,
@@ -1084,6 +1106,7 @@ pub struct Editor {
     /// `c-k` or `c-q`, waiting for its second key.
     prefix: Option<Key>,
     argument: Option<Argument>,
+    last_text: Vec<u8>,
     text_clipboard: Vec<Vec<u8>>,
     /// SKPlus's box, waiting for a key.
     notice: Option<Notice>,
@@ -1190,7 +1213,8 @@ impl Editor {
             made: 0,
             refused: None,
             jumps: Jumps::default(),
-            saved: Some(0),
+            saved: Some(lines.clone()),
+            marks_changed: false,
             lines,
             cur: 0,
             top: 0,
@@ -1203,6 +1227,7 @@ impl Editor {
             changed: false,
             prefix: None,
             argument: None,
+            last_text: Vec::new(),
             text_clipboard: Vec::new(),
             notice: None,
             note: None,
@@ -1398,9 +1423,28 @@ impl Editor {
             self.keep();
         }
         self.changed = changed;
-        self.saved = (!changed).then(|| self.history.count());
+        self.marks_changed = false;
+        self.saved = (!changed).then(|| {
+            let mut saved = self.headlines().into_owned();
+            for h in &mut saved {
+                h.note_history = History::default();
+            }
+            saved
+        });
         // What is typed from here on is a change of its own.
         self.history.key();
+    }
+
+    fn differs_from_save(&self) -> bool {
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        let now = self.headlines();
+        now.len() != saved.len()
+            || now
+                .iter()
+                .zip(saved)
+                .any(|(a, b)| !a.is(b) || (self.marks_changed && a.marked != b.marked))
     }
 
     /// The note whose window is open, if one is.
@@ -1480,9 +1524,27 @@ impl Editor {
         self.prefix = None;
         let mut lines = split_lines(text);
         // Into the text that a box asks for goes the first line that has any.
-        let field = if self.argument.is_some() {
-            Some(self.argument_literal())
-        } else if let Some(prompt) = self.prompt.as_mut() {
+        if self.saving_argument() {
+            return Ok(Pasted::Nothing);
+        }
+        if self.argument_active() {
+            // Validate the whole import before replacing either clipboard or
+            // selection. Only the first nonblank line goes into the field.
+            let clipboard = lines
+                .iter()
+                .map(|line| line_bytes(line, 0))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !text.is_empty() {
+                if let Some(line) = lines.iter().find(|line| !line.trim().is_empty()) {
+                    let at = self.argument_field().map_or(0, |field| field.cursor);
+                    self.argument_literal()
+                        .insert(&line_bytes(line.trim_end(), at)?);
+                }
+                self.text_clipboard = clipboard;
+            }
+            return Ok(Pasted::Nothing);
+        }
+        let field = if let Some(prompt) = self.prompt.as_mut() {
             Some(match prompt {
                 Prompt::Replace {
                     text: field,
@@ -1501,11 +1563,9 @@ impl Editor {
             let line = lines.iter().find(|line| !line.trim().is_empty());
             let bytes = line_bytes(line.map_or("", |line| line.trim_end()), 0)?;
             if !bytes.is_empty() {
-                if std::mem::take(&mut field.offered) {
-                    field.text.clear();
-                }
-                field.text.extend(bytes);
+                field.insert(&bytes);
                 field.text.truncate(MAX_TEXT_CHARS);
+                field.cursor = field.text.len();
             }
             return Ok(Pasted::Nothing);
         }
@@ -1597,7 +1657,7 @@ impl Editor {
         }
     }
 
-    /// *Insert Time & Date at Cursor* (`c-d`, `c-q t`): the text, which the
+    /// *Insert Time & Date at Cursor* (`c-d`): the text, which the
     /// program has from its clock, goes into the headline at the cursor, or
     /// into the open note. A headline that has no room
     /// for all of it gets none of it (SKPlus puts it in and cuts the headline
@@ -2094,7 +2154,7 @@ impl Editor {
     // ---- keys ----
 
     /// Give the editor a key.
-    pub fn key(&mut self, mut key: Key) -> Outcome {
+    pub fn key(&mut self, key: Key) -> Outcome {
         // A word behind an `@` that stands for a date becomes that date
         // when the cursor leaves it (`date_step`). The keys that work inside
         // a word are taken first, and may have left the cursor at the word
@@ -2104,25 +2164,19 @@ impl Editor {
         // Selection and internal paste work on the original text. A rejected
         // paste must leave even an unexpanded date word where it was.
         let text_edit = if Self::plain_f2(key) {
-            self.argument_count() < 3
+            !self.saving_argument()
         } else {
             self.argument.is_some()
                 || Self::starts_argument(key)
+                || Self::recalls_argument(key)
                 || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift))
         };
         let here = (!text_edit).then(|| self.word_here()).flatten();
-        if self.argument.is_none() && key.alt && matches!(key.base, Base::Char(_)) {
-            key.shift = false;
-        }
         let was = (!self.lines.is_empty()).then(|| self.pos());
         let alone = !key.ctrl && !key.alt && !key.shift;
-        let only_ctrl = key.ctrl && !key.alt && !key.shift;
-        let only_alt = key.alt && !key.ctrl && !key.shift;
         let by_a_character = self.prefix.is_none()
             && match key.base {
                 Base::Backspace | Base::Delete | Base::Left | Base::Right => alone,
-                Base::Char('h' | 'g' | 's') => only_ctrl,
-                Base::Char('d') => only_alt,
                 _ => false,
             };
         let inside = self.typed_char(key).is_some() || by_a_character;
@@ -2217,7 +2271,11 @@ impl Editor {
         if !quiet || self.lines.is_empty() {
             return None;
         }
-        let (text, pos) = (self.text(), self.pos());
+        self.word_at(self.pos())
+    }
+
+    fn word_at(&self, pos: usize) -> Option<WordAt> {
+        let text = self.text();
         // The nearest `@` before the cursor that can begin a word; the
         // cursor is at its word if nothing between them ends a word.
         let at = (0..pos.min(text.len()))
@@ -2405,8 +2463,12 @@ impl Editor {
         let same = now.len() == self.kept.len()
             && now.iter().zip(&self.kept).all(|(now, was)| now.is(was));
         if !same {
-            let now = now.into_owned();
-            let ahead = self.saved.is_some_and(|saved| saved > self.history.count());
+            let mut now = now.into_owned();
+            // The open note owns its undo stack until it closes. A snapshot
+            // taken during this visit needs the stack at that exact moment.
+            if let Some(note) = &self.note {
+                now[cursor.0].note_history = note.history_snapshot();
+            }
             let was = std::mem::replace(&mut self.kept, now);
             self.jumps.follow(&was, &self.kept);
             let again = self
@@ -2415,11 +2477,7 @@ impl Editor {
             if again {
                 // The change that was to be put back next, made by hand (a
                 // date made again of its word): as if it had been put back.
-                self.changed = self.saved != Some(self.history.count());
-            } else if ahead {
-                // The outline will not be again what was saved, if that was
-                // among the changes that could be put back until now.
-                self.saved = None;
+                self.changed = self.differs_from_save();
             }
         } else if *now != *self.kept {
             self.kept = now.into_owned();
@@ -2583,13 +2641,15 @@ impl Editor {
             Err(NotPasted::NoSuchChar(c)) => return Outcome::NoSuchChar(c),
             Err(_) => return Outcome::Done,
         };
+        if text.len() > MAX_TEXT_CHARS {
+            return Outcome::Full;
+        }
         let from = self.here();
         self.leave_for(|ed| ed.hoists.is_empty());
         self.jumps.left(from);
         let mut new = Headline::empty(0, self.lines.last().is_some_and(|h| h.no_indent));
-        let behind = text.len().min(MAX_TEXT_CHARS);
+        let behind = text.len();
         new.text = text;
-        new.text.truncate(MAX_TEXT_CHARS);
         self.lines.push(new);
         self.changed = true;
         self.jump_to(self.lines.len() - 1);
@@ -3334,7 +3394,7 @@ impl Editor {
             came,
             cursor,
         } = put;
-        self.changed = self.saved != Some(self.history.count());
+        self.changed = self.differs_from_save();
         // A headline that gave way is no place to go back to, unless as many
         // came as went: then they are the same headlines, changed.
         let moved = |i: usize| match i {
@@ -3375,7 +3435,12 @@ impl Editor {
         // Search Options.
         let held = self.note.is_some() || self.prompt.is_some();
         let outcome = self.take_key(key);
-        if !held && self.prefix.is_none() && self.prompt.is_none() && self.argument.is_none() {
+        if !held
+            && !matches!(outcome, Outcome::NoMatch)
+            && self.prefix.is_none()
+            && self.prompt.is_none()
+            && self.argument.is_none()
+        {
             self.search.resume = None;
         }
         outcome
@@ -3410,15 +3475,9 @@ impl Editor {
         let ctrl_alt = key.ctrl && key.alt && !key.shift;
         let command = match key.base {
             Base::Up if none => PreviousHeadline,
-            Base::Char('e') if ctrl => PreviousHeadline,
             Base::Down if none => NextHeadline,
-            Base::Char('x') if ctrl => NextHeadline,
             Base::PageUp if none => PreviousScreen,
-            Base::Char('r') if ctrl => PreviousScreen,
             Base::PageDown if none => NextScreen,
-            // SKPlus has these two commands on `c-c` and `c-v`, which here are
-            // the clipboard's keys.
-            Base::Char('c') if alt => NextScreen,
             Base::PageUp if ctrl => StartOfFile,
             Base::PageDown if ctrl => EndOfFile,
             Base::Home if ctrl => StartOfWindow,
@@ -3426,10 +3485,7 @@ impl Editor {
             Base::Char('w') if ctrl => ScrollUp,
             Base::Char('z') if ctrl => ScrollDown,
             Base::Left if none => PreviousChar,
-            Base::Char('s') if ctrl => PreviousChar,
             Base::Right if none => NextChar,
-            // SKPlus has this on `c-d`, which here types the time and date.
-            Base::Char('d') if alt => NextChar,
             Base::Char('a') if ctrl => PreviousWord,
             Base::Char('f') if ctrl => NextWord,
             Base::Home if none => StartOfLine,
@@ -3437,9 +3493,7 @@ impl Editor {
             // Not the tab key, which is Headline Demote.
             Base::Char('i') if ctrl => InsertTab,
             Base::Backspace if none => DeletePreviousChar,
-            Base::Char('h') if ctrl => DeletePreviousChar,
             Base::Delete if none => DeleteChar,
-            Base::Char('g') if ctrl => DeleteChar,
             Base::Char('t') if ctrl => DeleteWord,
             Base::Keypad('+') if none => OpenOneLevel,
             Base::Keypad('-') if none => CloseOneLevel,
@@ -3451,7 +3505,6 @@ impl Editor {
             Base::Char('=') if ctrl_alt => OpenAllLevels,
             Base::Char('-') if ctrl_alt => CloseAllLevels,
             Base::Enter if none => InsertHeadline,
-            Base::Char('m') if ctrl => InsertHeadline,
             Base::Enter if alt => InsertHeadlineDeeper,
             Base::Char('y') if ctrl => DeleteHeadline,
             Base::Left if ctrl => Promote,
@@ -3514,19 +3567,11 @@ impl Editor {
             // SKPlus's writes the block to a text file.
             (Base::Char('k'), 'w') => return self.write_asks(),
             (Base::Char('k'), '[') => return self.hoist_block(),
-            (Base::Char('q'), 'r') => Command::StartOfFile,
-            (Base::Char('q'), 'c') => Command::EndOfFile,
-            (Base::Char('q'), 'e') => Command::StartOfWindow,
-            (Base::Char('q'), 'x') => Command::EndOfWindow,
             (Base::Char('q'), 'p') => Command::PreviousPosition,
-            (Base::Char('q'), 's') => Command::StartOfLine,
-            (Base::Char('q'), 'd') => Command::EndOfLine,
             (Base::Char('q'), 'y') => Command::DeleteRest,
             (Base::Char('q'), 'w') => Command::PreviousNote,
             (Base::Char('q'), 'z') => Command::NextNote,
             (Base::Char('k'), 'l') => Command::MarkLine,
-            (Base::Char('k'), 'b') => Command::MarkStart,
-            (Base::Char('k'), 'k') => Command::MarkEnd,
             (Base::Char('k'), 'h') => Command::MarkHide,
             (Base::Char('q'), 'b') => Command::StartOfBlock,
             (Base::Char('q'), 'k') => Command::EndOfBlock,
@@ -3535,7 +3580,6 @@ impl Editor {
             (Base::Char('k'), 'y') => Command::BlockDelete,
             (Base::Char('q'), 'a') => Command::SearchReplace,
             (Base::Char('q'), 'o') => Command::SearchOptions,
-            (Base::Char('q'), 't') => return Outcome::Date,
             (Base::Char('q'), 'u') => return Outcome::DateAtEnd,
             _ => return Outcome::Unknown(key),
         };
@@ -3687,10 +3731,10 @@ impl Editor {
                 text: field,
                 with: None,
             }
-            | Prompt::Write { name: field, .. } => field.key(key),
+            | Prompt::Write { name: field, .. } => field.key(key, MAX_TEXT_CHARS),
             Prompt::Replace {
                 with: Some(field), ..
-            } => field.key(key),
+            } => field.key(key, MAX_TEXT_CHARS),
             Prompt::Options { row } => {
                 let rows = search::ROWS.len();
                 match key.base {
@@ -4049,7 +4093,10 @@ impl Editor {
         };
         for (i, h) in self.lines.iter_mut().enumerate() {
             let marked = (first..end).contains(&i);
-            self.changed |= !self.read_only && h.marked != marked;
+            if !self.read_only && h.marked != marked {
+                self.changed = true;
+                self.marks_changed = true;
+            }
             h.marked = marked;
         }
         self.block_shown = true;
@@ -4282,6 +4329,14 @@ impl Editor {
         let on = (by_search && self.note.is_some()).then(|| self.cursor_place());
         if let Some(mut note) = self.note.take() {
             self.lines[self.cur].note_history = note.take_history();
+            // Even a visit that returned the text to its original value can
+            // leave a new redo stack. Keep it for the next outline undo.
+            // Compare just the note since a hoist changes the local level.
+            let at = self.whole(self.cur);
+            let line = &self.lines[self.cur];
+            if let Some(old) = self.kept.get_mut(at).filter(|old| old.note == line.note) {
+                old.note_history = line.note_history.clone();
+            }
         }
         self.search.resume = on;
     }
@@ -4323,7 +4378,7 @@ impl Editor {
         let step = note.key(first, key, self.read_only);
         if note.edited() {
             self.lines[self.cur].note = note.bytes();
-            self.changed = true;
+            self.changed = key.base != Base::Backspace || !key.alt || self.differs_from_save();
         }
         match step {
             Step::ReadOnly => Outcome::ReadOnly,
@@ -5461,19 +5516,37 @@ mod tests {
         wrong
     }
 
-    /// otled's key for a key of a recording. The recordings hold SKPlus's keys,
-    /// and two of its commands are on other keys here: `c-c` is a key of the
-    /// host's clipboard and `c-d` types the time and date, and what SKPlus does
-    /// on them is on `a-c` and `a-d` (about_skplus/otled_differences.md, "Keys
-    /// that SKPlus has for something else"). The second key of `c-k` or `c-q`
-    /// is the same in both. (`c-v`, the clipboard's other key, is SKPlus's
-    /// *Options Insert Mode*: see `switches_typing_mode`.)
-    fn otled_key(key: Key, second: bool) -> Key {
-        let moved = matches!(key.base, Base::Char('c' | 'd')) && key.ctrl && !key.alt;
-        match moved && !second {
-            true => Key::new(key.base, false, true, false),
-            false => key,
+    /// Replay the action of a retired SKPlus shortcut on its current key.
+    /// Translate only commands, never text entered into a dialog.
+    fn otled_key(ed: &mut Editor, key: Key) -> Key {
+        if ed.prompt.is_some() || ed.notice.is_some() || key.alt {
+            return key;
         }
+        let Base::Char(c) = key.base else { return key };
+        let name = match (ed.prefix.map(|k| k.base), c.to_ascii_lowercase()) {
+            (Some(Base::Char('q')), 'r') => "c-pgup",
+            (Some(Base::Char('q')), 'c') => "c-pgdn",
+            (Some(Base::Char('q')), 'e') => "c-home",
+            (Some(Base::Char('q')), 'x') => "c-end",
+            (Some(Base::Char('q')), 's') => "home",
+            (Some(Base::Char('q')), 'd') => "end",
+            (Some(Base::Char('q')), 't') => "c-d",
+            (Some(Base::Char('k')), 'b') => "f7",
+            (Some(Base::Char('k')), 'k') => "f8",
+            (None, _) if !key.ctrl => return key,
+            (None, 'c') => "pgdn",
+            (None, 'd') => "right",
+            (None, 'e') => "up",
+            (None, 'x') => "down",
+            (None, 's') => "left",
+            (None, 'r') => "pgup",
+            (None, 'h') => "bksp",
+            (None, 'g') => "del",
+            (None, 'm') => "enter",
+            _ => return key,
+        };
+        ed.prefix = None;
+        Key::parse(name).unwrap()
     }
 
     /// The time and date that SKPlus typed in a recording, as the file it saved
@@ -5629,7 +5702,7 @@ mod tests {
                     }
                     continue;
                 }
-                let key = otled_key(key, second);
+                let key = otled_key(&mut ed, key);
                 let outcome = if !second
                     && Editor::plain_f2(key)
                     && ed.notice().is_none()
@@ -6375,7 +6448,7 @@ mod tests {
         ed.set_changed(false);
         // The keys only ask; nothing has changed yet.
         assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
-        assert_eq!(keys(&mut ed, "c-q t"), [Outcome::Prefix, Outcome::Date]);
+        assert!(matches!(keys(&mut ed, "c-q t")[1], Outcome::Unknown(_)));
         assert_eq!(
             keys(&mut ed, "c-q u"),
             [Outcome::Prefix, Outcome::DateAtEnd]
@@ -6969,9 +7042,6 @@ mod tests {
         assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
     }
 
-    /// `c-v` asks for a paste: in the outline, in a note, and in a box that asks
-    /// for a text. What SKPlus has on `c-c` is on `a-c`; what it has on `c-v`,
-    /// its overwrite mode, is not in otled.
     #[test]
     fn the_clipboard_s_keys() {
         use Outcome::{Done, Paste, Prefix};
@@ -6986,21 +7056,8 @@ mod tests {
         assert_eq!(keys(&mut ed, "esc c-q o c-v"), [Done, Prefix, Done, Done]);
         assert_eq!(ed.paste("mid"), Ok(Pasted::Nothing));
         keys(&mut ed, "esc");
-        // The second key of a two-key command is what it was, with Ctrl too:
-        // End of File, and no copy.
-        assert_eq!(keys(&mut ed, "c-q c-c"), [Prefix, Done]);
-        assert_eq!(ed.line_and_level().map(|at| at.0), Some(7));
+        assert!(matches!(keys(&mut ed, "c-q c-c")[1], Outcome::Unknown(_)));
         assert!(!ed.changed());
-
-        // Go to Next Screen, on its key here.
-        let after = |pressed: &str| {
-            let mut ed = editor("view-close-all");
-            ed.set_size(3, 40);
-            keys(&mut ed, pressed);
-            ed.line_and_level()
-        };
-        assert_eq!(after("a-c"), after("pgdn"));
-        assert_ne!(after("a-c"), after("up"));
         // Insert uses the internal clipboard in both views.
         let mut ed = editor("view-close-all");
         assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
@@ -7008,19 +7065,24 @@ mod tests {
         keys(&mut ed, "f9");
         assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
         assert_eq!(keys(&mut ed, "ins"), [Outcome::EmptyClipboard]);
-        // And in a note.
-        let in_note = |pressed: &str| {
-            let mut ed = Editor::new();
-            ed.set_size(3, 40);
-            keys(
-                &mut ed,
-                "f9 a enter b enter c enter d enter e enter f c-pgup",
-            );
-            keys(&mut ed, pressed);
-            ed.note().unwrap().line_and_col()
-        };
-        assert_eq!(in_note("a-c"), in_note("pgdn"));
-        assert_ne!(in_note("a-c"), in_note("up"));
+    }
+
+    #[test]
+    fn retired_keys_and_shifted_alt_letters_do_not_run_other_commands() {
+        for view in ["", "f9"] {
+            let mut ed = editor("block-copy");
+            keys(&mut ed, view);
+            for name in [
+                "a-c", "c-e", "c-x", "c-s", "c-r", "c-h", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
+                "c-q e", "c-q x", "c-q r", "c-q c", "c-k b", "c-k k", "as-c", "as-x", "as-d",
+                "as-u",
+            ] {
+                assert!(
+                    matches!(keys(&mut ed, name).last(), Some(Outcome::Unknown(_))),
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// A note of the most bytes the file can hold is saved whole and comes back
@@ -7057,15 +7119,108 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 90] = [
-            "a-r", "a-f", "a-x", "a-left", "a-right", "a-[", "a-[", "a-]", "[", "[", "l", "c-q",
-            "f", "o", "f3", "f4", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k",
-            "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right",
-            "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y",
-            "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del",
-            "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space",
-            "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z",
-            "c-q", "p", "p", "c-d", "t", "u",
+        const KEYS: &[&str] = &[
+            "f10",
+            "kp-center",
+            "f2",
+            "ins",
+            "c-x",
+            "a-d",
+            "as-c",
+            "c-c",
+            "esc",
+            "esc",
+            "esc",
+            "a-r",
+            "a-f",
+            "a-x",
+            "a-left",
+            "a-right",
+            "a-[",
+            "a-[",
+            "a-]",
+            "[",
+            "[",
+            "l",
+            "c-q",
+            "f",
+            "o",
+            "f3",
+            "f4",
+            "c-u",
+            "?",
+            "1",
+            "9",
+            "c-k",
+            "c-k",
+            "c",
+            "v",
+            "f7",
+            "f8",
+            "c-k",
+            "c-k",
+            "h",
+            "b",
+            "k",
+            "a-bksp",
+            "a-bksp",
+            "as-bksp",
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "pgup",
+            "pgdn",
+            "c-pgup",
+            "c-pgdn",
+            "enter",
+            "enter",
+            "a-enter",
+            "c-y",
+            "y",
+            "n",
+            "c-left",
+            "c-right",
+            "tab",
+            "s-tab",
+            "c-up",
+            "c-down",
+            "bksp",
+            "bksp",
+            "del",
+            "c-t",
+            "c-q",
+            "l",
+            "c-a",
+            "c-f",
+            "kp+",
+            "kp-",
+            "c-kp+",
+            "c-kp-",
+            "c-i",
+            "a",
+            "space",
+            "x",
+            "esc",
+            "f9",
+            "f9",
+            "kp*",
+            "w",
+            "z",
+            "c-q",
+            "c-home",
+            "c-end",
+            "c-w",
+            "c-z",
+            "c-z",
+            "c-q",
+            "p",
+            "p",
+            "c-d",
+            "t",
+            "u",
         ];
         let mut seed: u32 = 1988;
         // How often a key found a headline hoisted, and an undo left a hoist.
@@ -7109,6 +7264,9 @@ mod tests {
                     Outcome::DateAtEnd => ed.date_at_end("20261205_1146 Sat "),
                     outcome => outcome,
                 };
+                if outcome == Outcome::Save {
+                    ed.set_changed(false);
+                }
                 let taken_back = [Outcome::AcrossParts, Outcome::PartsFirst].contains(&outcome);
                 refused += usize::from(taken_back);
                 if key.starts_with("a-") && places != (ed.jumps.back.len(), ed.jumps.ahead.len()) {
@@ -7134,14 +7292,18 @@ mod tests {
                     let more = "x".repeat(if seed >> 21 & 1 == 0 { 3 } else { 600 });
                     let url = format!("https://a.example/{more}");
                     typed.push("(a URL)");
-                    let _ = match seed >> 23 & 1 {
+                    let _ = match if ed.argument_active() {
+                        0
+                    } else {
+                        seed >> 23 & 1
+                    } {
                         0 => ed.paste(&url),
                         _ => ed.paste_url(&url),
                     };
                 }
                 // And the ways of a WikiWord: to a headline anywhere in the
                 // outline, and a headline made at its end.
-                if (seed >> 12).is_multiple_of(37) {
+                if !ed.argument_active() && (seed >> 12).is_multiple_of(37) {
                     typed.push("(a WikiWord)");
                     let all = ed.headlines().len();
                     match seed >> 20 & 3 {
@@ -7182,7 +7344,7 @@ mod tests {
                     dated += usize::from(ed.word_here().is_some() && word < 6);
                 }
                 // And a filter, as the list of `a-f` runs one.
-                if (seed >> 14).is_multiple_of(19) {
+                if !ed.argument_active() && (seed >> 14).is_multiple_of(19) {
                     typed.push("(a filter)");
                     let _ = ed.filter(Filter::ALL[(seed >> 22) as usize % Filter::ALL.len()]);
                 }
@@ -7253,6 +7415,9 @@ mod tests {
                 lines.iter().all(|h| h.text.len() <= MAX_TEXT_CHARS),
                 "a text too long",
             )?;
+        }
+        if let Some(field) = ed.argument_field() {
+            check(field.cursor <= field.text.len(), "Arg cursor beyond field")?;
         }
         // Each hoist's parts are as long as what they hold, the outermost
         // hoist's last: its own headlines for the innermost, and for each
@@ -8539,14 +8704,74 @@ mod tests {
         keys(&mut ed, "kp7 kp/ kp.");
         assert!(ed.headlines()[0].text.starts_with(b"7/.alpha"));
         let mut ed = editor("tab-mid");
-        keys(&mut ed, "down right right right c-i c-q c-s");
+        keys(&mut ed, "down right right right c-i home");
         assert_eq!(ed.headlines()[1].text, b"sho   rt");
         assert_eq!(ed.cursor_col(), 5);
-        assert_eq!(
-            keys(&mut ed, "c-q c-d text:Z"),
-            [Outcome::Prefix, Outcome::Done, Outcome::Done]
-        );
+        assert_eq!(keys(&mut ed, "end text:Z"), [Outcome::Done, Outcome::Done]);
         assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
+    }
+
+    #[test]
+    fn lasttext_is_editable_and_independent_of_directional_find() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:one space text:one home f10 text:one f3");
+        assert_eq!(ed.pos(), 4);
+        keys(
+            &mut ed,
+            "a-d home del right text:xy left bksp end text:z esc a-d",
+        );
+        assert_eq!(ed.argument_field().unwrap().text, b"nyez");
+        keys(&mut ed, "esc f4");
+        assert_eq!(ed.pos(), 0);
+        keys(&mut ed, "f10 right right a-d");
+        assert_eq!(ed.argument_field().unwrap().text, b"on");
+        keys(&mut ed, "esc kp-center a-d");
+        assert_eq!(ed.argument_count(), 2);
+        assert_eq!(ed.argument_field().unwrap().text, b"on");
+        assert_eq!(keys(&mut ed, "f10"), [Outcome::BadArgument]);
+        keys(&mut ed, "esc home f10 f10 right right a-d");
+        assert_eq!(ed.argument_count(), 2);
+        assert_eq!(ed.argument_field().unwrap().text, b"on");
+        keys(&mut ed, "esc f10 f10 f10");
+        assert_eq!(keys(&mut ed, "f3"), [Outcome::BadArgument]);
+        ed.paste("ignored").unwrap();
+        assert_eq!(keys(&mut ed, "f2"), [Outcome::Save]);
+        keys(&mut ed, "f10");
+        let long = "x".repeat(300);
+        type_text(&mut ed, &long);
+        assert_eq!(keys(&mut ed, "f2"), [Outcome::Follow(long)]);
+    }
+
+    #[test]
+    fn cutting_and_exchanging_text_is_atomic() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abc home f10 right right");
+        assert_eq!(keys(&mut ed, "c-x"), [Outcome::CutText]);
+        assert_eq!(ed.text(), b"c");
+        keys(&mut ed, "a-bksp f10 text:xy left ins");
+        assert_eq!(ed.text(), b"abc");
+        assert_eq!(ed.argument_field().unwrap().text, b"xaby");
+        keys(
+            &mut ed,
+            "esc f9 text:abc enter text:def c-pgup right f10 right right right right",
+        );
+        assert_eq!(keys(&mut ed, "c-x"), [Outcome::CutText]);
+        assert_eq!(note_of(&ed).unwrap(), "aef");
+        keys(&mut ed, "ins");
+        assert_eq!(note_of(&ed).unwrap(), "abc\r\ndef");
+        keys(&mut ed, "a-bksp a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "abc\r\ndef");
+        keys(&mut ed, "c-pgup f10");
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::MultilineField]);
+        ed.paste("hi\nthere").unwrap();
+        assert_eq!(ed.argument_field().unwrap().text, b"hi");
+        keys(&mut ed, "esc ins");
+        assert_eq!(note_of(&ed).unwrap(), "hi\r\nthereabc\r\ndef");
+        let mut view = Editor::open(Some(&ed.to_otl()), true).unwrap();
+        keys(&mut view, "f10 right");
+        assert_eq!(keys(&mut view, "c-x"), [Outcome::ReadOnly]);
+        assert_eq!(keys(&mut view, "c-c"), [Outcome::CopySelection("a".into())]);
+        assert!(!view.changed());
     }
 
     #[test]
@@ -8645,6 +8870,46 @@ mod tests {
         assert_eq!(ed.text(), b"one one two two");
         assert!(ed.notice().is_none());
         assert_eq!(ed.search.replace_text, b"one");
+    }
+
+    #[test]
+    fn search_respects_word_boundaries_dates_and_the_end_of_a_note() {
+        let mut ed = Editor::new();
+        ed.paste("cat scat").unwrap();
+        ed.search.options.whole_words = true;
+        keys(&mut ed, "c-q a text:cat enter text:dog enter a");
+        assert_eq!(ed.text(), b"dog scat");
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        keys(
+            &mut ed,
+            "text:next home enter c-pgup text:@wed f10 text:next f3",
+        );
+        assert_eq!(ed.cur, 1);
+        assert_eq!(ed.lines[0].text, b"@261209");
+        keys(&mut ed, "f9 text:uniq esc f10 text:uniq f3 esc");
+        assert_eq!(keys(&mut ed, "f3 f3"), [Outcome::NoMatch, Outcome::NoMatch]);
+        assert!(ed.note.is_none());
+    }
+
+    #[test]
+    fn selection_captures_a_date_before_leaving_it() {
+        for key in ["f3", "esc", "kp+"] {
+            let mut ed = Editor::new();
+            ed.set_clock(monday_noon());
+            keys(
+                &mut ed,
+                "text:foo@wed home enter c-pgup text:@wed f10 left left left left",
+            );
+            assert_eq!(ed.text(), b"@wed");
+            keys(&mut ed, key);
+            assert_eq!(ed.lines[0].text, b"@261209", "{key}");
+            if key == "f3" {
+                assert_eq!(ed.cur, 1);
+            } else if key == "kp+" {
+                assert_eq!(ed.text_clipboard, [b"@wed"]);
+            }
+        }
     }
 
     #[test]
@@ -8806,9 +9071,6 @@ mod tests {
             let mut commands = BTreeSet::new();
             for name in &all {
                 let key = Key::parse(name).unwrap();
-                if key.alt && key.shift && matches!(key.base, Base::Char(_)) {
-                    continue; // Aliases outside Arg, where as-c has its own selection test.
-                }
                 let mut ed = fresh();
                 let before = size(&ed);
                 let plain = !key.ctrl && !key.alt && !key.shift;
@@ -8836,6 +9098,9 @@ mod tests {
             if in_note {
                 commands.remove("F9");
             }
+            let mut ed = fresh();
+            assert_eq!(keys(&mut ed, "f10 right c-x")[2], Outcome::CutText);
+            commands.insert("c-x".to_string());
             let mut ed = fresh();
             assert_eq!(keys(&mut ed, "f10 right as-c")[2], Outcome::CopiedText);
             commands.insert("as-c".to_string());
@@ -8889,6 +9154,65 @@ mod tests {
     /// kept as the record of what SKPlus does; `at_the_limit` and
     /// `the_window_comes_back` say what otled does instead.
     const DIFFERENT_ON_PURPOSE: &[(&str, &[&str])] = &[
+        // Dedicated movement and deletion keys leave the note's previous
+        // position alone, unlike the retired SKPlus letter shortcuts.
+        (
+            "note-position-set-delete",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-delete-before",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-down",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-join",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-left",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-line-end",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-line-start",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-note-end",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-note-start",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-page-down",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-page-up",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-right",
+            &["line and col", "rows", "cursor"],
+        ),
+        ("note-position-set-up", &["line and col", "rows", "cursor"]),
+        (
+            "note-position-set-window-end",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-window-start",
+            &["line and col", "rows", "cursor"],
+        ),
         // Alt with the keypad's Enter does nothing in SKPlus. Here the keypad's
         // Enter is Enter with any modifier: Insert Headline Deeper Level.
         (

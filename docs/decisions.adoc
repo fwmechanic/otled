@@ -84,3 +84,27 @@ stripping preserves fragments and surrounding text.
 
 https://github.com/fwmechanic/otled/commit/4b18aa4[Query review and tests] ·
 link:editor.adoc[Editor guide]
+
+== December 12, 2026 | Share text arguments across commands
+
+A selection can supply a search term, an address to open, or text for the
+clipboard. Arg gives these commands a common way to take text in a headline
+or note. Alt+D recalls an editable argument, even after cancellation.
+F3 and F4 keep the last valid search and its matching mode separately,
+so trying another argument leaves the previous search available.
+Retiring redundant letter shortcuts freed keys for these operations.
+
+link:../src/outline/argument.rs[Argument handling] ·
+link:editor.adoc[Editor guide] ·
+link:../about_skplus/otled_differences.md[Shortcut changes]
+
+== December 12, 2026 | Compare undo results with the saved outline
+
+Undoing a saved edit and typing it again can reuse the same history step.
+More typing can extend that step. Using the number of steps to decide
+whether to save on exit could then discard those extra characters.
+Compare the contents with a saved snapshot and preserve each open note's
+editing history when saving. The regression test checks the file after exit.
+
+link:../src/outline.rs[Saved state and undo] ·
+link:../src/bin/otled/app.rs[Save and exit tests]

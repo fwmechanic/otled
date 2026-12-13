@@ -132,6 +132,7 @@ impl<T: Kept> History<T> {
     }
 
     /// How many changes are made and not taken back.
+    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         self.done.len()
     }

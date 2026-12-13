@@ -29,7 +29,7 @@ impl Editor {
     }
 
     pub fn argument_regex(&self) -> bool {
-        self.argument_count() >= 2
+        self.argument_count() == 2
     }
 
     pub fn argument_count(&self) -> u8 {
@@ -68,70 +68,177 @@ impl Editor {
             .collect()
     }
 
+    pub(super) fn recalls_argument(key: Key) -> bool {
+        key.alt && !key.ctrl && !key.shift && key.base == Base::Char('d')
+    }
+
+    pub(super) fn saving_argument(&self) -> bool {
+        self.argument_count() == 3
+    }
+
+    fn finish_argument(&mut self) {
+        let Some(arg) = self.argument.take() else {
+            return;
+        };
+        if let Some(field) = arg.literal {
+            self.last_text = field.text;
+        }
+        // Selection moves the document cursor. Wait until the command has
+        // captured the original text before expanding a date it left.
+        if let Some(anchor) = arg.anchor.filter(|place| place.note.is_none()) {
+            if let Some(word) = self
+                .word_at(anchor.at)
+                .filter(|w| Some(*w) != self.word_here())
+            {
+                self.date_step(word, Some(anchor.at));
+            }
+        }
+    }
+
+    // The third Arg is a save prefix. Double Arg selects regex for find
+    // only. A literal has its own cursor and never edits the document.
     pub(super) fn argument_key(&mut self, key: Key) -> Option<Outcome> {
         let plain = !(key.ctrl || key.alt || key.shift);
-        if plain {
-            match key.base {
-                Base::KeypadCenter | Base::F(10) => {
-                    if let Some(argument) = &mut self.argument {
-                        argument.count = argument.count.saturating_add(1);
-                    } else {
-                        self.argument = Some(Argument {
-                            anchor: self.argument_place(),
-                            literal: None,
-                            count: 1,
-                        });
-                    }
-                    return Some(Outcome::Done);
-                }
-                Base::F(3) => return Some(self.find_direction(Direction::Forward)),
-                Base::F(4) => return Some(self.find_direction(Direction::Backward)),
-                Base::F(2) if self.argument_count() >= 3 => {
-                    self.argument = None;
-                    return Some(Outcome::Save);
-                }
-                Base::F(2) => return Some(self.follow_argument()),
-                Base::Insert => return Some(self.insert_text()),
-                _ => {}
+        let start = Self::starts_argument(key);
+        let recall = Self::recalls_argument(key);
+        if !self.argument_active()
+            && !start
+            && !recall
+            && !(plain && matches!(key.base, Base::F(2..=4) | Base::Insert))
+        {
+            return None;
+        }
+        if let Some(note) = &mut self.note {
+            note.end_typing();
+        }
+        if plain && key.base == Base::Esc {
+            self.finish_argument();
+            return Some(Outcome::Done);
+        }
+        if self.argument_count() == 3 {
+            if Self::plain_f2(key) {
+                self.finish_argument();
+                return Some(Outcome::Save);
             }
+            return Some(Outcome::BadArgument);
         }
-        let argument = self.argument.as_mut()?;
-        if key.alt && !key.ctrl && matches!(key.base, Base::Char('u' | 'U')) {
-            return Some(self.follow_argument());
+        if start || recall {
+            return Some(self.begin_argument(recall));
         }
-        let copy = plain && key.base == Base::Keypad('+')
-            || key.alt && key.shift && !key.ctrl && key.base == Base::Char('c');
-        if copy {
-            let Some(range) = self.argument_selection() else {
-                return Some(Outcome::Done);
-            };
-            self.text_clipboard = self.selected_text(range);
-            self.argument = None;
-            return Some(Outcome::CopiedText);
-        }
+        let ctrl = key.ctrl && !key.alt && !key.shift;
+        let alt = key.alt && !key.ctrl && !key.shift;
         let done = match key.base {
-            Base::Esc if plain => {
-                self.argument = None;
-                Outcome::Done
+            Base::F(3) if plain => self.find_direction(Direction::Forward),
+            Base::F(4) if plain => self.find_direction(Direction::Backward),
+            Base::F(2) if plain => self.follow_argument(),
+            Base::Char('u') if alt => self.follow_argument(),
+            Base::Insert
+                if plain && self.argument_active() && self.argument_selection().is_none() =>
+            {
+                match self.text_clipboard.as_slice() {
+                    [] => Outcome::EmptyClipboard,
+                    [line] => {
+                        let line = line.clone();
+                        self.argument_literal().insert(&line);
+                        Outcome::Done
+                    }
+                    _ => Outcome::MultilineField,
+                }
             }
-            Base::Left | Base::Right if plain && argument.literal.is_none() => {
+            Base::Insert if plain => self.replace_selection(false),
+            Base::Char('x') if ctrl => self.replace_selection(true),
+            Base::Char('c') if ctrl => self.copy_selection(true),
+            Base::Char('c') if key.alt && key.shift && !key.ctrl => self.copy_selection(false),
+            Base::Keypad('+') if plain && self.argument_field().is_none() => {
+                self.copy_selection(false)
+            }
+            Base::Char('v') if ctrl => Outcome::Paste,
+            Base::Left | Base::Right if plain && self.argument_field().is_none() => {
                 self.move_argument(key.base == Base::Right);
                 Outcome::Done
             }
-            Base::Char('v') if key.ctrl && !key.alt && !key.shift => Outcome::Paste,
-            Base::Backspace if plain => match &mut argument.literal {
-                Some(field) => field.key(key),
-                None => Outcome::Done,
-            },
-            Base::Char(_) | Base::Keypad(_) if plain => {
-                if self.argument_selection().is_some() {
-                    return Some(Outcome::Done);
-                }
-                self.argument_literal().key(key)
+            _ if plain && self.argument_field().is_some() => self.edit_argument(key),
+            Base::Char(_) | Base::Keypad(_) if plain && self.argument_selection().is_none() => {
+                self.argument_literal().key(key, usize::MAX)
             }
-            _ => Outcome::Unknown(key),
+            _ => Outcome::BadArgument,
         };
         Some(done)
+    }
+
+    fn begin_argument(&mut self, recall: bool) -> Outcome {
+        let selection = self.argument_selection();
+        if recall {
+            if let Some(range) = selection {
+                let parts = self.selected_text(range);
+                let [line] = parts.as_slice() else {
+                    return Outcome::MultilineField;
+                };
+                // Editing the selection keeps the anchor and the Arg count.
+                *self.argument_literal() = Field::with(line.clone());
+                return Outcome::Done;
+            }
+            if self.argument_field().is_some() {
+                return Outcome::BadArgument;
+            }
+        }
+        let count = self.argument_count() + 1;
+        if count == 3 && (recall || selection.is_some() || self.argument_field().is_some()) {
+            return Outcome::BadArgument;
+        }
+        if let Some(arg) = &mut self.argument {
+            arg.count = count;
+            if count == 3 {
+                arg.anchor = None;
+            }
+            if recall {
+                arg.literal = Some(Field::with(self.last_text.clone()));
+            }
+        } else {
+            self.argument = Some(Argument {
+                anchor: self.argument_place(),
+                literal: recall.then(|| Field::with(self.last_text.clone())),
+                count,
+            });
+        }
+        Outcome::Done
+    }
+
+    fn edit_argument(&mut self, key: Key) -> Outcome {
+        let field = self.argument_literal();
+        match key.base {
+            Base::Left => field.cursor = field.cursor.saturating_sub(1),
+            Base::Right => field.cursor = (field.cursor + 1).min(field.text.len()),
+            Base::Home => field.cursor = 0,
+            Base::End => field.cursor = field.text.len(),
+            Base::Delete => {
+                if field.cursor < field.text.len() {
+                    field.text.remove(field.cursor);
+                }
+            }
+            Base::Char(_) | Base::Keypad(_) | Base::Backspace => return field.key(key, usize::MAX),
+            _ => return Outcome::BadArgument,
+        }
+        Outcome::Done
+    }
+
+    fn copy_selection(&mut self, desktop: bool) -> Outcome {
+        let Some(range) = self.argument_selection() else {
+            return Outcome::NeedSelection;
+        };
+        self.text_clipboard = self.selected_text(range);
+        self.finish_argument();
+        if desktop {
+            let text = self
+                .text_clipboard
+                .iter()
+                .map(|line| line.iter().copied().map(screen_char).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Outcome::CopySelection(text)
+        } else {
+            Outcome::CopiedText
+        }
     }
 
     pub(super) fn argument_literal(&mut self) -> &mut Field {
@@ -154,8 +261,14 @@ impl Editor {
         } else {
             self.target_at_cursor()
         };
-        self.argument = None;
-        target.map_or(Outcome::Url, Outcome::Follow)
+        self.finish_argument();
+        target.map_or(Outcome::Url, |target| {
+            let text = target.trim();
+            let quoted = ['\'', '"']
+                .into_iter()
+                .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
+            Outcome::Follow(quoted.unwrap_or(text).to_owned())
+        })
     }
 
     /// With no explicit argument, read the target from the cursor. Quotes
@@ -270,7 +383,16 @@ impl Editor {
                 FindTerm::Literal(text)
             };
             self.search.last_find = Some(term);
-            self.argument = None;
+            self.finish_argument();
+            // Capture the original term before expanding a date. A typed
+            // search starts at the cursor, which the expansion may move.
+            if let Some(word) = self.word_here() {
+                let at_cursor = source == self.cursor_place();
+                self.date_step(word, None);
+                if at_cursor {
+                    source = self.cursor_place();
+                }
+            }
         }
         if let Some(FindTerm::Regex(term)) = &mut self.search.last_find {
             if let Err(error) = term.update_options(&self.search.options) {
@@ -285,7 +407,6 @@ impl Editor {
         } else {
             source
         };
-        self.search.resume = None;
         let options = &self.search.options;
         let found = self.find_in(source, direction, |line, at| match term {
             FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
@@ -305,7 +426,7 @@ impl Editor {
     fn word_for_find(&self) -> Option<(Place, &[u8])> {
         let at = self.argument_place()?;
         let line = self.argument_line(at);
-        let in_word = |&byte: &u8| byte == b'_' || screen_char(byte).is_alphanumeric();
+        let in_word = |&byte: &u8| crate::search::in_word(byte);
         let left = line[..at.at]
             .iter()
             .rev()
@@ -327,19 +448,33 @@ impl Editor {
         }
     }
 
-    fn insert_text(&mut self) -> Outcome {
+    fn replace_selection(&mut self, cut: bool) -> Outcome {
+        let selection = self.argument_selection();
+        let removed = if cut {
+            let Some(range) = selection.clone() else {
+                return Outcome::NeedSelection;
+            };
+            Some(self.selected_text(range))
+        } else {
+            None
+        };
         if self.read_only {
             return Outcome::ReadOnly;
         }
-        if self.text_clipboard.is_empty() || self.current().is_none() {
+        if (!cut && self.text_clipboard.is_empty()) || self.current().is_none() {
             return Outcome::EmptyClipboard;
         }
-        let selection = self.argument_selection();
+        let empty = [Vec::new()];
+        let pasted = if cut {
+            &empty[..]
+        } else {
+            &self.text_clipboard[..]
+        };
         if let Some(note) = &mut self.note {
             let range = selection.and_then(|range| {
                 Some((range.start.note?, range.start.at)..(range.end.note?, range.end.at))
             });
-            let result = note.paste_text(&self.text_clipboard, range);
+            let result = note.paste_text(pasted, range);
             match result {
                 Step::LineFull => return Outcome::NoteLineFull,
                 Step::NoteFull => return Outcome::NoteFull,
@@ -349,14 +484,18 @@ impl Editor {
                 self.lines[self.cur].note = note.bytes();
                 self.changed = true;
             }
-            self.argument = None;
+            self.finish_argument();
+            if let Some(removed) = removed {
+                self.text_clipboard = removed;
+                return Outcome::CutText;
+            }
             return if result == Step::BeyondSkplus {
                 Outcome::NoteBeyondSkplus
             } else {
                 Outcome::PastedText
             };
         }
-        let [part] = self.text_clipboard.as_slice() else {
+        let [part] = pasted else {
             return Outcome::MultilineInHeadline;
         };
         let pos = self.pos();
@@ -373,7 +512,14 @@ impl Editor {
         });
         self.set_pos(behind);
         self.keep_last_column_clear();
+        // A cut or replacement edited the date itself. Its old positions
+        // are invalid, and the replacement is a single undo step.
         self.argument = None;
-        Outcome::PastedText
+        if let Some(removed) = removed {
+            self.text_clipboard = removed;
+            Outcome::CutText
+        } else {
+            Outcome::PastedText
+        }
     }
 }

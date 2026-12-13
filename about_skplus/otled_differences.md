@@ -30,6 +30,8 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-x` | mark the cursor's headline done, with `@!` and today's date, or take that mark away ("Time tags") |
 | `a-f` | list the filters, and show the headlines that one of them finds ("Time tags") |
 | `a-r` | run the filter again |
+| `kp-center`, `f10` | start Arg for a selection or editable text |
+| `as-c` | copy a selection to the session clipboard |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -41,32 +43,39 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 | Key | In SKPlus | In otled |
 |-----|-----------|----------|
-| `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard |
+| `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard. With a selection, copy it to both clipboards |
+| `c-x` | *Go to Next Headline* | cut a selection to the session clipboard |
 | `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
-| `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
 | `ins` | *Options Insert Mode* | paste from the session's text clipboard |
 | `f3`, `f4` | *New Outline*, *Print* | find forward and backward |
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
-| `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
-| `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
+| `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor* |
+| `a-d` | nothing | edit the last argument or the selected text |
 | `c-k w` | *Block Write to File*: the block as a text file | the block, or else all that is in sight, as a new .OTL file ("A part of the outline as a file of its own") |
 
-- Copy and paste are on the keys they have everywhere else. `pgdn` is what
-  it is in SKPlus; only its second key has moved. SKPlus's command on `c-v`,
-  *Options Insert Mode*, is on no key here.
-- `a-c` does all that SKPlus's `c-c` does, also where a letter key does not
-  do what the named key does: in a note `a-c` sets the previous position,
-  which `pgdn` does not. The recordings that press `c-c` are replayed with
-  `a-c` in its place.
-- As the second key of `c-k` or `c-q` the two are what they are in SKPlus,
-  with Ctrl or without: `c-q c-c` is *Go to End of File*, `c-k c-c` *Block
-  Copy*, `c-k c-v` *Block Transfer*.
-- `c-d` types the time and date, as it does in the user's own editor
-  (k_edit), in a headline and in a note. `right` is what it is in SKPlus,
-  and `a-d` does all that SKPlus's `c-d` does: in a headline it makes the
-  changes final, which `right` does not. The recordings that press `c-d` are
-  replayed with `a-d`. As the second key, `c-q c-d` is still *Go to End of
-  Line*.
+### Retired shortcuts
+
+Use the dedicated keys below in the outline and in notes. The replay
+translates SKPlus shortcuts only when they are commands. In particular,
+the former otled aliases `a-c` and `a-d` for page down and right are gone.
+Shift distinguishes Alt commands, so Alt+Shift+X leaves a done mark alone.
+
+| SKPlus shortcut | Current key |
+|---|---|
+| `c-e`, `c-x`, `c-s`, `c-d` | `up`, `down`, `left`, `right` |
+| `c-r`, `c-c` | `pgup`, `pgdn` |
+| `c-h`, `c-g`, `c-m` | `bksp`, `del`, `enter` |
+| `c-q s`, `c-q d` | `home`, `end` |
+| `c-q e`, `c-q x` | `c-home`, `c-end` |
+| `c-q r`, `c-q c` | `c-pgup`, `c-pgdn` |
+| `c-q t` | `c-d` |
+| `c-k b`, `c-k k` | `f7`, `f8` |
+
+In a note the dedicated keys leave the previous position for `c-q p`
+alone. SKPlus's letter shortcuts set it. The replay checks this difference
+in the 15 `note-position-set-` cases for delete, delete-before, down, join,
+left, line-end, line-start, note-end, note-start, page-down, page-up, right,
+up, window-end and window-start.
 
 ## The file
 
@@ -218,7 +227,7 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 
 ## The time and date
 
-- *Insert Time & Date at Cursor* (`c-d`, `c-q t`) and *Insert Time & Date at
+- *Insert Time & Date at Cursor* (`c-d`) and *Insert Time & Date at
   End of File* (`c-q u`) are SKPlus's commands in all but the text they
   type. SKPlus types `12:54pm Dec 05,2026`; otled types `20261205_1254 Sat `,
   the date, the time and the weekday by this machine's clock, with a space
@@ -234,9 +243,12 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 
 ## What counts as a change
 
-The dot for a changed outline comes on, and `esc` saves, only after a command
-that left a headline's text or the outline's shape other than it was. SKPlus
-counts these as changes too, though they change nothing:
+Editing a headline or note, changing the outline's shape, or changing
+marks with `f7` or `f8` turns on the dot and makes `esc` save. As in SKPlus,
+`c-k l` alone leaves the dot alone. Undo and redo compare the current
+contents with the last saved version, including unsaved `f7` or `f8` marks.
+
+SKPlus counts these as changes too, though they change nothing:
 
 - `del` at the end of a headline's text or beyond it (`delete-char-at-end`,
   `col-past-end-delete`, `no-join-on-del`, `no-join-on-del-wordstar`);
@@ -291,7 +303,8 @@ change:
   headline is hidden by now, what hides it is opened.
 - A note's window has the note's own undo on the same two keys ("Notes"),
   key by key. For the outline, all that one visit to a note's window
-  changed is one change. A headline that comes back has its note with the
+  changed is one change unless you saved during that visit. A save starts
+  a new undo step for subsequent edits. A headline that comes back has its note with the
   note's own changes.
 - A save ends nothing: after it `a-bksp` still goes back. After `a-bksp` or
   `as-bksp` the dot for a changed outline is on, unless the outline is then
@@ -463,7 +476,9 @@ last find term or the argument given with `kp-center` or `f10`. An
 argument can be typed or selected with the arrow keys. An empty Arg uses
 the whole word at the cursor. A single Arg searches literally. Press Arg
 twice for a regular expression. Repeating `f3` or `f4` keeps the term and
-its matching mode. These keys apply the search options to headlines and notes.
+its matching mode. Find and replace use the same boundaries for Whole
+Words Only. Both check the preceding character even at line end. ASCII
+letters, digits and underscores count as word characters. These keys apply the search options to headlines and notes.
 
 This replaces SKPlus's *Search Find* (`c-q f`) and *Search Again* (`c-l`).
 The SKPlus recordings that use either command are kept for reference.
@@ -536,7 +551,7 @@ match through the end of the outline. The Search Options menu has six rows.
     leaves the cursor where the search started, and not behind the last
     replacement (`replace-all`, `replace-local-exact`).
 
-- Text typed with Arg appears on the status line after "Arg:" or "Regex:".
+- Text typed with Arg appears on the status line after "Arg:" or "Arg x2:".
   The two texts of *Search Replace* appear after "Search for:" and then
   "Replace with:". The outline stays as it is below.
 - A text offered from last time is drawn as the bar is, because the first
@@ -585,7 +600,13 @@ match through the end of the outline. The Search Options menu has six rows.
 
 In otled, `kp+` or `as-c` copies an Arg selection to the session's
 clipboard. `ins` pastes it at the cursor or replaces a selection, as one
-undo step. An open note accepts multiline text.
+undo step. An open note accepts multiline text. With a selection, `c-x`
+cuts to the session clipboard and `c-c` copies to both clipboards.
+
+Inside Arg, `ins` without a selection inserts a line of session text into
+the field. A desktop paste imports all lines into the session clipboard
+and the first nonblank line into Arg. `a-d` edits the last field, even a
+canceled one, or a copy of the current single-line selection.
 
 `c-v` pastes from the desktop clipboard. A paste that the terminal sends (the
 mouse, or a key of the terminal's) arrives whole and marked as one and is
@@ -1076,7 +1097,7 @@ Looks like a mistake:
   (`block-go-start-previous`, `block-go-end-previous`).
 - A copy of a block has no notes; a transferred block keeps them
   (`block-copy-note`, `block-transfer-note`).
-- *Block Delete* asks nothing and cannot be taken back. It also deletes a
+- *Block Delete* asks nothing. Undo it with `a-bksp`. It also deletes a
   marked headline that is hidden under one that is not marked, which a copy
   or a transfer leaves where it is (`block-delete-hidden-mark`,
   `block-delete-hidden-only`, `block-copy-hidden-mark-stays`,
@@ -1131,9 +1152,8 @@ Looks like a mistake:
 - From inside a note, `c-q z` and `c-q w` close the note's window even when
   there is no other note to go to (`note-next-from-note-none`,
   `note-previous-from-note-none`).
-- In a note the previous position is set by the Ctrl-letter keys and not by
-  the named keys that do the same: `c-q p` comes back after `c-x`, and not
-  after `down` (`note-position-set-down`, `note-position-kept-arrows`). It
+- In a note the dedicated keys leave the previous position alone
+  (`note-position-kept-arrows`, see also "Retired shortcuts"). It
   is a line and a column, so text typed before it leaves it behind
   (`note-position-typed-before`).
 

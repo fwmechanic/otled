@@ -64,7 +64,7 @@ pub(crate) enum Step {
     /// headline, and forward again. The outline's.
     Back,
     Forward,
-    /// `c-d` or `c-q t`: type the time and date at the cursor.
+    /// `c-d`: type the time and date at the cursor.
     Date,
     /// `c-q a`: the outline's *Search Replace*, which starts at the note's
     /// cursor; and `c-q o`, its *Search Options*.
@@ -85,38 +85,38 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Moving in a note",
         commands: &[
-            ("up, c-e", "Go to Previous Line"),
-            ("down, c-x", "Go to Next Line"),
-            ("pgup, c-r", "Go to Previous Screen"),
-            ("pgdn, a-c", "Go to Next Screen"),
-            ("c-home, c-q e", "Go to Start of Window"),
-            ("c-end, c-q x", "Go to End of Window"),
-            ("c-pgup, c-q r", "Go to Start of Note"),
-            ("c-pgdn, c-q c", "Go to End of Note"),
+            ("up", "Go to Previous Line"),
+            ("down", "Go to Next Line"),
+            ("pgup", "Go to Previous Screen"),
+            ("pgdn", "Go to Next Screen"),
+            ("c-home", "Go to Start of Window"),
+            ("c-end", "Go to End of Window"),
+            ("c-pgup", "Go to Start of Note"),
+            ("c-pgdn", "Go to End of Note"),
             ("c-q p", "Go to Previous Position"),
             ("c-w", "Scroll Up"),
             ("c-z", "Scroll Down"),
-            ("left, c-s", "Go to Previous Character"),
-            ("right, a-d", "Go to Next Character"),
+            ("left", "Go to Previous Character"),
+            ("right", "Go to Next Character"),
             ("c-a", "Go to Previous Word"),
             ("c-f", "Go to Next Word"),
-            ("home, c-q s", "Go to Start of Line"),
-            ("end, c-q d", "Go to End of Line"),
+            ("home", "Go to Start of Line"),
+            ("end", "Go to End of Line"),
         ],
     },
     KeyGroup {
         title: "Inserting",
         commands: &[
-            ("c-d, c-q t", "Insert Time & Date at Cursor"),
-            ("enter, c-m", "New Line"),
+            ("c-d", "Insert Time & Date at Cursor"),
+            ("enter", "New Line"),
             ("tab, c-i", "Tab, to under the line above"),
         ],
     },
     KeyGroup {
         title: "Deleting",
         commands: &[
-            ("bksp, c-h", "Delete Previous Character"),
-            ("del, c-g", "Delete Character"),
+            ("bksp", "Delete Previous Character"),
+            ("del", "Delete Character"),
             ("c-t", "Delete Word"),
             ("c-q y", "Delete Rest of Line"),
             ("c-y", "Delete Line"),
@@ -142,11 +142,13 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Notes",
         commands: &[
             ("esc", "Close the note"),
-            ("c-c", "Copy note to the clipboard"),
-            ("c-v", "Paste from the clipboard"),
-            ("kp-center, F10", "Arg (twice for regex)"),
+            ("c-c", "Desktop copy of note or selection"),
+            ("c-v", "Desktop paste (Arg also stores it)"),
+            ("kp-center, F10", "Arg (twice for regex find)"),
+            ("a-d", "Edit last Arg or selection"),
+            ("c-x", "With Arg: cut selected text"),
             ("kp+, as-c", "With Arg: copy selected text"),
-            ("ins", "Paste from the internal clipboard"),
+            ("ins", "Paste session text or fill Arg"),
             ("a-u", "Open URL or WikiWord (Arg)"),
             ("F2", "Open target (three Args save)"),
             ("a-left", "Go back to where a-u came from"),
@@ -308,6 +310,12 @@ impl Note {
         self.history = history;
     }
 
+    pub(crate) fn history_snapshot(&self) -> History<Vec<u8>> {
+        let mut history = self.history.clone();
+        history.key();
+        history
+    }
+
     pub(crate) fn end_typing(&mut self) {
         self.history.key();
     }
@@ -454,15 +462,8 @@ impl Note {
                     _ => return Step::Unknown(key),
                 };
                 match (first.base, letter) {
-                    (Base::Char('q'), 's') => LineStart,
-                    (Base::Char('q'), 'd') => LineEnd,
-                    (Base::Char('q'), 'r') => Start,
-                    (Base::Char('q'), 'c') => End,
-                    (Base::Char('q'), 'e') => WindowStart,
-                    (Base::Char('q'), 'x') => WindowEnd,
                     (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
-                    (Base::Char('q'), 't') => return Step::Date,
                     (Base::Char('q'), 'a') => return Step::Replace,
                     (Base::Char('q'), 'o') => return Step::Options,
                     (Base::Char('q'), 'w') => return Step::PreviousNote,
@@ -472,25 +473,16 @@ impl Note {
             }
             None => match key.base {
                 Base::Up if none => Up,
-                Base::Char('e') if ctrl => Up,
                 Base::Down if none => Down,
-                Base::Char('x') if ctrl => Down,
                 Base::Left if none => Left,
-                Base::Char('s') if ctrl => Left,
                 Base::Right if none => Right,
-                // SKPlus has this on `c-d`, which here types the time and date.
-                Base::Char('d') if alt => Right,
                 Base::Char('d') if ctrl => return Step::Date,
                 Base::Char('a') if ctrl => WordLeft,
                 Base::Char('f') if ctrl => WordRight,
                 Base::Home if none => LineStart,
                 Base::End if none => LineEnd,
                 Base::PageUp if none => PageUp,
-                Base::Char('r') if ctrl => PageUp,
                 Base::PageDown if none => PageDown,
-                // SKPlus has these two commands on `c-c` and `c-v`, which
-                // here are the clipboard's keys.
-                Base::Char('c') if alt => PageDown,
                 Base::PageUp if ctrl => Start,
                 Base::PageDown if ctrl => End,
                 Base::Home if ctrl => WindowStart,
@@ -498,13 +490,10 @@ impl Note {
                 Base::Char('w') if ctrl => ScrollUp,
                 Base::Char('z') if ctrl => ScrollDown,
                 Base::Enter if none => NewLine,
-                Base::Char('m') if ctrl => NewLine,
                 Base::Tab if none => Tab,
                 Base::Char('i') if ctrl => Tab,
                 Base::Backspace if none => DeleteBefore,
-                Base::Char('h') if ctrl => DeleteBefore,
                 Base::Delete if none => Delete,
-                Base::Char('g') if ctrl => Delete,
                 Base::Char('t') if ctrl => DeleteWord,
                 Base::Char('y') if ctrl => DeleteLine,
                 Base::Esc if none => return Step::Close,
@@ -546,11 +535,10 @@ impl Note {
         // The previous position is the cursor's place before a command that came
         // by a letter key, the second key of `c-q` included. The same command
         // by an arrow or another named key leaves it alone, and so do `c-i`
-        // and `c-m`. (In SKPlus the letter keys are all Ctrl keys; here its
-        // `c-c` and `c-d` are `a-c` and `a-d`.)
+        // and Enter.
         let by_letter = match (first, key.base) {
             (Some(_), _) => true,
-            (None, Base::Char(c)) => (ctrl || alt) && !matches!(c, 'i' | 'm'),
+            (None, Base::Char(c)) => ctrl && c != 'i',
             _ => false,
         };
         self.change(|note| {
@@ -1808,7 +1796,7 @@ mod tests {
             "p",
             "p",
             "e",
-            "c-x",
+            "down",
             "up",
             "down",
             "left",
