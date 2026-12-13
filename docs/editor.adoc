@@ -121,10 +121,15 @@ start fresh. To open a reference with the desktop, use `f2` or `a-u`.
 
 * Arg then Ctrl+S saves the whole outline from either view. Pressing Arg
   three times and then `f2` does the same. `c-k d` saves from the headline view.
-  In the headline view, `esc` saves any unsaved changes and exits.
-  In an open note, `esc` closes the note.
   Each save keeps the version it replaces beside the file as
   `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
+* Ctrl+4 (`c-4`) saves changes and exits from either a headline or an
+  open note. If the outline is unchanged, otled exits without writing.
+  If saving fails, otled stays open.
+* `esc` cancels a prompt or Arg, closes a note, or shows the exit key
+  on the status line when you're back in the outline.
+* `c-k q` in the outline exits without saving. If you have unsaved
+  changes, otled asks before discarding them.
 * `a-h` lists what saves removed, newest first. Use Arg to type a literal
   search, then `f3` or `f4` to find entries in either direction. `enter`
   brings the selected headline back with its descendants and their notes.

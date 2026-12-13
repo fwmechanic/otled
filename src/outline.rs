@@ -355,7 +355,9 @@ pub enum Outcome {
     Prefix,
     /// *Save*: write the file and go on.
     Save,
-    /// `esc`: leave, saving first if the outline changed.
+    /// `esc` in the outline: show the exit key.
+    ExitHint,
+    /// `c-4`: leave, saving first if the outline changed.
     Leave,
     /// `c-k q`: leave without saving (the program asks first if there are changes).
     Abandon,
@@ -600,7 +602,8 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-o", "Open outline (list or Arg filename)"),
             ("c-k d", "Save Outline to File"),
             ("a-h", "Bring back what a save took away"),
-            ("esc", "Leave, saving a changed outline"),
+            ("c-4", "Save changes and exit"),
+            ("esc", "Show the exit key"),
             ("c-k q", "Leave without saving"),
             ("F1", "This list of keys"),
         ],
@@ -1425,7 +1428,7 @@ impl Editor {
         }
     }
 
-    /// Whether there is a change that `esc` would save (see the field).
+    /// Whether there is a change that `c-4` would save (see the field).
     pub fn changed(&self) -> bool {
         self.changed
     }
@@ -2174,6 +2177,18 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
+        // An extra Esc after canceling or closing a note is harmless.
+        // Keep even an unfinished date word and the search continuation.
+        if key.base == Base::Esc
+            && !(key.ctrl || key.alt || key.shift)
+            && self.note.is_none()
+            && self.notice.is_none()
+            && self.prompt.is_none()
+            && self.prefix.is_none()
+            && self.argument.is_none()
+        {
+            return Outcome::ExitHint;
+        }
         // A word behind an `@` that stands for a date becomes that date
         // when the cursor leaves it (`date_step`). The keys that work inside
         // a word are taken first, and may have left the cursor at the word
@@ -3493,6 +3508,9 @@ impl Editor {
         if let Some(outcome) = self.argument_key(key) {
             return outcome;
         }
+        if key.base == Base::Char('4') && key.ctrl && !key.alt && !key.shift {
+            return Outcome::Leave;
+        }
         if self.note.is_some() {
             return self.note_key(None, key);
         }
@@ -3545,7 +3563,6 @@ impl Editor {
             Base::F(9) | Base::Keypad('*') if none => Note,
             Base::F(7) if none => MarkStart,
             Base::F(8) if none => MarkEnd,
-            Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
             Base::Char('u') if alt => return Outcome::Url,
             // Nor versions that its saves have replaced.

@@ -17,6 +17,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a--` | *Headline Close One Level*, as `kp-` |
 | `ca-=` | *Headline Open All Levels*, as `c-kp+` |
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
+| `c-4` | save changes and exit from the outline or an open note |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
 | `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser; on a WikiWord, go to the headline that begins with it ("WikiWords") |
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
@@ -81,6 +82,9 @@ up, window-end and window-start.
 
 ## The file
 
+- SKPlus exits on `esc` in the outline. In otled, pressing `esc` once
+  too often after closing a note or canceling a prompt just shows the
+  exit key. Use `c-4` to exit. A failed save keeps the editor open.
 - `c-o` opens another outline in the same session. SKPlus uses numbered
   Outlook windows with default filenames. Here the list shows other
   `.OTL` files beside the open outline, most recently modified first.
@@ -254,7 +258,7 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 ## What counts as a change
 
 Editing a headline or note, changing the outline's shape, or changing
-marks with `f7` or `f8` turns on the dot and makes `esc` save. As in SKPlus,
+marks with `f7` or `f8` turns on the dot and makes `c-4` save. As in SKPlus,
 `c-k l` alone leaves the dot alone. Undo and redo compare the current
 contents with the last saved version, including unsaved `f7` or `f8` marks.
 
@@ -1098,7 +1102,7 @@ Looks like a mistake:
 - *Search Replace* leaves the previous position as it was
   (`replace-global-previous`).
 - *Block Mark Line* does not count as a change of the outline: no dot comes
-  on, and `esc` leaves without saving the marks it set. *Block Mark Start* and
+  on, and exiting alone does not save the marks it set. *Block Mark Start* and
   *End* do count (`block-line`, `block-line-after-start-saved`).
 - *Block Mark Line*, given while the block does not show, takes all marks
   away first. *Block Mark Start* and *End* keep them and build on them

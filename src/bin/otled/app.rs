@@ -1433,6 +1433,7 @@ impl App {
             Outcome::ReviewPaste(text) => self.begin_paste(&text, PasteSource::Session(Vec::new())),
             Outcome::ReadOnly => self.refuse_read_only(),
             Outcome::Save => self.save(AfterSave::Stay, false),
+            Outcome::ExitHint => self.say("Ctrl+4 saves changes and exits"),
             Outcome::Leave if self.ed.changed() => self.save(AfterSave::Leave, false),
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
@@ -1863,7 +1864,7 @@ impl App {
             None
         };
 
-        // Like Esc, switching writes only an edited outline. Explicit saves
+        // Like Ctrl+4, switching writes only an edited outline. Explicit saves
         // also write cursor and fold changes, even with no changed dot.
         if next.is_none() || self.ed.changed() {
             if self.file.read_only_reason().is_some() {
@@ -2639,6 +2640,8 @@ mod tests {
         assert_eq!(fs::read(&scratch.path).unwrap(), seed);
         assert_eq!(scratch.kept().len(), 1);
         keys(&mut view, "esc");
+        assert!(!view.leaving);
+        keys(&mut view, "c-4");
         assert!(view.leaving && view.asking.is_none());
         keys(&mut writer, "x c-k d");
         assert_ne!(fs::read(&scratch.path).unwrap(), seed);
@@ -3272,7 +3275,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_changes_the_headline_and_esc_then_saves() {
+    fn typing_changes_the_headline_and_ctrl_4_then_saves() {
         let (mut app, scratch) = app("type");
         keys(&mut app, "N o t e space");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
@@ -3288,7 +3291,7 @@ mod tests {
         keys(&mut app, "c-k d");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
         assert!(rows[0].starts_with("═ T.OTL ═ Saved ═"), "{}", rows[0]);
-        keys(&mut app, "! esc");
+        keys(&mut app, "! c-4");
         assert!(app.leaving);
         let saved = fs::read(&scratch.path).unwrap();
         assert_eq!(saved, app.ed.to_otl());
@@ -3339,8 +3342,11 @@ mod tests {
         assert_eq!(cursor, (5, 2));
         assert!(!app.leaving);
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        // The next esc leaves, and saves the note with the outline.
-        keys(&mut app, "esc");
+        keys(&mut app, "esc esc");
+        assert!(!app.leaving && app.ed.changed());
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        assert!(draw(&mut app, 60, 6).rows[0].contains("Ctrl+4 saves changes and exits"));
+        keys(&mut app, "c-4");
         assert!(app.leaving);
         let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
         assert_eq!(
@@ -4836,8 +4842,8 @@ mod tests {
             "A kept version is not saved over: c-k q leaves it as it is"
         );
         assert!(old.refused && old.ed.changed());
-        keys(&mut old, "esc");
-        assert!(!old.leaving);
+        keys(&mut old, "c-4");
+        assert!(old.refused && !old.leaving);
         assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
         keys(&mut old, "c-k q y");
         assert!(old.leaving);
@@ -4845,7 +4851,7 @@ mod tests {
         // Unchanged, it is left as any outline is.
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
         let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
-        keys(&mut old, "down esc");
+        keys(&mut old, "down c-4");
         assert!(old.leaving);
     }
 
@@ -5279,7 +5285,7 @@ mod tests {
         keys(&mut app, "f9 u n i q esc f10 u n i q f3");
         assert!(app.ed.note().is_some());
         app.clipboard = Box::new(|| Err("unavailable".into()));
-        keys(&mut app, "esc a-y");
+        keys(&mut app, "esc esc a-y");
         assert!(app.refused);
         app.clipboard = Box::new(|| Ok("uniq".into()));
         keys(&mut app, "a-y f3");
@@ -5916,7 +5922,7 @@ mod tests {
         keys(&mut app, "esc f3");
         assert_eq!(app.ed.current().unwrap().text, b"B mid");
         assert_eq!(app.ed.cursor_col(), 10);
-        keys(&mut app, "end ins esc");
+        keys(&mut app, "end ins c-4");
         assert!(app.leaving);
         assert_eq!(
             Editor::from_otl(&fs::read(&path).unwrap())
@@ -6182,7 +6188,7 @@ mod tests {
             keys(&mut app, suffix);
             let wanted = app.ed.to_otl();
             assert!(app.ed.current().unwrap().text.starts_with(b"xy"));
-            keys(&mut app, "esc");
+            keys(&mut app, "c-4");
             assert!(app.leaving);
             assert_eq!(fs::read(&scratch.path).unwrap(), wanted);
         }
@@ -6193,7 +6199,7 @@ mod tests {
         let (mut app, scratch) = app("note-mark");
         keys(&mut app, "f7 f9 x a-bksp esc");
         assert!(app.ed.changed());
-        keys(&mut app, "esc");
+        keys(&mut app, "c-4");
         assert_ne!(fs::read(&scratch.path).unwrap(), OUTLINE);
     }
 
@@ -6228,13 +6234,43 @@ mod tests {
     }
 
     #[test]
-    fn esc_leaves_and_saves_only_a_changed_outline() {
+    fn esc_leaves_an_unfinished_date_alone_and_ctrl_4_saves_the_date() {
+        let (mut app, scratch) = app("exit-date");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "end space @ w e d esc esc");
+        assert_eq!(app.ed.headlines()[0].text, b"A top @wed");
+        assert!(!app.leaving && scratch.kept().is_empty());
+        keys(&mut app, "c-4");
+        assert!(app.leaving);
+        let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
+        assert_eq!(saved.headlines()[0].text, b"A top @260722");
+    }
+
+    #[test]
+    fn ctrl_4_saves_an_open_note_but_does_not_exit_during_arg_or_a_prompt() {
+        let (mut app, scratch) = app("exit-note");
+        keys(&mut app, "f9 x f10 c-4");
+        assert!(app.ed.argument_active() && !app.leaving);
+        keys(&mut app, "esc c-q a c-4");
+        assert!(app.ed.prompt().is_some() && !app.leaving);
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        keys(&mut app, "esc y c-4");
+        assert!(app.leaving);
+        let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
+        assert_eq!(saved.headlines()[0].note.as_deref(), Some(&b"xy"[..]));
+        assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
+    }
+
+    #[test]
+    fn ctrl_4_leaves_and_saves_only_a_changed_outline() {
         // As in SKPlus, a headline closed or a cursor moved is not a change. Nor,
         // other than in SKPlus, is a command that had nothing to do: del at the
         // end of the text, an undo with nothing to take back.
-        let (mut clean, scratch) = app("esc-clean");
+        let (mut clean, scratch) = app("exit-clean");
         let before = fs::metadata(&scratch.path).unwrap().modified().unwrap();
         keys(&mut clean, "c-kp- down end del a-bksp esc");
+        assert!(!clean.leaving);
+        keys(&mut clean, "c-4");
         assert!(clean.leaving);
         assert_eq!(
             fs::metadata(&scratch.path).unwrap().modified().unwrap(),
@@ -6243,8 +6279,8 @@ mod tests {
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         assert!(scratch.kept().is_empty());
 
-        let (mut changed, scratch) = app("esc-changed");
-        keys(&mut changed, "c-kp- x esc");
+        let (mut changed, scratch) = app("exit-changed");
+        keys(&mut changed, "c-kp- x c-4");
         assert!(changed.leaving);
         assert_eq!(fs::read(&scratch.path).unwrap(), changed.ed.to_otl());
         assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
@@ -6289,11 +6325,13 @@ mod tests {
             fs::read(&scratch.path).unwrap(),
             b"someone else wrote this meanwhile"
         );
-        // Esc with a change to save asks the same, and stays when the answer is no.
+        // Ctrl+4 asks the same. Esc cancels the exit along with the save.
         app.ed.set_changed(true);
-        keys(&mut app, "esc n");
-        assert!(!app.leaving);
-        keys(&mut app, "esc y");
+        keys(&mut app, "c-4");
+        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Leave)));
+        keys(&mut app, "esc esc");
+        assert!(!app.leaving && app.asking.is_none() && app.ed.changed());
+        keys(&mut app, "c-4 y");
         assert!(app.leaving);
         assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
         // What the other one wrote is kept as the version this save replaced.

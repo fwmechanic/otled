@@ -138,6 +138,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Notes",
         commands: &[
             ("esc", "Close the note"),
+            ("c-4", "Save changes and exit"),
             ("c-c", "Selection or clipboard to desktop"),
             ("c-v", "Desktop to session clipboard"),
             ("a-y", "Cliptext: desktop first line as Arg"),
