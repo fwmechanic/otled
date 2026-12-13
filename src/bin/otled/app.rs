@@ -11,7 +11,7 @@ use otl::outline::{
     cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Outcome, Pasted, Portion,
     Prompt, Wiki, MARK_CLOSED, MARK_NOTE,
 };
-use otl::search;
+use otl::search::{self, Direction};
 use otl::tag::{self, Clock, Filter};
 use otl::url::{self, is_url};
 use otl::versions::local;
@@ -173,6 +173,25 @@ const HEADLINE_LIST_KEYS: &str = "Headlines: up, down; enter goes there, esc goe
 /// What the status line says while the list of filters is up.
 const FILTER_KEYS: &str = "Filters: up, down; enter or a letter runs one, esc goes back";
 
+/// As in k_edit, show the direction and put slashes around regular expressions.
+/// The result comes first so a long search cannot hide a miss.
+fn find_message(direction: Direction, text: &str, regex: bool, found: bool) -> String {
+    let sign = match direction {
+        Direction::Forward => '+',
+        Direction::Backward => '-',
+    };
+    let result = if found { "Found" } else { "Not found" };
+    let quote = if regex { '/' } else { '"' };
+    let mut message = format!("{sign}{result} {quote}");
+    message.extend(text.chars().map(|c| match c {
+        '\t' => '→',
+        c if c.is_ascii_control() => screen_char(c as u8),
+        c => c,
+    }));
+    message.push(quote);
+    message
+}
+
 /// What the saves took away, listed in the outline's place (`a-h`).
 struct LostList {
     rows: Vec<Lost>,
@@ -180,11 +199,11 @@ struct LostList {
     /// For each row: the outline has a headline with its text again (and, for
     /// a note that lost lines, with that note).
     again: Vec<bool>,
-    /// A text to find is being typed (Arg).
-    typing: Option<String>,
+    /// Arg input and the saved term use the same CP437 bytes as the rows.
+    typing: Option<Vec<u8>>,
     prefix: Option<Key>,
     /// The text that was last looked for, for `f3` and `f4`.
-    find: String,
+    find: Vec<u8>,
 }
 
 impl LostList {
@@ -194,11 +213,7 @@ impl LostList {
         mut rows: impl Iterator<Item = usize>,
         options: &search::Options,
     ) -> bool {
-        if self.find.is_empty() {
-            return false;
-        }
-        let text = otl::format::encode_str(&self.find, otl::format::ENCODINGS[0]);
-        if let Some(row) = rows.find(|&row| self.rows[row].has(&text, options)) {
+        if let Some(row) = rows.find(|&row| self.rows[row].has(&self.find, options)) {
             self.chosen = row;
             true
         } else {
@@ -1531,7 +1546,22 @@ impl App {
             Outcome::PastedText => self.say("Pasted from the internal clipboard"),
             Outcome::EmptyClipboard => self.refuse("The internal clipboard is empty"),
             Outcome::NoSearchText => self.refuse("No search text"),
-            Outcome::NoMatch => self.refuse("Search string not found"),
+            Outcome::Find {
+                direction,
+                text,
+                regex,
+                found,
+            } => {
+                let message = find_message(direction, &text, regex, found);
+                if self.ed.date_unfit() {
+                    self.refuse(format!("No room for the date. {message}"));
+                } else if found {
+                    self.say(message);
+                } else {
+                    self.refuse(message);
+                }
+                return;
+            }
             Outcome::InvalidRegex(error) => self.refuse(format!("Invalid regex: {error}")),
             Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
             Outcome::MultilineReverse => self.refuse("Select one line of text to reverse"),
@@ -1664,7 +1694,7 @@ impl App {
             chosen: 0,
             typing: None,
             prefix: None,
-            find: String::new(),
+            find: Vec::new(),
         });
     }
 
@@ -1699,7 +1729,7 @@ impl App {
         });
         match command {
             Some(Arg) => {
-                list.typing = Some(String::new());
+                list.typing = Some(Vec::new());
                 return;
             }
             Some(FindForward | FindBackward) => {
@@ -1709,25 +1739,33 @@ impl App {
                     }
                     list.find = text;
                 }
-                let found = if command == Some(FindBackward) {
-                    list.find_row((0..list.chosen + usize::from(typing)).rev(), &options)
-                } else {
-                    list.find_row(
-                        list.chosen + usize::from(!typing)..list.rows.len(),
-                        &options,
-                    )
-                };
-                if !found {
-                    self.refuse("Search string not found");
+                if list.find.is_empty() {
+                    return self.respond(Outcome::NoSearchText);
                 }
-                return;
+                let (direction, found) = if command == Some(FindBackward) {
+                    let rows = (0..list.chosen + usize::from(typing)).rev();
+                    (Direction::Backward, list.find_row(rows, &options))
+                } else {
+                    let rows = list.chosen + usize::from(!typing)..list.rows.len();
+                    (Direction::Forward, list.find_row(rows, &options))
+                };
+                let text = otl::format::decode_bytes(&list.find, "cp437");
+                return self.respond(Outcome::Find {
+                    direction,
+                    text,
+                    regex: false,
+                    found,
+                });
             }
             _ if pending || list.prefix.is_some() => return,
             _ => {}
         }
         if let Some(text) = &mut list.typing {
             match key.base {
-                Base::Char(c) if plain => text.push(c),
+                Base::Char(c) if plain => match cp437_byte(c) {
+                    Some(byte) => text.push(byte),
+                    None => self.respond(Outcome::NoSuchChar(c)),
+                },
                 Base::Backspace => drop(text.pop()),
                 Base::Esc => list.typing = None,
                 _ => {}
@@ -2327,52 +2365,50 @@ impl App {
             }
             None => None,
         };
+        // A search in the recovery list uses the same field layout,
+        // with its cursor always at the end of the term.
+        let lost = self.lost.as_ref().filter(|_| self.help.is_none());
+        let field = field
+            .map(|(asks, f)| (asks, f.text.as_slice(), f.cursor, f.offered()))
+            .or_else(|| {
+                let text = lost?.typing.as_deref()?;
+                Some(("Find:", text, text.len(), false))
+            });
         let boxed = field.is_some();
         let mut after_cursor = 0;
-        let field = field
-            .filter(|_| self.message.is_empty())
-            .map(|(asks, field)| {
-                // Before the box's words a rule and a space, and the dot with
-                // its rule if it shows; behind the text a space, the cursor's
-                // cell and a space.
-                // Leave at least four cells of the field in a narrow window.
-                if state == "Read-only" && width < len(state) + len(asks) + 13 {
-                    state = "RO";
-                }
-                let before = match state.is_empty() {
-                    true => 2,
-                    false => len(state) + 5,
-                };
-                let asks = if matches!(prompt, Some(Prompt::Write { .. }))
-                    && width < before + len(asks) + 8
-                {
-                    "File:"
-                } else {
-                    asks
-                };
-                let room = width.saturating_sub(before + len(asks) + 4);
-                let from = field
-                    .cursor
-                    .saturating_sub(room / 2)
-                    .min(field.text.len().saturating_sub(room));
-                let end = (from + room).min(field.text.len());
-                after_cursor = end - field.cursor;
-                let text: String = field.text[from..end]
-                    .iter()
-                    .map(|&b| screen_char(b))
-                    .collect();
-                (asks, text, field.offered())
-            });
+        let field =
+            field
+                .filter(|_| self.message.is_empty())
+                .map(|(asks, bytes, cursor, offered)| {
+                    // Before the box's words a rule and a space, and the dot with
+                    // its rule if it shows; behind the text a space, the cursor's
+                    // cell and a space.
+                    // Leave at least four cells of the field in a narrow window.
+                    if state == "Read-only" && width < len(state) + len(asks) + 13 {
+                        state = "RO";
+                    }
+                    let before = match state.is_empty() {
+                        true => 2,
+                        false => len(state) + 5,
+                    };
+                    let asks = if matches!(prompt, Some(Prompt::Write { .. }))
+                        && width < before + len(asks) + 8
+                    {
+                        "File:"
+                    } else {
+                        asks
+                    };
+                    let room = width.saturating_sub(before + len(asks) + 4);
+                    let from = cursor
+                        .saturating_sub(room / 2)
+                        .min(bytes.len().saturating_sub(room));
+                    let end = (from + room).min(bytes.len());
+                    after_cursor = end - cursor;
+                    let text: String = bytes[from..end].iter().map(|&b| screen_char(b)).collect();
+                    (asks, text, offered)
+                });
         let options = matches!(prompt, Some(Prompt::Options { .. }));
-        // The list of what the saves took away says which row of how many,
-        // and its keys; a text to find in it is typed here.
-        let lost = self.lost.as_ref().filter(|_| self.help.is_none());
-        let finding = lost.and_then(|list| list.typing.as_ref());
-        let asks = self.asking.is_some()
-            || notice.is_some()
-            || self.help.is_some()
-            || boxed
-            || finding.is_some();
+        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some() || boxed;
         let keys = self.help.map(|page| {
             let place = match self.ed.note() {
                 Some(_) => "a note",
@@ -2388,8 +2424,7 @@ impl App {
         });
         // A text given last time is offered: it is drawn as chosen, since the
         // first character typed takes its place.
-        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty())
-            || finding.is_some_and(|text| !text.is_empty());
+        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty());
         let offered = match &field {
             Some((asks, text, true)) if !text.is_empty() => Some(asks.len() + 1),
             _ => None,
@@ -2409,12 +2444,6 @@ impl App {
             (None, Some(asking), _, _) => (self.question(asking), false),
             (None, None, Some(notice), _) => (notice.said().to_string(), !notice.is_question()),
             (None, None, None, Some(key)) => (key.to_string(), false),
-            (None, None, None, None) if finding.is_some() => (
-                format!("Find: {}", finding.map_or("", |text| text))
-                    .trim_end()
-                    .to_string(),
-                false,
-            ),
             (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
                 let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
                 (
@@ -2461,7 +2490,15 @@ impl App {
             (None, None, None, None) if self.message.is_empty() && !listed => {
                 (self.ed.tag_at_cursor().unwrap_or_default(), false)
             }
-            (None, None, None, None) => (self.message.clone(), self.refused),
+            (None, None, None, None) => {
+                // A pasted search term can be much longer than the screen.
+                // Keep it for a resize, but only style what could be visible.
+                let shown: String = self.message.chars().take(width).collect();
+                if state == "Read-only" && len(state) + 5 + len(&shown) > width {
+                    state = "RO";
+                }
+                (shown, self.refused)
+            }
         };
         let mut parts: Vec<(Part, String)> = [(Part::State, state.to_owned()), (Part::Said, said)]
             .into_iter()
@@ -2731,7 +2768,9 @@ mod tests {
         assert!(draw(&mut view, 60, 6).rows[0].contains("Arg: B mid"));
         assert!(draw(&mut view, 20, 6).rows[0].contains("Arg: B mid"));
         assert_eq!(white_on_red(&mut view, 20), "RO");
-        keys(&mut view, "f3 f10 right right right right right c-c");
+        keys(&mut view, "f3");
+        assert!(draw(&mut view, 20, 6).rows[0].contains("RO ═ +Found \"B mid"));
+        keys(&mut view, "f10 right right right right right c-c");
         assert!(view.copied.as_deref().is_some_and(|s| s.contains("B mid")));
         view.clipboard = Box::new(|| Ok("desk".into()));
         keys(&mut view, "c-v a-y esc c-c");
@@ -3115,7 +3154,24 @@ mod tests {
         assert!(draw(&mut app, 96, 8).rows[0].contains("F3/enter find"));
         keys(&mut app, "down f10 c l o s e d enter");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
+        assert_eq!(app.message, r#"-Found "closed""#);
         assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn recovery_search_reports_the_cp437_text_it_actually_matched() {
+        let (mut app, _scratch) = app("recovery-query");
+        keys(&mut app, "home ? → c-k d c-y c-k d a-h f10");
+        app.key(Key::new(Base::Char('€'), false, false, false));
+        assert!(draw(&mut app, 80, 8).rows[0].contains("cannot hold the character €"));
+        assert_eq!(app.lost.as_ref().unwrap().typing.as_deref(), Some(&[][..]));
+        keys(&mut app, "→ f3");
+        assert_eq!(app.message, r#"+Found "→""#);
+        assert_eq!(app.lost.as_ref().unwrap().find, [cp437_byte('→').unwrap()]);
+        keys(&mut app, "f10 d e e p space a b c d e f g h");
+        let screen = draw(&mut app, 20, 8);
+        assert!(screen.rows[0].contains("abcdefgh"));
+        assert!(screen.cursor.0 < 20 && screen.cursor.1 == 0);
     }
 
     #[test]
@@ -3139,7 +3195,8 @@ mod tests {
             )
             .unwrap();
         keys(&mut app, "down down c-y c-k d a-h F6 d e e p c-p s");
-        assert_eq!(app.lost.as_ref().unwrap().find, "deep");
+        assert_eq!(app.lost.as_ref().unwrap().find, b"deep");
+        assert_eq!(app.message, r#"+Found "deep""#);
         assert!(!app.ed.argument_active());
         keys(&mut app, "c-p enter");
         assert!(app.lost.is_some());
@@ -4019,6 +4076,44 @@ mod tests {
         opened
     }
 
+    #[test]
+    fn find_reports_the_original_term_and_the_direction_used_for_each_repeat() {
+        let (mut app, _scratch) = app("find-message");
+        keys(&mut app, "f4");
+        assert_eq!(app.message, "No search text");
+        keys(&mut app, "f10 f10 m . D f3");
+        assert!(draw(&mut app, 40, 8).rows[0].contains("═ +Found /m.D/ ═"));
+        assert!(!app.refused);
+        keys(&mut app, "f4");
+        assert!(draw(&mut app, 40, 8).rows[0].contains("═ -Not found /m.D/ ═"));
+        assert!(app.refused);
+        // An invalid pattern and a canceled Arg leave the last valid term intact.
+        keys(&mut app, "f10 f10 [ f3");
+        assert!(app.message.starts_with("Invalid regex"));
+        keys(&mut app, "esc f3");
+        assert_eq!(app.message, "+Found /m.D/");
+        assert!(!app.refused);
+        keys(&mut app, "f4");
+        assert_eq!(app.message, "-Found /m.D/");
+        // An empty Arg takes the whole word. A selection keeps its spaces.
+        keys(&mut app, "right f10 f3");
+        assert_eq!(app.message, r#"+Found "mid""#);
+        keys(&mut app, "home f10 right right right f4");
+        assert_eq!(app.message, r#"-Not found "B2 ""#);
+        keys(&mut app, "left");
+        assert!(app.message.is_empty());
+    }
+
+    #[test]
+    fn a_long_search_shows_the_result_and_start_of_the_term_in_a_narrow_window() {
+        let (mut app, _scratch) = app("find-long");
+        keys(&mut app, "f10");
+        app.paste(&format!("café{}", "x".repeat(200)));
+        keys(&mut app, "f4");
+        assert!(draw(&mut app, 24, 6).rows[0].starts_with("═ -Not found \"café"));
+        assert!(draw(&mut app, 250, 6).rows[0].contains(&app.message));
+    }
+
     /// Arg and Search Replace take text on the status line.
     #[test]
     fn searching_asks_on_the_status_line() {
@@ -4056,7 +4151,8 @@ mod tests {
         assert!(draw(&mut app, 60, 6).rows[0].contains("═ Arg: mid   ═"));
         // Found: the cursor is on it, here and at the next place.
         keys(&mut app, "f3");
-        let Drawn { cursor, .. } = draw(&mut app, 60, 8);
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
+        assert!(rows[0].contains("═ +Found \"mid\" ═"));
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert_eq!(cursor, (7, 2));
         keys(&mut app, "f3");
@@ -4065,8 +4161,8 @@ mod tests {
         keys(&mut app, "f3");
         let (buffer, cursor) = cells(&mut app, 60, 8);
         let row: String = (0..60).map(|x| buffer[(x, 0)].symbol()).collect();
-        assert!(row.contains("═ Search string not found ═"), "{row}");
-        let said = col(&row, "Search");
+        assert!(row.contains(r#"═ +Not found "mid" ═"#), "{row}");
+        let said = col(&row, "+Not found");
         assert_eq!(Some(buffer[(said, 0)].fg), app.look.refusal.fg);
         assert_eq!(cursor, (8, 5));
         keys(&mut app, "f4");
@@ -4224,7 +4320,7 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(
             rows[0],
-            "═ ≡ A top ═ ● ══════════════════════════════════════════════════"
+            "═ ≡ A top ═ ● ═ +Found \"mid\" ═══════════════════════════════════"
         );
         assert_eq!(rows[1..4], ["a middle", "none", "the mid"]);
         assert_eq!(cursor, (2, 1));
@@ -4632,6 +4728,9 @@ mod tests {
         );
         assert!(app.refused);
         assert!(app.ed.headlines()[0].text.ends_with(b"x @wed"));
+        keys(&mut app, "f10 m i d f3");
+        assert_eq!(app.message, r#"No room for the date. +Found "mid""#);
+        assert!(app.refused);
         keys(&mut app, "left");
         assert_eq!(app.message, "");
     }
@@ -5118,6 +5217,8 @@ mod tests {
         assert_eq!(short.cursor, (2, 2));
         keys(&mut app, "pgup pgup");
         // Arg accepts text to find in a row, including its headlines and notes.
+        keys(&mut app, "f3");
+        assert_eq!(app.message, "No search text");
         keys(&mut app, "f10 c l o");
         let asking = draw(&mut app, 100, 8);
         assert!(
@@ -5129,7 +5230,7 @@ mod tests {
         keys(&mut app, "bksp bksp L enter");
         assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
         keys(&mut app, "f3");
-        assert_eq!(app.message, "Search string not found");
+        assert_eq!(app.message, r#"+Not found "cL""#);
         assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
         keys(&mut app, "up kp-center d e e p f4");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
@@ -5144,7 +5245,7 @@ mod tests {
         keys(&mut app, "f10 l o s e f3");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
         keys(&mut app, "f4");
-        assert_eq!(app.message, "Search string not found");
+        assert_eq!(app.message, r#"-Not found "lose""#);
         keys(&mut app, "f10 esc c-q x");
         assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
         // esc closes the list, and nothing has changed.
@@ -5669,7 +5770,7 @@ mod tests {
         keys(&mut app, "left bksp i esc a-d");
         assert_eq!(app.ed.argument_field().unwrap().text, b"mid");
         keys(&mut app, "esc a-y f3");
-        assert_eq!(app.message, "Search string not found");
+        assert_eq!(app.message, r#"+Not found "m.d""#);
         keys(&mut app, "kp-center a-y");
         assert_eq!(app.ed.argument_count(), 2);
         keys(&mut app, "f3");
@@ -5701,7 +5802,7 @@ mod tests {
         assert!(app.refused);
         app.clipboard = Box::new(|| Ok("uniq".into()));
         keys(&mut app, "a-y f3");
-        assert_eq!(app.message, "Search string not found");
+        assert_eq!(app.message, r#"+Not found "uniq""#);
         assert!(app.ed.note().is_none());
     }
 

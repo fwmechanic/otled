@@ -487,15 +487,23 @@ impl Editor {
             FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
             FindTerm::Regex(term) => term.find(line, at, direction),
         });
-        let Some(found) = found else {
-            return Outcome::NoMatch;
+        let (text, regex) = match term {
+            FindTerm::Literal(what) => (crate::format::decode_bytes(what, "cp437"), false),
+            FindTerm::Regex(term) => (term.pattern().to_owned(), true),
         };
-        self.land(found);
-        // Landing on a headline may have closed a note. The next find
-        // starts at that headline. Esc inside a note sets up a resume.
-        self.search.resume = None;
-        self.keep_last_column_clear();
-        Outcome::Done
+        if let Some(place) = found {
+            self.land(place);
+            // Landing on a headline may have closed a note. The next find
+            // starts at that headline. Esc inside a note sets up a resume.
+            self.search.resume = None;
+            self.keep_last_column_clear();
+        }
+        Outcome::Find {
+            direction,
+            text,
+            regex,
+            found: found.is_some(),
+        }
     }
 
     fn word_for_find(&self) -> Option<(Place, &[u8])> {

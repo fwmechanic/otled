@@ -111,8 +111,8 @@ fn whole_word(text: &[u8], start: usize, end: usize) -> bool {
     (start == 0 || !in_word(text[start - 1])) && text.get(end).is_none_or(|&b| !in_word(b))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
     Forward,
     Backward,
 }
@@ -167,6 +167,11 @@ pub(crate) struct RegexTerm {
 }
 
 impl RegexTerm {
+    /// The original pattern, before whole-word boundaries are added.
+    pub(crate) fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
     pub(crate) fn new(pattern: &[u8], options: &Options) -> Result<Self, RegexError> {
         let pattern = decode_bytes(pattern, "cp437");
         let expression = Self::compile(&pattern, options)?;

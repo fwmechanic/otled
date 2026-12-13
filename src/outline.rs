@@ -385,7 +385,13 @@ pub enum Outcome {
     PastedText,
     EmptyClipboard,
     NoSearchText,
-    NoMatch,
+    /// The search that ran, including on a repeat in the opposite direction.
+    Find {
+        direction: Direction,
+        text: String,
+        regex: bool,
+        found: bool,
+    },
     InvalidRegex(String),
     MultilineSearch,
     MultilineReverse,
@@ -3276,7 +3282,10 @@ impl Editor {
         let held = self.note.is_some() || self.prompt.is_some();
         let outcome = self.take_key(key, input, form);
         if !held
-            && !matches!(outcome, Outcome::NoMatch | Outcome::ClipText)
+            && !matches!(
+                outcome,
+                Outcome::Find { found: false, .. } | Outcome::ClipText
+            )
             && self.prompt.is_none()
             && self.argument.is_none()
         {
@@ -6287,6 +6296,15 @@ mod tests {
         String::from_utf8(ed.headlines()[i].note.clone().unwrap_or_default()).unwrap()
     }
 
+    fn forward_find(text: &str, found: bool) -> Outcome {
+        Outcome::Find {
+            direction: Direction::Forward,
+            text: text.into(),
+            regex: false,
+            found,
+        }
+    }
+
     /// Find visits the note after its headline, then moves to the next headline.
     #[test]
     fn a_search_goes_through_the_notes() {
@@ -6302,13 +6320,13 @@ mod tests {
         assert_eq!(place(&ed), (0, Some(2), 16));
         keys(&mut ed, "f3");
         assert_eq!(place(&ed), (2, None, 5));
-        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
+        assert_eq!(keys(&mut ed, "f3"), [forward_find("apple", false)]);
         assert!(!ed.changed());
 
         keys(&mut ed, "c-pgup f3 esc f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
         let outcomes = keys(&mut ed, "esc f10 text:fruit f3");
-        assert_eq!(outcomes.last(), Some(&Outcome::NoMatch));
+        assert_eq!(outcomes.last(), Some(&forward_find("fruit", false)));
         keys(&mut ed, "c-pgup f10 text:apple f3 esc f10 text:fruit f3");
         assert_eq!(place(&ed), (0, Some(1), 3));
         keys(&mut ed, "esc f10 text:apple f4");
@@ -6322,7 +6340,7 @@ mod tests {
         keys(&mut ed, "down home f3");
         assert_eq!(place(&ed), (0, Some(2), 6));
         let outcomes = keys(&mut ed, "esc c-pgup f10 text:apple space text:no f3");
-        assert_eq!(outcomes.last(), Some(&Outcome::NoMatch));
+        assert_eq!(outcomes.last(), Some(&forward_find("apple no", false)));
     }
 
     /// The Search Options hold for notes as for headlines, and *Notes* NO
@@ -6363,7 +6381,7 @@ mod tests {
         ed.lines[2].note = Some(b"an apple under pear".to_vec());
         keys(&mut ed, "f10 text:apple f3 f3 f3");
         assert_eq!(place(&ed), (0, Some(2), 16));
-        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
+        assert_eq!(keys(&mut ed, "f3"), [forward_find("apple", false)]);
         // Enable hidden headlines and continue from the note's last match.
         keys(&mut ed, "esc c-q o down down down down enter esc f3");
         assert_eq!(place(&ed), (2, None, 5));
@@ -8640,7 +8658,7 @@ mod tests {
         );
         keys(&mut ed, "esc f3");
         assert_eq!(ed.cursor_place(), Place::text(1, 5));
-        assert_eq!(keys(&mut ed, "f3"), [Outcome::NoMatch]);
+        assert_eq!(keys(&mut ed, "f3"), [forward_find("a?", false)]);
         keys(&mut ed, "f4");
         assert_eq!(ed.note().unwrap().place(), (1, 0));
     }
@@ -8677,7 +8695,10 @@ mod tests {
         assert_eq!(ed.cur, 1);
         assert_eq!(ed.lines[0].text, b"@261209");
         keys(&mut ed, "f9 text:uniq esc f10 text:uniq f3 esc");
-        assert_eq!(keys(&mut ed, "f3 f3"), [Outcome::NoMatch, Outcome::NoMatch]);
+        assert_eq!(
+            keys(&mut ed, "f3 f3"),
+            [forward_find("uniq", false), forward_find("uniq", false)]
+        );
         assert!(ed.note.is_none());
     }
 
@@ -8834,7 +8855,15 @@ mod tests {
         ed.search.options.ignore_case = false;
         keys(&mut ed, "f4");
         assert_eq!(ed.note().unwrap().place(), (0, 0));
-        assert_eq!(keys(&mut ed, "f4"), [Outcome::NoMatch]);
+        assert_eq!(
+            keys(&mut ed, "f4"),
+            [Outcome::Find {
+                direction: Direction::Backward,
+                text: "a[b-d]".into(),
+                regex: true,
+                found: false,
+            }]
+        );
 
         // An invalid pattern leaves its Arg available for correction and
         // preserves the last valid search when the user cancels the Arg.
@@ -9560,11 +9589,14 @@ mod tests {
         keys(&mut ed, "down down c-k [");
         assert_eq!((in_sight(&ed)[0].as_str(), ed.cur), ("a1", 0));
         // A search looks in the parts alone: "C" is in none of them.
-        assert_eq!(keys(&mut ed, "f10 text:b f3").last(), Some(&Outcome::Done));
+        assert_eq!(
+            keys(&mut ed, "f10 text:b f3").last(),
+            Some(&forward_find("b", true))
+        );
         assert_eq!(ed.cur, 1);
         assert_eq!(
             keys(&mut ed, "f10 text:C f3").last(),
-            Some(&Outcome::NoMatch)
+            Some(&forward_find("C", false))
         );
         assert_eq!(ed.cur, 1);
 
@@ -10178,7 +10210,7 @@ mod tests {
         assert_eq!(in_sight(&ed)[ed.cur], "..deep");
         assert_eq!(
             keys(&mut ed, "c-pgup f10 text:a f3").last(),
-            Some(&Outcome::NoMatch)
+            Some(&forward_find("a", false))
         );
         keys(&mut ed, "f10 text:deep f3");
         assert_eq!((ed.notice(), ed.cur), (None, 3));

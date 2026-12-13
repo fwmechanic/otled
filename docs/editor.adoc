@@ -202,6 +202,12 @@ releases the lock when the writer switches outlines, exits or crashes.
   term and its matching mode. A single Arg searches literally.
   Whole Words Only checks both ends of a match, even at the end of a line.
   Find, replace and empty Arg treat ASCII letters, digits and `_` as word characters.
+* The status line shows the search term until the next key. A `+` means
+  forward and a `-` means backward. For example, `+Found "mid"` shows a
+  literal match and `-Not found /m.d/` shows a failed regex search.
+  The recovery list (`a-h`) reports its own literal search term.
+  If you enable `OTLED_KEYLOG` for debugging, the log includes the full
+  search term, even when the status line shows only part of it.
 * A match in a note opens its window. Press `esc` to close it, then `f3`
   or `f4` to continue from the note's last cursor position.
 * `c-q a` asks about each replacement through the end of the outline.

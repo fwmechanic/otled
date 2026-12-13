@@ -495,6 +495,11 @@ its matching mode. Find and replace use the same boundaries for Whole
 Words Only. Both check the preceding character even at line end. ASCII
 letters, digits and underscores count as word characters. These keys apply the search options to headlines and notes.
 
+The status line reports the result with the original search term, even
+on a repeat. A `+` means forward and a `-` means backward. Literal text
+appears in quotes and regular expressions between slashes. The list of
+what the saves took away has its own literal search term.
+
 This replaces SKPlus's *Search Find* (`c-q f`) and *Search Again* (`c-l`).
 The SKPlus recordings that use either command are kept for reference.
 They show SKPlus matching partial words at the end of a headline with
