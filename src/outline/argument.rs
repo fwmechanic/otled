@@ -38,13 +38,13 @@ enum Replacement<'a> {
 impl Editor {
     pub fn argument_form(&self) -> Form {
         match &self.argument {
-            None => Form::Bare,
-            Some(arg) if arg.count == 3 => Form::Triple,
-            Some(arg) if arg.literal.is_some() => Form::Text,
+            None => Form::NoArg,
+            Some(arg) if arg.count == 3 => Form::NullArg3,
+            Some(arg) if arg.literal.is_some() => Form::TextArg,
             Some(_) => match self.argument_selection() {
-                None => Form::Empty,
-                Some(range) if range.start.note == range.end.note => Form::Selection,
-                Some(_) => Form::Stream,
+                None => Form::NullArg,
+                Some(range) if range.start.note == range.end.note => Form::BoxArg,
+                Some(_) => Form::StreamArg,
             },
         }
     }
@@ -52,11 +52,11 @@ impl Editor {
     pub(super) fn invalid_argument(command: Command, form: Form) -> Outcome {
         use Command::*;
         match (command, form) {
-            (FindForward | FindBackward, Form::Stream) => Outcome::MultilineSearch,
-            (OpenTarget | OpenLink | OpenOutline, Form::Stream) => Outcome::MultilineArgument,
-            (Reverse, Form::Stream) => Outcome::MultilineReverse,
-            (LastText, Form::Stream) => Outcome::MultilineField,
-            (Copy | Cut | Export, Form::Empty | Form::Text) => Outcome::NeedSelection,
+            (FindForward | FindBackward, Form::StreamArg) => Outcome::MultilineSearch,
+            (OpenTarget | OpenLink | OpenOutline, Form::StreamArg) => Outcome::MultilineArgument,
+            (Reverse, Form::StreamArg) => Outcome::MultilineReverse,
+            (LastText, Form::StreamArg) => Outcome::MultilineField,
+            (Copy | Cut | Export, Form::NullArg | Form::TextArg) => Outcome::NeedSelection,
             _ => Outcome::BadArgument,
         }
     }

@@ -1386,7 +1386,7 @@ impl Editor {
         self.prefix = None;
         let mut lines = split_lines(text);
         // Into the text that a box asks for goes the first line that has any.
-        if self.argument_form() == Form::Triple {
+        if self.argument_form() == Form::NullArg3 {
             return Ok(Pasted::Nothing);
         }
         if self.argument_active() {
@@ -3309,7 +3309,7 @@ impl Editor {
             }
             Input::Field => self.edit_argument(key),
             Input::Invalid(cmd) => Self::invalid_argument(cmd, form),
-            Input::Unknown if form != Form::Bare => Outcome::BadArgument,
+            Input::Unknown if form != Form::NoArg => Outcome::BadArgument,
             Input::Unknown => Outcome::Unknown(key),
             Input::Type(_) if self.note.is_some() => self.note_edit(input),
             Input::Type(c) => self.type_char(c),
@@ -3347,17 +3347,17 @@ impl Editor {
             ClipText => Outcome::BadArgument,
             FindForward => self.find_direction(Direction::Forward),
             FindBackward => self.find_direction(Direction::Backward),
-            OpenOutline if form == Form::Bare => Outcome::OpenOutline(None),
-            OpenLink if form == Form::Bare => Outcome::Url,
+            OpenOutline if form == Form::NoArg => Outcome::OpenOutline(None),
+            OpenLink if form == Form::NoArg => Outcome::Url,
             OpenTarget | OpenLink | OpenOutline => self.follow_argument(command == OpenOutline),
             Reverse => self.reverse(),
-            Insert if matches!(form, Form::Empty | Form::Text) => self.insert_in_argument(),
+            Insert if matches!(form, Form::NullArg | Form::TextArg) => self.insert_in_argument(),
             Insert => self.insert_clipboard(),
             Cut => self.cut_selection(),
-            Export if form == Form::Bare => self.export_clipboard(),
+            Export if form == Form::NoArg => self.export_clipboard(),
             Export | Copy => self.copy_selection(command == Export),
             Import => Outcome::Import,
-            PreviousChar | NextChar if form != Form::Bare => {
+            PreviousChar | NextChar if form != Form::NoArg => {
                 self.move_argument(command == NextChar);
                 Outcome::Done
             }
@@ -8886,9 +8886,9 @@ mod tests {
     #[test]
     fn assignments_only_capture_keys_in_the_requested_context() {
         let mut ed = Editor::new();
-        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "c-p e")
+        ed.rebind(View::Outline, Command::Exit, &[Form::NoArg], "c-p e")
             .unwrap();
-        ed.rebind(View::Outline, Command::Copy, &[Form::Selection], "x")
+        ed.rebind(View::Outline, Command::Copy, &[Form::BoxArg], "x")
             .unwrap();
         keys(&mut ed, "f10 x");
         assert_eq!(ed.argument_field().unwrap().text, b"x");
@@ -8913,11 +8913,11 @@ mod tests {
         ed.rebind(
             View::Outline,
             Command::Reverse,
-            &[Form::Selection],
+            &[Form::BoxArg],
             "F6, c-p r",
         )
         .unwrap();
-        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "F6")
+        ed.rebind(View::Outline, Command::Exit, &[Form::NoArg], "F6")
             .unwrap();
         keys(&mut ed, "text:abc home f10 right right");
         assert_eq!(keys(&mut ed, "c-s"), [Outcome::BadArgument]);
@@ -8955,7 +8955,7 @@ mod tests {
             "F6",
         )
         .unwrap();
-        ed.rebind(View::Outline, Command::Save, &[Form::Triple], "F6")
+        ed.rebind(View::Outline, Command::Save, &[Form::NullArg3], "F6")
             .unwrap();
         keys(&mut ed, "text:@wed c-p a left left left left F6");
         assert_eq!(ed.text_clipboard, [b"@wed"]);
@@ -8965,7 +8965,7 @@ mod tests {
         assert_eq!(keys(&mut ed, "F6"), [Outcome::Save]);
         assert_eq!(ed.text(), b"@261209");
         assert!(!ed.argument_active());
-        ed.rebind(View::Note, Command::Undo, &[Form::Bare], "F6")
+        ed.rebind(View::Note, Command::Undo, &[Form::NoArg], "F6")
             .unwrap();
         keys(&mut ed, "f9");
         ed.set_changed(false);
@@ -8977,7 +8977,7 @@ mod tests {
     #[test]
     fn a_remapped_command_cannot_bypass_an_argument_or_question() {
         let mut ed = Editor::new();
-        ed.rebind(View::Outline, Command::Exit, &[Form::Bare], "F6")
+        ed.rebind(View::Outline, Command::Exit, &[Form::NoArg], "F6")
             .unwrap();
         keys(&mut ed, "f10 text:abc");
         assert_eq!(keys(&mut ed, "F6"), [Outcome::BadArgument]);

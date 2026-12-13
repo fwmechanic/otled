@@ -14,10 +14,23 @@ key you want to check. For a two-key command such as `c-k d`, press both
 keys in sequence. Tell shows the command and its argument forms on the
 status line without running it. Even `esc` and `c-4` are safe to inspect.
 
-For example, `a-t f2` shows `OpenTarget (bare, empty Arg, text, selection)`
-and `Save (Arg x3)`. _Bare_ means you pressed the key by itself.
-_Empty Arg_ means you pressed Arg without typing or selecting anything.
-_Selection_ covers one line and _stream_ spans multiple lines in a note.
+For example, `a-t f2` shows `OpenTarget (NOARG+TEXTARG+NULLEOW+BOXSTR)`
+and `Save (NULLARG x3)`. Tell uses k_edit's argument names.
+
+[cols="1,4",options="header"]
+|===
+|Argument |Meaning in otled
+|`NOARG` |Press the key by itself.
+|`NULLARG` |Press Arg without typing or selecting text. `NULLARG x3` means three Arg presses.
+|`NULLEOW` |An empty Arg supplies text from the cursor. Find uses the whole word. Open commands recognize filenames, quoted paths or links as appropriate.
+|`TEXTARG` |Supply text in the Arg field.
+|`BOXARG` |Select a range on one line for a command such as Reverse.
+|`BOXSTR` |The command takes the selected range on one line as text, for example a search term.
+|`STREAMARG` |Select text across lines in a note.
+|===
+
+With the cursor on the `c` in `abcde`, Arg then `f3` searches for
+`abcde` in otled. The corresponding k_edit search uses `cde`.
 
 == Headlines and notes
 

@@ -1095,7 +1095,7 @@ mod tests {
                 None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
             };
             for key in typed {
-                let input = Keymap::defaults().resolve(View::Note, Form::Bare, first.take(), key);
+                let input = Keymap::defaults().resolve(View::Note, Form::NoArg, first.take(), key);
                 note.end_typing();
                 let step = match input {
                     Input::Prefix(_) => {

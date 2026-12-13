@@ -12,17 +12,30 @@ pub enum View {
     Note,
 }
 
-/// The shape of the pending argument. A literal edited down to zero
-/// characters is still Text. Triple Arg is a prefix without an operand.
+/// What the user supplied, before the command interprets it. A literal
+/// edited down to zero characters is still TEXTARG. An empty third Arg
+/// has its own key assignments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    Bare,
-    Empty,
-    Text,
-    Selection,
-    Stream,
-    Triple,
+    NoArg,
+    NullArg,
+    TextArg,
+    BoxArg,
+    StreamArg,
+    NullArg3,
 }
+
+// k_edit's command declarations distinguish two ways of taking a NULLARG
+// or a one-line BOXARG. They share the same input for key assignment, even
+// when a command uses the word at the cursor or the selection as text.
+const NOARG: (Form, &str) = (Form::NoArg, "NOARG");
+const NULLARG: (Form, &str) = (Form::NullArg, "NULLARG");
+const NULLEOW: (Form, &str) = (Form::NullArg, "NULLEOW");
+const TEXTARG: (Form, &str) = (Form::TextArg, "TEXTARG");
+const BOXARG: (Form, &str) = (Form::BoxArg, "BOXARG");
+const BOXSTR: (Form, &str) = (Form::BoxArg, "BOXSTR");
+const STREAMARG: (Form, &str) = (Form::StreamArg, "STREAMARG");
+const NULLARG_X3: (Form, &str) = (Form::NullArg3, "NULLARG x3");
 
 // Keep the identifier, accepted forms, default aliases and F1 description
 // together. The two layouts below determine where a function is available.
@@ -37,12 +50,8 @@ macro_rules! commands {
                 match self { $(Self::$name => stringify!($name)),* }
             }
 
-            pub fn forms(self, view: View) -> Vec<Form> {
-                let mut forms = match self { $(Self::$name => vec![$(Form::$form),+]),* };
-                if view == View::Outline {
-                    forms.retain(|f| *f != Form::Stream);
-                }
-                forms
+            fn arguments(self) -> &'static [(Form, &'static str)] {
+                match self { $(Self::$name => &[$($form),+]),* }
             }
 
             fn defaults(self) -> (&'static str, &'static str) {
@@ -53,98 +62,115 @@ macro_rules! commands {
 }
 
 commands! {
-    PreviousHeadline [Bare] "up" "Go to Previous Headline";
-    NextHeadline [Bare] "down" "Go to Next Headline";
-    PreviousScreen [Bare] "pgup" "Go to Previous Screen";
-    NextScreen [Bare] "pgdn" "Go to Next Screen";
-    StartOfWindow [Bare] "c-home" "Go to Start of Window";
-    EndOfWindow [Bare] "c-end" "Go to End of Window";
-    StartOfFile [Bare] "c-pgup" "Go to Start of File";
-    EndOfFile [Bare] "c-pgdn" "Go to End of File";
-    PreviousPosition [Bare] "c-q p" "Go to Previous Position";
-    StartOfBlock [Bare] "c-q b" "Go to Start of Block";
-    EndOfBlock [Bare] "c-q k" "Go to End of Block";
-    ScrollUp [Bare] "c-w" "Scroll Up";
-    ScrollDown [Bare] "c-z" "Scroll Down";
-    PreviousChar [Bare, Empty, Selection, Stream] "left" "Go to Previous Character";
-    NextChar [Bare, Empty, Selection, Stream] "right" "Go to Next Character";
-    PreviousWord [Bare] "c-a" "Go to Previous Word";
-    NextWord [Bare] "c-f" "Go to Next Word";
-    StartOfLine [Bare] "home" "Go to Start of Line";
-    EndOfLine [Bare] "end" "Go to End of Line";
-    InsertTab [Bare] "c-i" "Insert Tab";
-    Date [Bare] "c-d" "Insert Time & Date at Cursor";
-    DateAtEnd [Bare] "c-q u" "Insert Time & Date at End of File";
-    InsertHeadline [Bare] "enter" "Insert Headline Current Level";
-    InsertHeadlineDeeper [Bare] "a-enter" "Insert Headline Deeper Level";
-    DeletePreviousChar [Bare] "bksp" "Delete Previous Character";
-    DeleteChar [Bare] "del" "Delete Character";
-    DeleteWord [Bare] "c-t" "Delete Word";
-    DeleteRest [Bare] "c-q y" "Delete rest of line";
-    DeleteHeadline [Bare] "c-y" "Delete Headline";
-    Undo [Bare] "a-bksp" "Undo last change";
-    Redo [Bare] "as-bksp" "Redo it";
-    Hoist [Bare] "a-[" "Hoist Headline: work in it alone";
-    HoistBlock [Bare] "c-k [" "Hoist the block's headlines";
-    Unhoist [Bare] "a-]" "Leave the hoist";
-    OpenOneLevel [Bare] "kp+, a-=" "Headline Open One Level";
-    CloseOneLevel [Bare] "kp-, a--" "Headline Close One Level";
-    OpenAllLevels [Bare] "c-kp+, ca-=" "Headline Open All Levels";
-    CloseAllLevels [Bare] "c-kp-, ca--" "Headline Close All Levels";
-    Promote [Bare] "c-left, s-tab" "Headline Promote";
-    Demote [Bare] "c-right, tab" "Headline Demote";
-    MoveUp [Bare] "c-up" "Headline Move Up";
-    MoveDown [Bare] "c-down" "Headline Move Down";
-    Note [Bare] "F9, kp*" "Insert Attached Note";
-    PreviousNote [Bare] "c-q w" "Go to Previous Attached Note";
-    NextNote [Bare] "c-q z" "Go to Next Attached Note";
-    OpenLink [Bare, Empty, Text, Selection] "a-u" "Open URL or WikiWord (Arg)";
-    Back [Bare] "a-left" "Go back to the previous link";
-    Forward [Bare] "a-right" "Go forward again";
-    FindForward [Bare, Empty, Text, Selection] "F3" "Find forward";
-    FindBackward [Bare, Empty, Text, Selection] "F4" "Find backward";
-    SearchReplace [Bare] "c-q a" "Search Replace";
-    SearchOptions [Bare] "c-q o" "Search Options";
-    MarkLine [Bare] "c-k l" "Block Mark Line";
-    MarkStart [Bare] "F7" "Block Mark Start";
-    MarkEnd [Bare] "F8" "Block Mark End";
-    MarkHide [Bare] "c-k h" "Block Mark Hide/Display";
-    BlockCopy [Bare] "c-k c" "Block Copy";
-    BlockTransfer [Bare] "c-k v" "Block Transfer";
-    BlockDelete [Bare] "c-k y" "Block Delete";
-    WriteBlock [Bare] "c-k w" "Block Write to a new .OTL file";
-    Arg [Bare, Empty, Text, Selection, Stream] "kp-center, F10" "Arg (twice for regex find)";
-    LastText [Bare, Empty, Selection] "a-d" "Lasttext: edit last Arg or selection";
-    Cut [Selection, Stream] "c-x" "With Arg: cut selected text";
-    Copy [Selection, Stream] "kp+, as-c" "With Arg: copy selected text";
-    Insert [Bare, Empty, Text, Selection, Stream] "ins" "Paste session text or fill Arg";
-    Export [Bare, Selection, Stream] "c-c" "Selection or clipboard to desktop";
-    Import [Bare] "c-v" "Desktop to session clipboard";
-    ClipText [Bare, Empty] "a-y" "Cliptext: desktop first line as Arg";
-    MarkDone [Bare] "a-x" "Mark headline done, or not done";
-    Filters [Bare] "a-f" "Filter headlines by their tags";
-    FilterAgain [Bare] "a-r" "Filter again";
-    OpenTarget [Bare, Empty, Text, Selection] "F2" "Open target at cursor (or Arg)";
-    Reverse [Bare, Selection] "c-s" "Swap or reverse selection";
-    OpenOutline [Bare, Empty, Text, Selection] "c-o" "Open outline (list or Arg filename)";
-    Save [Bare, Triple] "c-k d" "Save outline";
-    Lost [Bare] "a-h" "Bring back what a save took away";
-    Exit [Bare] "c-4" "Save changes and exit";
-    ExitHint [Bare] "esc" "Show the exit key";
-    Abandon [Bare] "c-k q" "Leave without saving";
-    Tell [Bare] "a-t" "Tell what a key does";
-    Help [Bare] "F1" "This list of keys";
-    PreviousLine [Bare] "up" "Go to Previous Line";
-    NextLine [Bare] "down" "Go to Next Line";
-    StartOfNote [Bare] "c-pgup" "Go to Start of Note";
-    EndOfNote [Bare] "c-pgdn" "Go to End of Note";
-    NewLine [Bare] "enter" "New Line";
-    Tab [Bare] "tab, c-i" "Tab, to under the line above";
-    DeleteLine [Bare] "c-y" "Delete Line";
-    CloseNote [Bare] "esc" "Close the note";
+    PreviousHeadline [NOARG] "up" "Go to Previous Headline";
+    NextHeadline [NOARG] "down" "Go to Next Headline";
+    PreviousScreen [NOARG] "pgup" "Go to Previous Screen";
+    NextScreen [NOARG] "pgdn" "Go to Next Screen";
+    StartOfWindow [NOARG] "c-home" "Go to Start of Window";
+    EndOfWindow [NOARG] "c-end" "Go to End of Window";
+    StartOfFile [NOARG] "c-pgup" "Go to Start of File";
+    EndOfFile [NOARG] "c-pgdn" "Go to End of File";
+    PreviousPosition [NOARG] "c-q p" "Go to Previous Position";
+    StartOfBlock [NOARG] "c-q b" "Go to Start of Block";
+    EndOfBlock [NOARG] "c-q k" "Go to End of Block";
+    ScrollUp [NOARG] "c-w" "Scroll Up";
+    ScrollDown [NOARG] "c-z" "Scroll Down";
+    PreviousChar [NOARG, NULLARG, BOXARG, STREAMARG] "left" "Go to Previous Character";
+    NextChar [NOARG, NULLARG, BOXARG, STREAMARG] "right" "Go to Next Character";
+    PreviousWord [NOARG] "c-a" "Go to Previous Word";
+    NextWord [NOARG] "c-f" "Go to Next Word";
+    StartOfLine [NOARG] "home" "Go to Start of Line";
+    EndOfLine [NOARG] "end" "Go to End of Line";
+    InsertTab [NOARG] "c-i" "Insert Tab";
+    Date [NOARG] "c-d" "Insert Time & Date at Cursor";
+    DateAtEnd [NOARG] "c-q u" "Insert Time & Date at End of File";
+    InsertHeadline [NOARG] "enter" "Insert Headline Current Level";
+    InsertHeadlineDeeper [NOARG] "a-enter" "Insert Headline Deeper Level";
+    DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
+    DeleteChar [NOARG] "del" "Delete Character";
+    DeleteWord [NOARG] "c-t" "Delete Word";
+    DeleteRest [NOARG] "c-q y" "Delete rest of line";
+    DeleteHeadline [NOARG] "c-y" "Delete Headline";
+    Undo [NOARG] "a-bksp" "Undo last change";
+    Redo [NOARG] "as-bksp" "Redo it";
+    Hoist [NOARG] "a-[" "Hoist Headline: work in it alone";
+    HoistBlock [NOARG] "c-k [" "Hoist the block's headlines";
+    Unhoist [NOARG] "a-]" "Leave the hoist";
+    OpenOneLevel [NOARG] "kp+, a-=" "Headline Open One Level";
+    CloseOneLevel [NOARG] "kp-, a--" "Headline Close One Level";
+    OpenAllLevels [NOARG] "c-kp+, ca-=" "Headline Open All Levels";
+    CloseAllLevels [NOARG] "c-kp-, ca--" "Headline Close All Levels";
+    Promote [NOARG] "c-left, s-tab" "Headline Promote";
+    Demote [NOARG] "c-right, tab" "Headline Demote";
+    MoveUp [NOARG] "c-up" "Headline Move Up";
+    MoveDown [NOARG] "c-down" "Headline Move Down";
+    Note [NOARG] "F9, kp*" "Insert Attached Note";
+    PreviousNote [NOARG] "c-q w" "Go to Previous Attached Note";
+    NextNote [NOARG] "c-q z" "Go to Next Attached Note";
+    OpenLink [NOARG, TEXTARG, NULLEOW, BOXSTR] "a-u" "Open URL or WikiWord (Arg)";
+    Back [NOARG] "a-left" "Go back to the previous link";
+    Forward [NOARG] "a-right" "Go forward again";
+    FindForward [NOARG, TEXTARG, NULLEOW, BOXSTR] "F3" "Find forward";
+    FindBackward [NOARG, TEXTARG, NULLEOW, BOXSTR] "F4" "Find backward";
+    SearchReplace [NOARG] "c-q a" "Search Replace";
+    SearchOptions [NOARG] "c-q o" "Search Options";
+    MarkLine [NOARG] "c-k l" "Block Mark Line";
+    MarkStart [NOARG] "F7" "Block Mark Start";
+    MarkEnd [NOARG] "F8" "Block Mark End";
+    MarkHide [NOARG] "c-k h" "Block Mark Hide/Display";
+    BlockCopy [NOARG] "c-k c" "Block Copy";
+    BlockTransfer [NOARG] "c-k v" "Block Transfer";
+    BlockDelete [NOARG] "c-k y" "Block Delete";
+    WriteBlock [NOARG] "c-k w" "Block Write to a new .OTL file";
+    Arg [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "kp-center, F10" "Arg (twice for regex find)";
+    LastText [NOARG, NULLARG, BOXARG] "a-d" "Lasttext: edit last Arg or selection";
+    Cut [BOXARG, STREAMARG] "c-x" "With Arg: cut selected text";
+    Copy [BOXARG, STREAMARG] "kp+, as-c" "With Arg: copy selected text";
+    Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text or fill Arg";
+    Export [NOARG, BOXARG, STREAMARG] "c-c" "Selection or clipboard to desktop";
+    Import [NOARG] "c-v" "Desktop to session clipboard";
+    ClipText [NOARG, NULLARG] "a-y" "Cliptext: desktop first line as Arg";
+    MarkDone [NOARG] "a-x" "Mark headline done, or not done";
+    Filters [NOARG] "a-f" "Filter headlines by their tags";
+    FilterAgain [NOARG] "a-r" "Filter again";
+    OpenTarget [NOARG, TEXTARG, NULLEOW, BOXSTR] "F2" "Open target at cursor (or Arg)";
+    Reverse [NOARG, BOXARG] "c-s" "Swap or reverse selection";
+    OpenOutline [NOARG, TEXTARG, NULLEOW, BOXSTR] "c-o" "Open outline (list or Arg filename)";
+    Save [NOARG, NULLARG_X3] "c-k d" "Save outline";
+    Lost [NOARG] "a-h" "Bring back what a save took away";
+    Exit [NOARG] "c-4" "Save changes and exit";
+    ExitHint [NOARG] "esc" "Show the exit key";
+    Abandon [NOARG] "c-k q" "Leave without saving";
+    Tell [NOARG] "a-t" "Tell what a key does";
+    Help [NOARG] "F1" "This list of keys";
+    PreviousLine [NOARG] "up" "Go to Previous Line";
+    NextLine [NOARG] "down" "Go to Next Line";
+    StartOfNote [NOARG] "c-pgup" "Go to Start of Note";
+    EndOfNote [NOARG] "c-pgdn" "Go to End of Note";
+    NewLine [NOARG] "enter" "New Line";
+    Tab [NOARG] "tab, c-i" "Tab, to under the line above";
+    DeleteLine [NOARG] "c-y" "Delete Line";
+    CloseNote [NOARG] "esc" "Close the note";
 }
 
 use Command::*;
+
+impl Command {
+    pub fn forms(self, view: View) -> Vec<Form> {
+        self.arguments()
+            .iter()
+            .map(|&(form, _)| form)
+            .filter(|&form| view == View::Note || form != Form::StreamArg)
+            .collect()
+    }
+
+    fn argument_name(self, form: Form) -> &'static str {
+        self.arguments()
+            .iter()
+            .find_map(|&(f, name)| (f == form).then_some(name))
+            .expect("the binding was checked against the command's arguments")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Chord {
@@ -212,11 +238,11 @@ impl Map {
                 // The extra prefix invokes the same Save command in both
                 // views. Only the outline has the SKPlus two-key shortcut.
                 if command == Save {
-                    map.add(group, Save, &[Form::Triple], "F2", description);
+                    map.add(group, Save, &[Form::NullArg3], "F2", description);
                     if view == View::Note {
                         continue;
                     }
-                    map.add(group, Save, &[Form::Bare], keys, description);
+                    map.add(group, Save, &[Form::NoArg], keys, description);
                 } else {
                     map.add(group, command, &command.forms(view), keys, description);
                 }
@@ -256,7 +282,7 @@ impl Map {
         let mut keys = Vec::new();
         for name in names.split(", ") {
             let chord = Chord::parse(name).ok_or_else(|| format!("Invalid key: {name}"))?;
-            if forms.iter().any(|f| *f != Form::Bare)
+            if forms.iter().any(|f| *f != Form::NoArg)
                 && chord.first.unwrap_or(chord.key) == Key::new(Base::Esc, false, false, false)
             {
                 return Err("Esc cancels Arg".into());
@@ -329,17 +355,17 @@ impl Map {
                     commands: Vec::new(),
                 });
             }
-            let qualifier = if row.forms == [Form::Triple] {
+            let qualifier = if row.forms == [Form::NullArg3] {
                 "Arg x3 ".to_owned()
             } else if row.forms.len() != row.command.forms(self.view).len()
-                && row.forms != [Form::Bare]
+                && row.forms != [Form::NoArg]
             {
                 let forms = row
                     .forms
                     .iter()
-                    .map(|form| format!("{form:?}"))
+                    .map(|&form| row.command.argument_name(form))
                     .collect::<Vec<_>>()
-                    .join("/");
+                    .join("+");
                 format!("{forms} ")
             } else {
                 String::new()
@@ -347,20 +373,20 @@ impl Map {
             let labels = row
                 .keys
                 .iter()
-                .map(|key| format!("{qualifier}{}", key.label()))
+                .map(|key| key.label())
                 .collect::<Vec<_>>()
                 .join(", ");
             let description = match (row.command, row.forms.as_slice()) {
-                (Reverse, [Form::Bare]) => "Swap adjacent characters",
-                (Reverse, [Form::Selection]) => "Reverse selected text",
-                (Save, [Form::Triple]) => "Save whole outline",
+                (Reverse, [Form::NoArg]) => "Swap adjacent characters",
+                (Reverse, [Form::BoxArg]) => "Reverse selected text",
+                (Save, [Form::NullArg3]) => "Save whole outline",
                 _ => row.description,
             };
             self.help
                 .last_mut()
                 .unwrap()
                 .commands
-                .push((labels, description));
+                .push((format!("{qualifier}{labels}"), description));
         }
     }
 }
@@ -392,7 +418,7 @@ impl Input {
         match self {
             Self::Prefix(policy) => policy,
             Self::Run(Save) => DatePolicy::Before,
-            _ if form != Form::Bare => DatePolicy::Keep,
+            _ if form != Form::NoArg => DatePolicy::Keep,
             Self::Run(
                 Arg | LastText | ClipText | OpenTarget | OpenOutline | Reverse | Insert | Export
                 | Import | Undo | Redo | ExitHint | Tell,
@@ -466,16 +492,17 @@ impl Keymap {
         let label = Chord::new(first, key).label();
         let mut descriptions = Vec::new();
         let mut commands: Vec<(Command, Vec<&str>)> = Vec::new();
-        for (form, name) in [
-            (Form::Bare, "bare"),
-            (Form::Empty, "empty Arg"),
-            (Form::Text, "text"),
-            (Form::Selection, "selection"),
-            (Form::Stream, "stream"),
-            (Form::Triple, "Arg x3"),
+        for form in [
+            Form::NoArg,
+            Form::TextArg,
+            Form::NullArg,
+            Form::BoxArg,
+            Form::StreamArg,
+            Form::NullArg3,
         ] {
             match self.resolve(view, form, first, key) {
                 Input::Run(cmd) => {
+                    let name = cmd.argument_name(form);
                     if let Some((_, forms)) = commands.iter_mut().find(|(c, _)| *c == cmd) {
                         forms.push(name);
                     } else {
@@ -484,15 +511,15 @@ impl Keymap {
                 }
                 Input::Prefix(_) => *pending = Some(key),
                 Input::Type(c) => descriptions.push(match cp437_byte(c) {
-                    Some(byte) => format!("type {:?} (bare)", screen_char(byte)),
-                    None => "unsupported character (bare)".to_owned(),
+                    Some(byte) => format!("type {:?} (NOARG)", screen_char(byte)),
+                    None => "unsupported character (NOARG)".to_owned(),
                 }),
-                Input::Ignore => descriptions.push("ignored (bare)".to_owned()),
+                Input::Ignore => descriptions.push("ignored (NOARG)".to_owned()),
                 _ => {}
             }
         }
         for (cmd, forms) in commands {
-            descriptions.push(format!("{} ({})", cmd.name(), forms.join(", ")));
+            descriptions.push(format!("{} ({})", cmd.name(), forms.join("+")));
         }
         if pending.is_some() {
             descriptions.push("Press the second key".to_owned());
@@ -554,11 +581,11 @@ impl Keymap {
                 }
                 // Prefer a diagnostic about the missing operand to a
                 // generic refusal for an unrelated immediate command.
-                if form != Form::Bare
+                if form != Form::NoArg
                     && row
                         .forms
                         .iter()
-                        .any(|f| !matches!(f, Form::Bare | Form::Triple))
+                        .any(|f| !matches!(f, Form::NoArg | Form::NullArg3))
                 {
                     rejected = Input::Invalid(row.command);
                 }
@@ -570,7 +597,7 @@ impl Keymap {
     pub(crate) fn resolve(&self, view: View, form: Form, first: Option<Key>, key: Key) -> Input {
         let chord = Chord::new(first, key);
         let plain = first.is_none() && !(key.ctrl || key.alt || key.shift);
-        if form != Form::Bare && plain && key.base == Base::Esc {
+        if form != Form::NoArg && plain && key.base == Base::Esc {
             return Input::Cancel;
         }
         let result = self.lookup(view, form, chord, |_| true);
@@ -579,7 +606,7 @@ impl Keymap {
         }
         // SKPlus compatibility defaults only. A custom binding in the
         // outline must never consume a keystroke in an open note.
-        if form == Form::Bare && view == View::Note && first.is_none() {
+        if form == Form::NoArg && view == View::Note && first.is_none() {
             if key == Key::new(Base::Char('k'), true, false, false) {
                 return Input::Prefix(DatePolicy::Before);
             }
@@ -589,17 +616,17 @@ impl Keymap {
         }
         // The keypad copy shortcut asks for a selection after empty Arg.
         // Printable keys assigned only to selections still start literals.
-        if form == Form::Empty
+        if form == Form::NullArg
             && plain
             && key.base == Base::Keypad('+')
             && result == Input::Invalid(Copy)
         {
             return result;
         }
-        if plain && matches!(form, Form::Empty | Form::Text) {
+        if plain && matches!(form, Form::NullArg | Form::TextArg) {
             return Input::Field;
         }
-        if plain && form == Form::Bare {
+        if plain && form == Form::NoArg {
             if let Base::Char(c) | Base::Keypad(c) = key.base {
                 return Input::Type(c);
             }
@@ -812,31 +839,52 @@ mod tests {
         let mut map = Keymap::defaults();
         let map = Arc::make_mut(&mut map);
         let view = View::Outline;
-        map.rebind(view, Reverse, &[Form::Selection], "c-esc")
-            .unwrap();
+        map.rebind(view, Reverse, &[Form::BoxArg], "c-esc").unwrap();
         let rows = |map: &Keymap| {
             map.help(view)
                 .iter()
                 .flat_map(|group| group.commands.clone())
                 .collect::<Vec<_>>()
         };
-        assert!(rows(map).contains(&("Selection c-esc".to_owned(), "Reverse selected text")));
+        assert!(rows(map).contains(&("BOXARG c-esc".to_owned(), "Reverse selected text")));
         assert!(rows(map).contains(&("c-s".to_owned(), "Swap adjacent characters")));
         assert_eq!(
-            map.resolve(view, Form::Selection, None, Key::parse("c-esc").unwrap()),
+            map.resolve(view, Form::BoxArg, None, Key::parse("c-esc").unwrap()),
             Input::Run(Reverse)
         );
         assert_eq!(
-            map.resolve(view, Form::Selection, None, Key::parse("esc").unwrap()),
+            map.resolve(view, Form::BoxArg, None, Key::parse("esc").unwrap()),
             Input::Cancel
         );
-        map.rebind(view, Reverse, &[Form::Selection], "c-s")
-            .unwrap();
+        map.rebind(view, Reverse, &[Form::BoxArg], "c-s").unwrap();
         assert_eq!(map.help(view), DEFAULTS.help(view));
-        map.rebind(view, Copy, &[Form::Selection], "F6").unwrap();
-        assert!(map.label(view, Copy, Form::Stream).is_none());
-        assert!(map.label(View::Note, Copy, Form::Stream).is_some());
-        assert!(rows(map).iter().all(|(label, _)| !label.contains("Stream")));
+        map.rebind(view, Copy, &[Form::BoxArg], "F6").unwrap();
+        assert!(map.label(view, Copy, Form::StreamArg).is_none());
+        assert!(map.label(View::Note, Copy, Form::StreamArg).is_some());
+        assert!(rows(map)
+            .iter()
+            .all(|(label, _)| !label.contains("STREAMARG")));
+    }
+
+    #[test]
+    fn command_argument_names_share_the_same_input_for_assignment() {
+        use Form::*;
+        let mut map = Keymap::defaults();
+        let map = Arc::make_mut(&mut map);
+        let view = View::Outline;
+        // One input can only select one command, even if the commands
+        // would interpret it differently.
+        assert!(map.rebind(view, ClipText, &[NullArg], "F3").is_err());
+        assert!(map.rebind(view, Copy, &[BoxArg], "F3").is_err());
+        map.rebind(view, FindForward, &[BoxArg], "F6").unwrap();
+        assert_eq!(
+            map.tell(view, &mut None, Key::parse("F6").unwrap()),
+            "F6  FindForward (BOXSTR)"
+        );
+        assert_eq!(
+            map.tell(view, &mut None, Key::parse("F3").unwrap()),
+            "F3  FindForward (NOARG+TEXTARG+NULLEOW)"
+        );
     }
 
     #[test]
@@ -847,24 +895,24 @@ mod tests {
         let view = View::Outline;
         let help = map.help(view).to_vec();
         for (command, form, keys) in [
-            (Exit, Bare, "c-k"),
-            (Exit, Bare, "F3 x"),
-            (Exit, Bare, "c-k c-d"),
-            (Exit, Bare, "F6, c-k D"),
-            (Exit, Bare, "F6, f6"),
-            (Exit, Bare, "F6, F6 a"),
-            (Exit, Bare, "F6 x y"),
-            (Exit, Bare, "bad"),
-            (Exit, Text, "F6"),
-            (Cut, Stream, "F6"),
-            (CloseNote, Bare, "F6"),
-            (Reverse, Empty, "c-s"),
-            (FindForward, Empty, "esc"),
+            (Exit, NoArg, "c-k"),
+            (Exit, NoArg, "F3 x"),
+            (Exit, NoArg, "c-k c-d"),
+            (Exit, NoArg, "F6, c-k D"),
+            (Exit, NoArg, "F6, f6"),
+            (Exit, NoArg, "F6, F6 a"),
+            (Exit, NoArg, "F6 x y"),
+            (Exit, NoArg, "bad"),
+            (Exit, TextArg, "F6"),
+            (Cut, StreamArg, "F6"),
+            (CloseNote, NoArg, "F6"),
+            (Reverse, NullArg, "c-s"),
+            (FindForward, NullArg, "esc"),
         ] {
             assert!(map.rebind(view, command, &[form], keys).is_err(), "{keys}");
             assert_eq!(map.help(view), help);
             assert_eq!(
-                map.resolve(view, Bare, None, Key::parse("c-4").unwrap()),
+                map.resolve(view, NoArg, None, Key::parse("c-4").unwrap()),
                 Input::Run(Exit)
             );
         }

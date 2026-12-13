@@ -779,7 +779,14 @@ fn key_list_pages(
 ) -> Vec<Vec<Vec<(char, Style)>>> {
     let len = |s: &str| s.chars().count();
     let commands = || groups.iter().flat_map(|group| &group.commands);
-    let keys_width = commands().map(|(keys, _)| len(keys)).max().unwrap_or(0);
+    // One long argument qualifier should not push every other description
+    // off screen. A longer key label can use extra space on its own row.
+    let longest_name = commands().map(|(_, name)| len(name)).max().unwrap_or(0);
+    let keys_width = commands()
+        .map(|(keys, _)| len(keys))
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(4 + longest_name));
     // A line of the list: its text, and whether it is a title.
     let mut columns: Vec<Vec<(String, bool)>> = vec![Vec::new()];
     for group in groups {
@@ -1462,7 +1469,7 @@ impl App {
             Outcome::ReadOnly => self.refuse_read_only(),
             Outcome::Save => self.save(AfterSave::Stay, false),
             Outcome::ExitHint => {
-                let key = self.binding(EditorCommand::Exit, Form::Bare);
+                let key = self.binding(EditorCommand::Exit, Form::NoArg);
                 let label = key
                     .strip_prefix("c-")
                     .filter(|s| s.len() == 1)
@@ -1677,7 +1684,7 @@ impl App {
         } else {
             self.ed.keymap().list_command(
                 self.ed.view(),
-                if typing { Form::Text } else { Form::Bare },
+                if typing { Form::TextArg } else { Form::NoArg },
                 &mut list.prefix,
                 key,
                 if typing {
@@ -1944,13 +1951,13 @@ impl App {
                     .label(
                         otl::command::View::Outline,
                         EditorCommand::Abandon,
-                        Form::Bare,
+                        Form::NoArg,
                     )
                     .unwrap();
                 let leave = if self.ed.note().is_some() {
                     format!(
                         "{} then {abandon}",
-                        self.binding(EditorCommand::CloseNote, Form::Bare)
+                        self.binding(EditorCommand::CloseNote, Form::NoArg)
                     )
                 } else {
                     abandon
@@ -2405,7 +2412,7 @@ impl App {
             (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
                 let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
                 (
-                    format!("Taken away by a save, {at} of {of}: Arg, {} find, enter restores, esc closes", self.find_keys(Form::Text)),
+                    format!("Taken away by a save, {at} of {of}: Arg, {} find, enter restores, esc closes", self.find_keys(Form::TextArg)),
                     false,
                 )
             }
@@ -2428,7 +2435,7 @@ impl App {
             }
             (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
                 let text = match self.ed.argument_count() {
-                    2 if self.ed.argument_form() == Form::Stream => {
+                    2 if self.ed.argument_form() == Form::StreamArg => {
                         "Arg x2: select a single line to find".to_owned()
                     }
                     2 => format!(
@@ -2437,7 +2444,7 @@ impl App {
                     ),
                     3.. => format!(
                         "Arg x3: {} saves the outline",
-                        self.binding(EditorCommand::Save, Form::Triple)
+                        self.binding(EditorCommand::Save, Form::NullArg3)
                     ),
                     _ => "Arg: select or type".to_owned(),
                 };
@@ -2971,10 +2978,10 @@ mod tests {
         assert!(draw(&mut app, 80, 6).rows[0].contains("c-k  Press the second key"));
         app.paste("ignored");
         keys(&mut app, "c-d");
-        assert_eq!(app.message, "c-k d  Save (bare)");
+        assert_eq!(app.message, "c-k d  Save (NOARG)");
         assert!(app.ed.prefix().is_none() && app.asking.is_none());
         keys(&mut app, "a-t c-4");
-        assert_eq!(app.message, "c-4  Exit (bare)");
+        assert_eq!(app.message, "c-4  Exit (NOARG)");
         assert!(!app.leaving && scratch.kept().is_empty());
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         assert_eq!(app.ed.headlines()[0].text, b"A top @wed");
@@ -2988,14 +2995,16 @@ mod tests {
         for (key, expected) in [
             (
                 "f2",
-                "F2  OpenTarget (bare, empty Arg, text, selection)  Save (Arg x3)",
+                "F2  OpenTarget (NOARG+TEXTARG+NULLEOW+BOXSTR)  Save (NULLARG x3)",
             ),
-            ("kp+", "kp+  OpenOneLevel (bare)  Copy (selection)"),
-            ("c-s", "c-s  Reverse (bare, selection)"),
-            ("a-t", "a-t  Tell (bare)"),
-            ("x", "x  type 'x' (bare)"),
-            ("—", "—  type '-' (bare)"),
-            ("€", "€  unsupported character (bare)"),
+            ("f3", "F3  FindForward (NOARG+TEXTARG+NULLEOW+BOXSTR)"),
+            ("a-y", "a-y  ClipText (NOARG+NULLARG)"),
+            ("kp+", "kp+  OpenOneLevel (NOARG)  Copy (BOXARG)"),
+            ("c-s", "c-s  Reverse (NOARG+BOXARG)"),
+            ("a-t", "a-t  Tell (NOARG)"),
+            ("x", "x  type 'x' (NOARG)"),
+            ("—", "—  type '-' (NOARG)"),
+            ("€", "€  unsupported character (NOARG)"),
             ("f6", "F6  unassigned"),
             ("c-q x", "c-q x  unassigned"),
         ] {
@@ -3004,11 +3013,11 @@ mod tests {
         }
         assert!(!app.ed.changed());
         keys(&mut app, "f9 a a-t esc");
-        assert_eq!(app.message, "esc  CloseNote (bare)");
+        assert_eq!(app.message, "esc  CloseNote (NOARG)");
         keys(&mut app, "a-t kp+");
         assert_eq!(
             app.message,
-            "kp+  type '+' (bare)  Copy (selection, stream)"
+            "kp+  type '+' (NOARG)  Copy (BOXARG+STREAMARG)"
         );
         keys(&mut app, "a-t c-k d");
         assert_eq!(app.message, "c-k d  unassigned");
@@ -3022,7 +3031,7 @@ mod tests {
         for open in ["", "f9"] {
             keys(&mut app, open);
             app.ed
-                .rebind(app.ed.view(), EditorCommand::Tell, &[Form::Bare], "c-p t")
+                .rebind(app.ed.view(), EditorCommand::Tell, &[Form::NoArg], "c-p t")
                 .unwrap();
             keys(&mut app, "a c-p t c-k q");
             assert!(app.asking.is_none() && app.ed.prefix().is_none());
@@ -3037,17 +3046,17 @@ mod tests {
         use otl::command::{Command as Cmd, View};
         let (mut app, _scratch) = app("tell-remapped");
         app.ed
-            .rebind(View::Outline, Cmd::Tell, &[Form::Bare], "F6")
+            .rebind(View::Outline, Cmd::Tell, &[Form::NoArg], "F6")
             .unwrap();
         app.ed
-            .rebind(View::Outline, Cmd::Reverse, &[Form::Selection], "c-p r")
+            .rebind(View::Outline, Cmd::Reverse, &[Form::BoxArg], "c-p r")
             .unwrap();
         keys(&mut app, "f6 a-t");
         assert_eq!(app.message, "a-t  unassigned");
         keys(&mut app, "f6 c-s");
-        assert_eq!(app.message, "c-s  Reverse (bare)");
+        assert_eq!(app.message, "c-s  Reverse (NOARG)");
         keys(&mut app, "f6 c-p R");
-        assert_eq!(app.message, "c-p r  Reverse (selection)");
+        assert_eq!(app.message, "c-p r  Reverse (BOXARG)");
     }
 
     #[test]
@@ -3055,9 +3064,9 @@ mod tests {
         use otl::command::{Command as Cmd, View};
         let (mut app, scratch) = app("remap-help");
         for (command, form, names) in [
-            (Cmd::Save, Form::Triple, "F6"),
-            (Cmd::Exit, Form::Bare, "c-5"),
-            (Cmd::FindBackward, Form::Empty, "F11"),
+            (Cmd::Save, Form::NullArg3, "F6"),
+            (Cmd::Exit, Form::NoArg, "c-5"),
+            (Cmd::FindBackward, Form::NullArg, "F11"),
         ] {
             app.ed
                 .rebind(View::Outline, command, &[form], names)
@@ -3069,7 +3078,10 @@ mod tests {
         let help = draw(&mut app, 200, 120).rows.join("\n");
         assert!(help.contains("Arg x3 F6") && !help.contains("Arg x3 F2"));
         assert!(help.contains("c-5") && !help.contains("c-4"));
-        keys(&mut app, "esc x f10 f10");
+        assert!(help.contains("NULLEOW F11"));
+        keys(&mut app, "esc a-t f11");
+        assert_eq!(app.message, "F11  FindBackward (NULLEOW)");
+        keys(&mut app, "x f10 f10");
         assert!(draw(&mut app, 80, 6).rows[0].contains("F3/F11 use regex"));
         keys(&mut app, "f10");
         assert!(draw(&mut app, 80, 6).rows[0].contains("F6 saves the outline"));
@@ -3082,7 +3094,7 @@ mod tests {
     fn a_multiline_selection_does_not_offer_regex_find() {
         let (mut app, _scratch) = app("stream-hint");
         keys(&mut app, "f9 a enter b f10 f10 left left");
-        assert_eq!(app.ed.argument_form(), Form::Stream);
+        assert_eq!(app.ed.argument_form(), Form::StreamArg);
         assert!(draw(&mut app, 80, 6).rows[0].contains("select a single line"));
     }
 
@@ -3091,7 +3103,7 @@ mod tests {
         use otl::command::{Command as Cmd, View};
         let (mut app, _scratch) = app("remap-recovery-enter");
         app.ed
-            .rebind(View::Outline, Cmd::FindBackward, &[Form::Text], "enter")
+            .rebind(View::Outline, Cmd::FindBackward, &[Form::TextArg], "enter")
             .unwrap();
         keys(&mut app, "down down c-y c-k d c-pgdn up c-y c-k d a-h");
         assert!(draw(&mut app, 96, 8).rows[0].contains("F3/enter find"));
@@ -3218,6 +3230,21 @@ mod tests {
         assert_eq!(app.help, Some(5));
         keys(&mut app, "pgup pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
+    }
+
+    #[test]
+    fn note_help_fits_argument_names_and_aliases_in_eighty_columns() {
+        use otl::command::View;
+        let (mut app, _scratch) = app("help-arg-aliases");
+        app.ed
+            .rebind(View::Note, EditorCommand::Arg, &[Form::NoArg], "F6")
+            .unwrap();
+        keys(&mut app, "f9 f1");
+        let help = draw(&mut app, 80, 80).rows.join("\n");
+        assert!(help.contains("NULLARG+TEXTARG+BOXARG+STREAMARG kp-center, F10"));
+        for (_, description) in app.ed.key_list().iter().flat_map(|group| &group.commands) {
+            assert!(help.contains(description), "{description}");
+        }
     }
 
     #[test]
