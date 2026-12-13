@@ -54,7 +54,8 @@ save from the outline. To save from an open note, press keypad center or
 `otled --keytest` reports how the terminal sends each key. Opening links
 uses `xdg-open`.
 
-For `c-v` clipboard paste, install `wl-clipboard`, which provides
+For clipboard import (`c-v`) and _cliptext_ (`a-y`), install `wl-clipboard`,
+which provides
 `wl-paste` and requires access to the Wayland clipboard. In an X11
 session, paste with your terminal's own shortcut. The editor accepts
 bracketed paste from the terminal on either display system. `c-c` copies

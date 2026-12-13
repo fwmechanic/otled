@@ -108,3 +108,15 @@ editing history when saving. The regression test checks the file after exit.
 
 link:../src/outline.rs[Saved state and undo] ·
 link:../src/bin/otled/app.rs[Save and exit tests]
+
+== December 12, 2026 | Separate clipboard exchange from editing
+
+Use k_edit's distinction between importing text, inserting it and using it
+as a command argument. Ctrl+V imports desktop text into the session
+clipboard. Insert pastes that text. Alt+Y starts an editable argument
+from the desktop's first line, leaving the session clipboard available
+for the next insertion. Ctrl+C exports a selection or, with no selection,
+the session clipboard. The terminal's paste command still inserts directly.
+
+link:editor.adoc[Editor guide] ·
+link:../src/outline/argument.rs[Clipboard and argument handling]

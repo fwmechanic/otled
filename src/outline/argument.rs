@@ -1,6 +1,9 @@
 //! Text arguments for editor commands and the session clipboard.
 
-use super::{screen_char, Base, Direction, Editor, Field, FindTerm, Key, Outcome, Place, Step};
+use super::{
+    line_bytes, screen_char, split_lines, Base, Direction, Editor, Field, FindTerm, Key, NotPasted,
+    Outcome, Pasted, Place, Step,
+};
 use crate::format::MAX_TEXT_CHARS;
 use crate::search::{Matcher, RegexTerm};
 use std::ops::Range;
@@ -72,6 +75,41 @@ impl Editor {
         key.alt && !key.ctrl && !key.shift && key.base == Base::Char('d')
     }
 
+    pub(super) fn desktop_key(key: Key) -> bool {
+        !key.shift
+            && match key.base {
+                Base::Char('c' | 'v') => key.ctrl && !key.alt,
+                Base::Char('y') => key.alt && !key.ctrl,
+                _ => false,
+            }
+    }
+
+    /// Ctrl+V. Convert the entire import before replacing the session clipboard.
+    pub fn import_clipboard(&mut self, text: &str) -> Result<Pasted, NotPasted> {
+        // A final line ending terminates the last line. Keep interior blanks.
+        let mut lines = split_lines(text);
+        if lines.last() == Some(&"") {
+            lines.pop();
+        }
+        if lines.is_empty() || lines == [""] {
+            return Ok(Pasted::Nothing);
+        }
+        self.text_clipboard = lines
+            .into_iter()
+            .map(|line| line_bytes(line, 0))
+            .collect::<Result<_, _>>()?;
+        Ok(Pasted::Imported)
+    }
+
+    /// Alt+Y, like Alt+D with the desktop's first line in place of lasttext.
+    /// Start the argument only after the clipboard read succeeded.
+    pub fn clip_text(&mut self, line: &str) -> Result<(), NotPasted> {
+        let text = line_bytes(line, 0)?;
+        self.begin_argument(false);
+        *self.argument_literal() = Field::with(text);
+        Ok(())
+    }
+
     pub(super) fn saving_argument(&self) -> bool {
         self.argument_count() == 3
     }
@@ -104,6 +142,7 @@ impl Editor {
         if !self.argument_active()
             && !start
             && !recall
+            && !Self::desktop_key(key)
             && !(plain && matches!(key.base, Base::F(2..=4) | Base::Insert))
         {
             return None;
@@ -147,12 +186,23 @@ impl Editor {
             }
             Base::Insert if plain => self.replace_selection(false),
             Base::Char('x') if ctrl => self.replace_selection(true),
+            Base::Char('c') if ctrl && !self.argument_active() => {
+                Self::export(&self.text_clipboard)
+            }
             Base::Char('c') if ctrl => self.copy_selection(true),
+            Base::Char('v') if ctrl && !self.argument_active() => Outcome::Import,
+            Base::Char('y')
+                if alt
+                    && self.argument_count() < 2
+                    && self.argument_field().is_none()
+                    && self.argument_selection().is_none() =>
+            {
+                Outcome::ClipText
+            }
             Base::Char('c') if key.alt && key.shift && !key.ctrl => self.copy_selection(false),
             Base::Keypad('+') if plain && self.argument_field().is_none() => {
                 self.copy_selection(false)
             }
-            Base::Char('v') if ctrl => Outcome::Paste,
             Base::Left | Base::Right if plain && self.argument_field().is_none() => {
                 self.move_argument(key.base == Base::Right);
                 Outcome::Done
@@ -226,19 +276,26 @@ impl Editor {
         let Some(range) = self.argument_selection() else {
             return Outcome::NeedSelection;
         };
-        self.text_clipboard = self.selected_text(range);
+        let selected = self.selected_text(range);
         self.finish_argument();
         if desktop {
-            let text = self
-                .text_clipboard
-                .iter()
-                .map(|line| line.iter().copied().map(screen_char).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Outcome::CopySelection(text)
+            Self::export(&selected)
         } else {
+            self.text_clipboard = selected;
             Outcome::CopiedText
         }
+    }
+
+    fn export(lines: &[Vec<u8>]) -> Outcome {
+        if lines.is_empty() {
+            return Outcome::EmptyClipboard;
+        }
+        let text = lines
+            .iter()
+            .map(|line| line.iter().copied().map(screen_char).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Outcome::Export(text)
     }
 
     pub(super) fn argument_literal(&mut self) -> &mut Field {

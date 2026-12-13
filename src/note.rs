@@ -54,10 +54,6 @@ pub(crate) enum Step {
     NoteFull,
     /// The key was taken, and the note is now longer than SKPlus's Notepad holds.
     BeyondSkplus,
-    /// `c-c`: copy the note out, to the host's clipboard.
-    Copy,
-    /// `c-v`: paste what the host's clipboard holds.
-    Paste,
     /// `a-u`: open a URL of the note.
     Url,
     /// `a-left` and `a-right`: back to where `a-u` left for a WikiWord's
@@ -142,10 +138,11 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Notes",
         commands: &[
             ("esc", "Close the note"),
-            ("c-c", "Desktop copy of note or selection"),
-            ("c-v", "Desktop paste (Arg also stores it)"),
+            ("c-c", "Selection or clipboard to desktop"),
+            ("c-v", "Desktop to session clipboard"),
+            ("a-y", "Cliptext: desktop first line as Arg"),
             ("kp-center, F10", "Arg (twice for regex find)"),
-            ("a-d", "Edit last Arg or selection"),
+            ("a-d", "Lasttext: edit last Arg or selection"),
             ("c-x", "With Arg: cut selected text"),
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste session text or fill Arg"),
@@ -498,9 +495,6 @@ impl Note {
                 Base::Char('y') if ctrl => DeleteLine,
                 Base::Esc if none => return Step::Close,
                 Base::F(1) if none => return Step::Help,
-                // SKPlus has no such keys: it has no clipboard but its own.
-                Base::Char('c') if ctrl => return Step::Copy,
-                Base::Char('v') if ctrl => return Step::Paste,
                 Base::Char('u') if alt => return Step::Url,
                 Base::Left if alt => return Step::Back,
                 Base::Right if alt => return Step::Forward,

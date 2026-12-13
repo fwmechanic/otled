@@ -32,6 +32,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-r` | run the filter again |
 | `kp-center`, `f10` | start Arg for a selection or editable text |
 | `as-c` | copy a selection to the session clipboard |
+| `a-y` | use the first line of the desktop clipboard as an editable argument |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -43,9 +44,9 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 | Key | In SKPlus | In otled |
 |-----|-----------|----------|
-| `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard. With a selection, copy it to both clipboards |
+| `c-c` | *Go to Next Screen*, as `pgdn` | export the selection or the session clipboard to the desktop |
 | `c-x` | *Go to Next Headline* | cut a selection to the session clipboard |
-| `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
+| `c-v` | *Options Insert Mode*, as `ins` | import desktop text into the session clipboard |
 | `ins` | *Options Insert Mode* | paste from the session's text clipboard |
 | `f3`, `f4` | *New Outline*, *Print* | find forward and backward |
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
@@ -217,7 +218,7 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
   taken as the plain ones.
 - Typing always inserts, in a headline and in a note. In otled `ins` pastes
-  from the internal clipboard, `c-v` pastes from the desktop clipboard, and
+  from the internal clipboard, `c-v` imports from the desktop clipboard, and
   the status line has no "Insert". The 33 recordings whose keys switch
   SKPlus's mode (`type-overwrite`, `tab-overwrite`, `enter-overwrite`,
   `note-type-overwrite`, `note-open-own-insert-mode` and the others with
@@ -601,16 +602,19 @@ match through the end of the outline. The Search Options menu has six rows.
 In otled, `kp+` or `as-c` copies an Arg selection to the session's
 clipboard. `ins` pastes it at the cursor or replaces a selection, as one
 undo step. An open note accepts multiline text. With a selection, `c-x`
-cuts to the session clipboard and `c-c` copies to both clipboards.
+cuts to the session clipboard and `c-c` exports the selection to the
+desktop, leaving the session clipboard intact. Without a selection,
+`c-c` exports the session clipboard. In the document, `c-v` imports
+desktop text into the session clipboard without inserting it.
 
-Inside Arg, `ins` without a selection inserts a line of session text into
-the field. A desktop paste imports all lines into the session clipboard
-and the first nonblank line into Arg. `a-d` edits the last field, even a
-canceled one, or a copy of the current single-line selection.
+Inside Arg, `ins` without a selection inserts a single line of session
+text into the field. `a-d` edits the last field, even a canceled one,
+or a copy of the current single-line selection. `a-y` starts a field
+with the first line of desktop text, leaving the session clipboard
+intact. Arg before `a-y` selects regex for a subsequent find.
 
-`c-v` pastes from the desktop clipboard. A paste that the terminal sends (the
-mouse, or a key of the terminal's) arrives whole and marked as one and is
-taken the same way. `c-c` hands the terminal text for the desktop clipboard.
+Terminal paste goes directly into the document or active field. The
+Search Replace and file name prompts also accept `c-v` to fill the field.
 
 - A paste of one line goes into the text of the cursor's headline at the
   cursor. A line break at its end does not count, nor do empty lines around
@@ -659,14 +663,13 @@ taken the same way. `c-c` hands the terminal text for the desktop clipboard.
   elsewhere. A local path has no such form, and is made plain as any text.
 - While a question is open, or the list of keys or of URLs is up, a paste
   does nothing, and `c-v` does not read the clipboard.
-- For `c-v` otled reads the clipboard itself, with the desktop's tool for
+- For `c-v` and `a-y` otled reads the clipboard itself, with the desktop's tool for
   it, `wl-paste` (Wayland): a terminal takes a text for the clipboard but
   does not hand the clipboard over. If the tool is not there, finds no
   desktop, has no text to give or gives no answer within two seconds,
   nothing is pasted and the status line says why.
-- `c-c` copies the text of the cursor's headline, all of it and not only what
-  the window shows, or all of the open note, its lines parted by a line
-  feed. The status line says what was copied.
+- `c-c` sends the exported text through the terminal using OSC 52.
+  A line feed separates the lines of a multiline export.
 
 ## URLs
 

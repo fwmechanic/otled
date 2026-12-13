@@ -30,8 +30,8 @@ TOKENs, as for tools/otled-run.sh:
   text:Hello there                          type the characters (of a US keyboard)
   sleep:0.5                                 wait that many seconds
 and two that are this tool's own:
-  paste:FILE                                the terminal's paste of FILE (c-v, otled's own
-                                            paste, gets the last FILE named, or nothing)
+  paste:FILE                                terminal paste of FILE (c-v and a-y read
+                                            the last FILE named, or nothing)
   raw:\\x1b[57441;2u                         these bytes as they are (Python's escapes)
 
 What this cannot show is what a terminal makes of a key: the bytes here are the

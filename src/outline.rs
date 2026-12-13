@@ -312,9 +312,11 @@ struct Replacing {
     behind: Option<Place>,
 }
 
-/// What became of a paste (`Editor::paste`).
+/// What became of a paste or clipboard import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pasted {
+    /// The session clipboard changed. The document did not.
+    Imported,
     /// There was nothing to paste, nothing to paste it on, or a question open.
     Nothing,
     /// It went in at the cursor: into a headline's text, or into the open note.
@@ -343,13 +345,6 @@ pub enum NotPasted {
     NoteFull,
 }
 
-/// What `c-c` copies out: the text, and for a note how many lines it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Copied {
-    pub text: String,
-    pub note_lines: Option<usize>,
-}
-
 /// What a key led to, for the program that owns the terminal and the file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -366,12 +361,15 @@ pub enum Outcome {
     Abandon,
     /// `f1`: show the list of keys (`Editor::key_list`).
     Help,
-    /// `c-c`: copy out, to the host's clipboard, what `Editor::copy` gives.
-    Copy,
-    /// `c-v`: paste: give `Editor::paste` what the host's clipboard holds.
+    /// Export the supplied text to the desktop.
+    Export(String),
+    /// Import desktop text into the session clipboard.
+    Import,
+    /// Start an editable argument from the desktop clipboard.
+    ClipText,
+    /// Paste into a Search Replace or file name prompt.
     Paste,
     CopiedText,
-    CopySelection(String),
     CutText,
     NeedSelection,
     BadArgument,
@@ -571,12 +569,13 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Clipboard",
         commands: &[
             ("kp-center, F10", "Arg (twice for regex find)"),
-            ("a-d", "Edit last Arg or selection"),
+            ("a-d", "Lasttext: edit last Arg or selection"),
             ("c-x", "With Arg: cut selected text"),
             ("kp+, as-c", "With Arg: copy selected text"),
             ("ins", "Paste session text or fill Arg"),
-            ("c-c", "Desktop copy of headline or selection"),
-            ("c-v", "Desktop paste (Arg also stores it)"),
+            ("c-c", "Selection or clipboard to desktop"),
+            ("c-v", "Desktop to session clipboard"),
+            ("a-y", "Cliptext: desktop first line as Arg"),
         ],
     },
     KeyGroup {
@@ -1528,19 +1527,11 @@ impl Editor {
             return Ok(Pasted::Nothing);
         }
         if self.argument_active() {
-            // Validate the whole import before replacing either clipboard or
-            // selection. Only the first nonblank line goes into the field.
-            let clipboard = lines
-                .iter()
-                .map(|line| line_bytes(line, 0))
-                .collect::<Result<Vec<_>, _>>()?;
-            if !text.is_empty() {
-                if let Some(line) = lines.iter().find(|line| !line.trim().is_empty()) {
-                    let at = self.argument_field().map_or(0, |field| field.cursor);
-                    self.argument_literal()
-                        .insert(&line_bytes(line.trim_end(), at)?);
-                }
-                self.text_clipboard = clipboard;
+            // Terminal paste edits the field without touching the clipboard.
+            if let Some(line) = lines.iter().find(|line| !line.trim().is_empty()) {
+                let at = self.argument_field().map_or(0, |field| field.cursor);
+                let bytes = line_bytes(line.trim_end(), at)?;
+                self.argument_literal().insert(&bytes);
             }
             return Ok(Pasted::Nothing);
         }
@@ -1878,26 +1869,6 @@ impl Editor {
         Ok(pasted)
     }
 
-    /// What `c-c` copies out: the open note, all of it, or else the text of the
-    /// cursor's headline, as the screen shows their characters. `None` if there
-    /// is no text.
-    pub fn copy(&self) -> Option<Copied> {
-        let shown = |bytes: &[u8]| -> String { bytes.iter().map(|&b| screen_char(b)).collect() };
-        if let Some(note) = &self.note {
-            note.bytes()?;
-            let lines: Vec<String> = note.lines().iter().map(|line| shown(line)).collect();
-            return Some(Copied {
-                text: lines.join("\n"),
-                note_lines: Some(lines.len()),
-            });
-        }
-        let text = shown(&self.lines.get(self.cur)?.text);
-        (!text.trim().is_empty()).then_some(Copied {
-            text,
-            note_lines: None,
-        })
-    }
-
     // ---- reading the outline's shape ----
 
     /// The first headline after `i` that is not under it.
@@ -2169,6 +2140,7 @@ impl Editor {
             self.argument.is_some()
                 || Self::starts_argument(key)
                 || Self::recalls_argument(key)
+                || Self::desktop_key(key)
                 || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift))
         };
         let here = (!text_edit).then(|| self.word_here()).flatten();
@@ -3436,7 +3408,7 @@ impl Editor {
         let held = self.note.is_some() || self.prompt.is_some();
         let outcome = self.take_key(key);
         if !held
-            && !matches!(outcome, Outcome::NoMatch)
+            && !matches!(outcome, Outcome::NoMatch | Outcome::ClipText)
             && self.prefix.is_none()
             && self.prompt.is_none()
             && self.argument.is_none()
@@ -3518,10 +3490,6 @@ impl Editor {
             Base::F(8) if none => MarkEnd,
             Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
-            // SKPlus has no such keys: it has no clipboard but its own.
-            Base::Char('c') if ctrl => return Outcome::Copy,
-            Base::Char('v') if ctrl => return Outcome::Paste,
-            // Nor has it anything to open a URL with.
             Base::Char('u') if alt => return Outcome::Url,
             // Nor versions that its saves have replaced.
             Base::Char('h') if alt => return Outcome::Lost,
@@ -4400,8 +4368,6 @@ impl Editor {
             Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
             Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
-            Step::Copy => Outcome::Copy,
-            Step::Paste => Outcome::Paste,
             Step::Url => Outcome::Url,
             Step::Back => self.go_back(),
             Step::Forward => self.go_forward(),
@@ -7011,45 +6977,49 @@ mod tests {
         assert_eq!(ed.paste_url("https://d.example"), Ok(Pasted::Nothing));
     }
 
-    /// `c-c` copies out the text of the cursor's headline, or the open note.
     #[test]
-    fn what_is_copied_out() {
+    fn desktop_export_uses_the_session_or_a_selection_without_replacing_it() {
         let mut ed = Editor::new();
-        assert_eq!(keys(&mut ed, "c-c"), [Outcome::Copy]);
-        assert_eq!(ed.copy(), None);
-        keys(&mut ed, "text:caf");
-        ed.paste("é ► x").unwrap();
-        let copied = ed.copy().unwrap();
+        assert_eq!(keys(&mut ed, "c-c"), [Outcome::EmptyClipboard]);
+        let original = "café ► x\r\ntwö";
+        assert_eq!(ed.import_clipboard(original), Ok(Pasted::Imported));
         assert_eq!(
-            (copied.text.as_str(), copied.note_lines),
-            ("café ► x", None)
+            ed.import_clipboard("lost\n€"),
+            Err(NotPasted::NoSuchChar('€'))
         );
-        // In a note: all of it, its lines parted by a line feed.
-        assert_eq!(keys(&mut ed, "f9 c-c"), [Outcome::Done, Outcome::Copy]);
-        assert_eq!(ed.copy(), None);
-        keys(&mut ed, "text:one enter text:tw");
-        ed.paste("ö").unwrap();
-        let copied = ed.copy().unwrap();
-        assert_eq!(
-            (copied.text.as_str(), copied.note_lines),
-            ("one\ntwö", Some(2))
+        let exported = Outcome::Export("café ► x\ntwö".into());
+        assert_eq!(keys(&mut ed, "c-c"), std::slice::from_ref(&exported));
+        keys(
+            &mut ed,
+            "f9 text:one enter text:two c-pgup f10 right right right right right",
         );
-        // Copying changes nothing: there is nothing of it to take back.
+        assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("one\nt".into())]);
+        assert_eq!(keys(&mut ed, "c-c"), [exported]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "one\r\n");
+        keys(&mut ed, "a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "one");
+    }
+
+    #[test]
+    fn clipboard_exchange_does_not_expand_a_date_or_edit_the_outline() {
         let mut ed = Editor::new();
-        keys(&mut ed, "text:abc c-c a-bksp");
-        assert_eq!(ed.headlines()[0].text, b"");
-        assert_eq!(ed.copy(), None);
-        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
+        ed.set_clock(monday_noon());
+        keys(&mut ed, "text:@wed");
+        ed.set_changed(false);
+        keys(&mut ed, "c-v c-c a-y");
+        assert!(!ed.changed());
+        assert_eq!(ed.text(), b"@wed");
     }
 
     #[test]
     fn the_clipboard_s_keys() {
-        use Outcome::{Done, Paste, Prefix};
+        use Outcome::{BadArgument, Done, Import, Prefix};
         let mut ed = editor("view-close-all");
-        assert_eq!(keys(&mut ed, "c-v"), [Paste]);
-        assert_eq!(keys(&mut ed, "f9 c-v esc"), [Done, Paste, Done]);
-        // A box that asks for a text stays open for what is pasted.
-        assert_eq!(keys(&mut ed, "f10 x c-v"), [Done, Done, Paste]);
+        assert_eq!(keys(&mut ed, "c-v"), [Import]);
+        assert_eq!(keys(&mut ed, "f9 c-v esc"), [Done, Import, Done]);
+        // Terminal paste can still edit Arg. Ctrl+V is a separate command.
+        assert_eq!(keys(&mut ed, "f10 x c-v"), [Done, Done, BadArgument]);
         ed.paste("mid\n").unwrap();
         assert_eq!(ed.argument_field().unwrap().text, b"xmid");
         // The Search Options take no paste.
@@ -8765,12 +8735,15 @@ mod tests {
         assert_eq!(keys(&mut ed, "ins"), [Outcome::MultilineField]);
         ed.paste("hi\nthere").unwrap();
         assert_eq!(ed.argument_field().unwrap().text, b"hi");
-        keys(&mut ed, "esc ins");
+        keys(&mut ed, "esc");
+        assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("bc\nd".into())]);
+        ed.import_clipboard("hi\nthere").unwrap();
+        keys(&mut ed, "ins");
         assert_eq!(note_of(&ed).unwrap(), "hi\r\nthereabc\r\ndef");
         let mut view = Editor::open(Some(&ed.to_otl()), true).unwrap();
         keys(&mut view, "f10 right");
         assert_eq!(keys(&mut view, "c-x"), [Outcome::ReadOnly]);
-        assert_eq!(keys(&mut view, "c-c"), [Outcome::CopySelection("a".into())]);
+        assert_eq!(keys(&mut view, "c-c"), [Outcome::Export("a".into())]);
         assert!(!view.changed());
     }
 

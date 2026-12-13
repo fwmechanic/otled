@@ -258,8 +258,7 @@ fn write_asks(what: Portion) -> &'static str {
     }
 }
 
-/// What reads the host's clipboard for `c-v`: its text, or why there is none
-/// to paste, for the status line.
+/// Desktop text for Ctrl+V or Alt+Y, or an error for the status line.
 type Clipboard = Box<dyn FnMut() -> Result<String, String>>;
 
 /// What knows the plain forms of characters that an .OTL file cannot hold,
@@ -422,7 +421,7 @@ fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: Syst
 #[cfg_attr(test, allow(dead_code))]
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
 
-/// The text on the host's clipboard, through `wl-paste`, the Wayland desktop's
+/// Desktop text for Ctrl+V and Alt+Y via `wl-paste`, the Wayland desktop's
 /// tool for it. A terminal takes a text for the clipboard but does not hand
 /// the clipboard over (WezTerm answers no OSC 52 query). The tool reads from
 /// the program that owns the clipboard, which may never answer: it gets
@@ -967,9 +966,8 @@ impl App {
         Ok(())
     }
 
-    /// A paste from the host's clipboard: one that the terminal sent, or what
-    /// `c-v` read there. While a question is open or a list is up, it does
-    /// nothing. A URL pasted on a headline can go into its note: otled asks.
+    /// Terminal paste, or Ctrl+V in a text prompt. A list or question
+    /// ignores a paste. On a headline, ask where a pasted URL should go.
     fn paste(&mut self, text: &str) {
         let list = self.help.is_some()
             || self.urls.is_some()
@@ -1203,6 +1201,7 @@ impl App {
             false => String::new(),
         };
         match pasted {
+            Ok(Pasted::Imported) => self.say("Imported to the session clipboard"),
             Ok(Pasted::Nothing) => {}
             Ok(Pasted::AtCursor { beyond_skplus }) => {
                 if beyond_skplus {
@@ -1331,6 +1330,9 @@ impl App {
             return self.lost_key(key);
         }
         if let Some(asking) = self.asking {
+            if key.ctrl || key.alt {
+                return;
+            }
             let yes = match key.base {
                 Base::Char('y' | 'Y') => true,
                 Base::Char('n' | 'N') | Base::Esc => false,
@@ -1372,32 +1374,41 @@ impl App {
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
             Outcome::Help => self.help = Some(0),
-            Outcome::Copy => match self.ed.copy() {
-                Some(copied) => {
-                    match copied.note_lines {
-                        Some(1) => self.say("Copied the note: 1 line"),
-                        Some(n) => self.say(format!("Copied the note: {n} lines")),
-                        None => self.say("Copied the headline"),
-                    }
-                    self.copied = Some(copied.text);
-                }
-                None => self.refuse("Nothing to copy"),
-            },
-            Outcome::Paste
-                if self.file.read_only_reason().is_some()
-                    && self.ed.prompt().is_none()
-                    && !self.ed.argument_active() =>
-            {
-                self.refuse_read_only()
-            }
-            Outcome::Paste => match (self.clipboard)() {
-                Ok(text) if text.trim().is_empty() => self.refuse("Nothing to paste"),
-                Ok(text) => self.paste(&text),
-                Err(why) => self.refuse(format!("Not pasted: {why}")),
-            },
-            Outcome::CopySelection(text) => {
+            Outcome::Export(text) => {
                 self.copied = Some(text);
-                self.say("Copied selection to both clipboards");
+                self.say("Exported to the desktop clipboard");
+            }
+            Outcome::Import | Outcome::ClipText | Outcome::Paste => {
+                let text = match (self.clipboard)() {
+                    Ok(text) if text.is_empty() => {
+                        return self.refuse("Desktop clipboard is empty")
+                    }
+                    Ok(text) => text,
+                    Err(why) => {
+                        return self.refuse(format!("Cannot read desktop clipboard: {why}"))
+                    }
+                };
+                match outcome {
+                    Outcome::Import => {
+                        let (text, plain) = self.plain(&text);
+                        let result = self.ed.import_clipboard(&text);
+                        if result == Ok(Pasted::Nothing) {
+                            return self.refuse("No text to import");
+                        }
+                        self.made_plain = plain;
+                        self.say_pasted(result, None);
+                    }
+                    Outcome::ClipText => {
+                        let first = text.split(['\r', '\n']).next().unwrap_or_default();
+                        let (line, _) = self.plain(first);
+                        if line.is_empty() {
+                            self.refuse("First clipboard line is empty");
+                        } else if let Err(error) = self.ed.clip_text(&line) {
+                            self.say_pasted(Err(error), None);
+                        }
+                    }
+                    _ => self.paste(&text),
+                }
             }
             Outcome::CutText => self.say("Cut to the internal clipboard"),
             Outcome::NeedSelection => self.refuse("Select text first"),
@@ -2440,7 +2451,7 @@ mod tests {
         let original = content(&view);
         keys(&mut view, "right down up f7 f8 a-[ a-]");
         for command in [
-            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "c-v", "a-bksp", "c-k d",
+            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "ins", "a-bksp", "c-k d",
         ] {
             keys(&mut view, command);
             assert!(
@@ -2454,7 +2465,7 @@ mod tests {
         keys(&mut view, "f9");
         assert!(view.ed.note().is_some());
         for command in [
-            "x", "enter", "tab", "c-q y", "c-y", "c-d", "c-q a", "c-v", "a-bksp",
+            "x", "enter", "tab", "c-q y", "c-y", "c-d", "c-q a", "ins", "a-bksp",
         ] {
             keys(&mut view, command);
             assert!(view.refused, "{command}");
@@ -2465,8 +2476,11 @@ mod tests {
         assert!(draw(&mut view, 60, 6).rows[0].contains("Arg: B mid"));
         assert!(draw(&mut view, 20, 6).rows[0].contains("Arg: B mid"));
         assert_eq!(white_on_red(&mut view, 20), "RO");
-        keys(&mut view, "f3 c-c");
+        keys(&mut view, "f3 f10 right right right right right c-c");
         assert!(view.copied.as_deref().is_some_and(|s| s.contains("B mid")));
+        view.clipboard = Box::new(|| Ok("desk".into()));
+        keys(&mut view, "c-v a-y esc c-c");
+        assert_eq!(view.copied.as_deref(), Some("desk"));
         keys(&mut view, "f1");
         assert!(draw(&mut view, 60, 6).rows[0].contains("Read-only"));
         keys(&mut view, "esc");
@@ -4912,92 +4926,121 @@ mod tests {
         assert!(draw(&mut app, 80, 6).rows[0].contains("Arg: https://a.example/x?a=1"));
     }
 
-    /// `c-c` hands the text of the cursor's headline, or the open note, to the
-    /// terminal for the host's clipboard, and says so.
     #[test]
-    fn c_c_copies_out_and_says_so() {
-        let (mut app, _scratch) = app("copy");
+    fn clipboard_exchange_works_in_both_views_without_editing() {
+        let (mut app, _scratch) = app("exchange-views");
+        app.clipboard = Box::new(|| Ok("one\r\ntwo".into()));
         keys(&mut app, "c-c");
-        assert_eq!(app.copied.take().as_deref(), Some("A top"));
-        assert_eq!(app.message, "Copied the headline");
-        assert!(!app.refused && !app.ed.changed());
-        // A note without text: nothing to copy.
+        assert!(app.refused && app.copied.is_none());
+        keys(&mut app, "c-v");
+        assert_eq!(app.message, "Imported to the session clipboard");
         keys(&mut app, "f9 c-c");
-        assert_eq!(app.copied, None);
-        assert_eq!(app.message, "Nothing to copy");
-        assert!(app.refused);
-        keys(&mut app, "x c-c");
-        assert_eq!(app.copied.take().as_deref(), Some("x"));
-        assert_eq!(app.message, "Copied the note: 1 line");
-        keys(&mut app, "enter y c-c");
-        assert_eq!(app.copied.take().as_deref(), Some("x\ny"));
-        assert_eq!(app.message, "Copied the note: 2 lines");
-        // A headline without text.
-        keys(&mut app, "esc end enter c-c");
-        assert_eq!(app.copied, None);
-        assert_eq!(app.message, "Nothing to copy");
-    }
-
-    /// `c-v` pastes what the host's clipboard holds, as a paste that the
-    /// terminal sends is pasted, and says why when there is nothing to paste.
-    #[test]
-    fn c_v_pastes_what_the_clipboard_holds() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        let (mut app, _scratch) = app("paste-key");
-        let holds = Rc::new(RefCell::new(Ok("X".to_string())));
-        let clipboard = holds.clone();
-        app.clipboard = Box::new(move || clipboard.borrow().clone());
-        let hold = |text: &str| *holds.borrow_mut() = Ok(text.to_string());
-        // One line goes into the headline's text, and nothing is said.
-        keys(&mut app, "c-v");
-        assert_eq!(app.ed.headlines()[0].text, b"XA top");
-        assert_eq!(app.message, "");
-        // Several lines go into its note.
-        hold("one\ntwo\n");
-        keys(&mut app, "c-v");
-        assert_eq!(app.message, "Pasted 2 lines into the note");
+        assert_eq!(app.copied.take().as_deref(), Some("one\ntwo"));
+        assert!(!app.ed.changed());
+        keys(&mut app, "ins");
         assert_eq!(
-            app.ed.headlines()[0].note.as_deref(),
+            app.ed.current().unwrap().note.as_deref(),
             Some(&b"one\r\ntwo"[..])
         );
-        // In the open note, at the cursor.
-        hold("zero ");
-        keys(&mut app, "f9 c-pgup c-v esc");
+        keys(&mut app, "a-bksp");
+        assert!(!app.ed.changed());
+        app.clipboard = Box::new(|| Ok("https://a.example/x?q=1".into()));
+        keys(&mut app, "c-v esc c-c");
         assert_eq!(
-            app.ed.headlines()[0].note.as_deref(),
-            Some(&b"zero one\r\ntwo"[..])
+            app.copied.take().as_deref(),
+            Some("https://a.example/x?q=1")
         );
-        // A URL on a headline: otled asks, as for any pasted URL.
-        hold("https://a.example/x");
-        keys(&mut app, "c-v");
-        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
-        // While it asks, the key reads nothing and pastes nothing.
-        hold("not this");
-        keys(&mut app, "c-v y");
-        assert_eq!(app.ed.urls(), ["https://a.example/x"]);
-        // Into the box that asks for a text to find.
-        hold("mid\n");
-        keys(&mut app, "f10 c-v");
-        let Drawn { rows, .. } = draw(&mut app, 64, 6);
-        assert!(rows[0].contains("═ Arg: mid   ═"), "{}", rows[0]);
-        keys(&mut app, "esc");
-        // Nothing to paste, and why.
-        hold(" \n");
-        keys(&mut app, "c-v");
-        assert_eq!(app.message, "Nothing to paste");
+        assert!(app.asking.is_none() && app.query_review.is_none() && !app.ed.changed());
+        // Direct terminal paste still asks about queries.
+        app.paste("https://a.example/x?q=1");
+        assert!(app.query_review.is_some());
+    }
+
+    #[test]
+    fn cliptext_starts_an_editable_argument_without_importing() {
+        let (mut app, _scratch) = app("cliptext");
+        keys(&mut app, "kp-center right kp+");
+        app.clipboard = Box::new(|| Ok("m.d\r\nignored".into()));
+        keys(&mut app, "a-y");
+        assert_eq!(app.ed.argument_count(), 1);
+        assert_eq!(app.ed.argument_field().unwrap().cursor, 3);
+        keys(&mut app, "left bksp i esc a-d");
+        assert_eq!(app.ed.argument_field().unwrap().text, b"mid");
+        keys(&mut app, "esc a-y f3");
+        assert_eq!(app.message, "Search string not found");
+        keys(&mut app, "kp-center a-y");
+        assert_eq!(app.ed.argument_count(), 2);
+        keys(&mut app, "f3");
+        assert_eq!(app.ed.current().unwrap().text, b"B mid");
+        keys(&mut app, "f9 a-y");
+        assert_eq!(app.ed.argument_field().unwrap().text, b"m.d");
+        keys(&mut app, "esc c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("A"));
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn cliptext_cannot_answer_a_confirmation() {
+        let (mut app, _scratch) = app("confirm");
+        keys(&mut app, "x c-k q a-y");
+        assert_eq!(app.asking, Some(Asking::Abandon));
+        assert!(!app.leaving && app.ed.changed());
+        keys(&mut app, "n");
+        assert!(app.asking.is_none());
+    }
+
+    #[test]
+    fn cliptext_resumes_after_the_last_note_match_even_after_a_failed_read() {
+        let (mut app, _scratch) = app("resume-cliptext");
+        keys(&mut app, "f9 u n i q esc f10 u n i q f3");
+        assert!(app.ed.note().is_some());
+        app.clipboard = Box::new(|| Err("unavailable".into()));
+        keys(&mut app, "esc a-y");
         assert!(app.refused);
-        *holds.borrow_mut() = Err("wl-paste: Nothing is copied".to_string());
-        let before = app.ed.to_otl();
+        app.clipboard = Box::new(|| Ok("uniq".into()));
+        keys(&mut app, "a-y f3");
+        assert_eq!(app.message, "Search string not found");
+        assert!(app.ed.note().is_none());
+    }
+
+    #[test]
+    fn one_trailing_line_ending_does_not_make_an_import_multiline() {
+        let (mut app, _scratch) = app("import-line");
+        app.clipboard = Box::new(|| Ok("abc\r\n".into()));
+        keys(&mut app, "c-v ins");
+        assert_eq!(app.ed.current().unwrap().text, b"abcA top");
+        app.clipboard = Box::new(|| Ok("abc\n\ndef\n".into()));
+        keys(&mut app, "c-v c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("abc\n\ndef"));
+    }
+
+    #[test]
+    fn failed_clipboard_reads_keep_session_text_and_arg_state() {
+        let (mut app, _scratch) = app("no-clipboard");
+        app.clipboard = Box::new(|| Ok("keep".into()));
         keys(&mut app, "c-v");
-        assert_eq!(app.message, "Not pasted: wl-paste: Nothing is copied");
-        assert!(app.refused);
-        assert_eq!(app.ed.to_otl(), before);
-        // While a list is up the clipboard is not read.
-        app.clipboard = Box::new(|| panic!("read while a list is up"));
-        keys(&mut app, "f1 c-v");
+        app.clipboard = Box::new(|| Err("wl-paste failed".into()));
+        keys(&mut app, "c-v");
+        assert!(app.refused && app.message.contains("wl-paste failed"));
+        keys(&mut app, "a-y");
+        assert!(!app.ed.argument_active() && app.refused);
+        for empty in ["", "\u{200d}", "\r\n"] {
+            app.clipboard = Box::new(move || Ok(empty.into()));
+            keys(&mut app, "c-v");
+            assert!(app.refused, "{empty:?}");
+        }
+        app.clipboard = Box::new(|| Ok("\nnext".into()));
+        keys(&mut app, "f10 a-y");
+        assert!(app.refused && app.ed.argument_count() == 1);
+        assert!(app.ed.argument_field().is_none());
+        keys(&mut app, "esc c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("keep"));
+        app.clipboard = Box::new(|| panic!("unexpected desktop read"));
+        keys(&mut app, "f1 c-v f1 a-y");
         assert!(app.help.is_none());
-        assert_eq!(app.ed.to_otl(), before);
+        keys(&mut app, "f10 x a-y c-v");
+        assert_eq!(app.ed.argument_field().unwrap().text, b"x");
+        assert!(!app.ed.changed());
     }
 
     /// The undo says when it has nothing to take back or to put back, and
@@ -5415,7 +5458,7 @@ mod tests {
         let (mut app, _scratch) = app("exchange");
         keys(&mut app, "f10 right right c-c");
         assert_eq!(app.copied.take().as_deref(), Some("A "));
-        keys(&mut app, "f10 x y left ins");
+        keys(&mut app, "home f10 right right kp+ f10 x y left ins");
         let screen = draw(&mut app, 50, 8);
         assert!(screen.rows[0].contains("Arg: xA y"));
         assert_eq!(
@@ -5423,9 +5466,9 @@ mod tests {
             screen.rows[0].chars().position(|c| c == 'y').unwrap()
         );
         app.clipboard = Box::new(|| Ok("from desktop".into()));
-        keys(&mut app, "esc f10 c-v esc end ins");
+        keys(&mut app, "esc c-v end ins");
         assert_eq!(app.ed.current().unwrap().text, b"A topfrom desktop");
-        keys(&mut app, "a-d left");
+        keys(&mut app, "a-y esc a-d left");
         let screen = draw(&mut app, 20, 5);
         assert_eq!(
             screen.rows[0].chars().nth(screen.cursor.0 as usize),
