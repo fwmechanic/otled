@@ -46,7 +46,9 @@ and make, cut, join, delete, promote, demote or move headlines.
 |Close all levels |`c-kp-` |`ca--`
 |===
 
-* `f9` or `kp*` opens the current headline's note. `esc` closes the note.
+* `f9` or `kp*` opens the current headline's note or starts a new one.
+  `esc` closes it. Closing a new note while it is still empty leaves
+  the headline unchanged.
 * Use `pgup` and `pgdn` to move by screen. Typing always inserts.
 
 == Text arguments and selection
@@ -270,8 +272,9 @@ outlines inside otled.
     word of each visible defining headline appears in reverse video in the
     WikiWord color.
  * Press `f2` on a reference to go to its defining headline. If several
-   headlines define it, choose one from the list. `a-left` jumps back and
-   `a-right` jumps forward again.
+   headlines define it, choose one from the list. `a-left` and `a-right`
+   move back and forward through WikiWord history. Jumping back to a
+   reference in a note reopens it at the previous cursor position.
 
 == Dates and filters
 

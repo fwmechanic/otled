@@ -104,11 +104,11 @@ commands! {
     Demote [NOARG] "c-right, tab" "Headline Demote";
     MoveUp [NOARG] "c-up" "Headline Move Up";
     MoveDown [NOARG] "c-down" "Headline Move Down";
-    Note [NOARG] "F9, kp*" "Insert Attached Note";
+    Note [NOARG] "F9, kp*" "Open/Create Attached Note";
     PreviousNote [NOARG] "c-q w" "Go to Previous Attached Note";
     NextNote [NOARG] "c-q z" "Go to Next Attached Note";
-    Back [NOARG] "a-left" "Go back to the previous link";
-    Forward [NOARG] "a-right" "Go forward again";
+    Back [NOARG] "a-left" "Go back in WikiWord history";
+    Forward [NOARG] "a-right" "Go forward in WikiWord history";
     FindForward [NOARG, TEXTARG, NULLEOW, BOXSTR] "F3" "Find forward";
     FindBackward [NOARG, TEXTARG, NULLEOW, BOXSTR] "F4" "Find backward";
     SearchReplace [NOARG] "c-q a" "Search Replace";
@@ -634,6 +634,7 @@ impl Keymap {
     }
 }
 
+const LINKS: Group = ("Links", &[OpenTarget, Back, Forward]);
 const ARGUMENTS: Group = ("Arguments", &[Arg, LastText, ClipText]);
 const OTL_CLIPBOARD: Group = ("OTL text ↔ session clipboard", &[Copy, Cut, Insert]);
 const DESKTOP_CLIPBOARD: Group = ("Session clipboard ↔ desktop clipboard", &[Export, Import]);
@@ -698,7 +699,8 @@ const OUTLINE: &[Group] = &[
             MoveDown,
         ],
     ),
-    ("Notes", &[Note, PreviousNote, NextNote, Back, Forward]),
+    ("Notes", &[Note, PreviousNote, NextNote]),
+    LINKS,
     ARGUMENTS,
     (
         "Searching",
@@ -723,7 +725,6 @@ const OUTLINE: &[Group] = &[
     (
         "File",
         &[
-            OpenTarget,
             Reverse,
             OpenOutline,
             Save,
@@ -779,22 +780,11 @@ const NOTE: &[Group] = &[
     ),
     OTL_CLIPBOARD,
     DESKTOP_CLIPBOARD,
+    ("Notes", &[CloseNote, PreviousNote, NextNote]),
+    LINKS,
     (
-        "Notes",
-        &[
-            CloseNote,
-            Exit,
-            OpenTarget,
-            Save,
-            Reverse,
-            OpenOutline,
-            Back,
-            Forward,
-            PreviousNote,
-            NextNote,
-            Tell,
-            Help,
-        ],
+        "Other commands",
+        &[Reverse, OpenOutline, Save, Exit, Tell, Help],
     ),
 ];
 

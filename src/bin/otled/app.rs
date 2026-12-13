@@ -3310,9 +3310,9 @@ mod tests {
     }
 
     #[test]
-    fn f1_separates_clipboard_transfers_from_text_edits_in_both_views() {
-        let (mut app, _scratch) = app("help-clipboards");
-        for view in ["f1", "esc f9 f1"] {
+    fn f1_groups_notes_links_and_clipboards_in_both_views() {
+        let (mut app, _scratch) = app("help-sections");
+        for (view, note_key) in [("f1", "F9, kp*"), ("esc f9 f1", "esc")] {
             keys(&mut app, view);
             let rows = draw(&mut app, 80, 130).rows;
             let section = |title: &str| {
@@ -3323,6 +3323,8 @@ mod tests {
                     .map(|row| row.trim_start().split_once("  ").unwrap().0)
                     .collect::<Vec<_>>()
             };
+            assert_eq!(section("Notes"), [note_key, "c-q w", "c-q z"]);
+            assert_eq!(section("Links"), ["F2", "a-left", "a-right"]);
             assert_eq!(section("Arguments"), ["kp-center, F10", "a-d", "a-y"]);
             assert_eq!(
                 section("OTL text ↔ session clipboard"),
