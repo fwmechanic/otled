@@ -92,15 +92,15 @@ impl Headline {
     }
 }
 
-/// What SKPlus says in a box over the window's corner; the editor then waits.
+/// A message or question that takes the next key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Notice {
     /// A command that cannot be done where the cursor is. The next key, whichever
     /// it is, takes the box away and does nothing else.
     Cannot(&'static str),
-    /// *Delete Headline* on a closed headline with headlines under it. Y deletes
-    /// them with it, N deletes nothing; no other key does anything.
-    DeleteHidden,
+    /// Deleting this headline would also discard an attached note, hidden
+    /// descendants, or both. Only Y confirms.
+    DeleteHeadline { note: bool, hidden: bool },
     /// *Search Replace* at a place it found, with *Ask Before Replace* on. Y
     /// replaces, N and `enter` do not, and the search goes on if more places
     /// were asked for; `esc` ends it. Two answers that SKPlus does not have: A
@@ -115,17 +115,21 @@ const NOT_FOUND: Notice = Notice::Cannot("Search string not found");
 const INTERRUPTED: Notice = Notice::Cannot("*** INTERRUPTED");
 
 impl Notice {
-    /// The words in SKPlus's box.
+    /// The words compared with the recorded SKPlus box, if any.
     pub fn text(self) -> &'static str {
         match self {
             Notice::Cannot(what) => what,
-            Notice::DeleteHidden => "Delete hidden headlines (Y/N)?",
+            Notice::DeleteHeadline {
+                note: true,
+                hidden: true,
+            } => "Delete headline, note and hidden headlines (Y/N)?",
+            Notice::DeleteHeadline { note: true, .. } => "Delete headline and attached note (Y/N)?",
+            Notice::DeleteHeadline { .. } => "Delete hidden headlines (Y/N)?",
             Notice::Replace => "Replace (Y/N)?",
         }
     }
 
-    /// The words otled shows: SKPlus's, but for a question that has more
-    /// answers here.
+    /// The status line includes the extra answers for Search Replace.
     pub fn said(self) -> &'static str {
         match self {
             Notice::Replace => "Replace (Y/N/A/Q)?",
@@ -135,7 +139,7 @@ impl Notice {
 
     /// Whether it waits for Y or N.
     pub fn is_question(self) -> bool {
-        matches!(self, Notice::DeleteHidden | Notice::Replace)
+        matches!(self, Notice::DeleteHeadline { .. } | Notice::Replace)
     }
 }
 
@@ -3326,13 +3330,16 @@ impl Editor {
             Reverse => self.reverse(),
             Insert if matches!(form, Form::NullArg | Form::TextArg) => self.insert_in_argument(),
             Insert => self.insert_clipboard(),
-            Cut => self.cut_selection(),
+            Cut | DeleteChar if form != Form::NoArg => self.delete_selection(command == Cut),
             Export if form == Form::NoArg => self.export_clipboard(),
             Export | Copy => self.copy_selection(command == Export),
             Import => Outcome::Import,
-            PreviousChar | NextChar if form != Form::NoArg => {
-                self.move_argument(command == NextChar);
-                Outcome::Done
+            PreviousChar | NextChar | PreviousWord | NextWord | StartOfLine | EndOfLine
+            | PreviousLine | NextLine | StartOfNote | EndOfNote | PreviousScreen | NextScreen
+            | StartOfWindow | EndOfWindow
+                if form != Form::NoArg =>
+            {
+                self.move_argument(command)
             }
             CloseNote => {
                 self.close_note();
@@ -4158,7 +4165,7 @@ impl Editor {
         let plain = !key.ctrl && !key.alt;
         match (notice, key.base) {
             (Notice::Cannot(_), _) => {}
-            (Notice::DeleteHidden | Notice::Replace, Base::Char(c)) if !plain => {
+            (Notice::DeleteHeadline { .. } | Notice::Replace, Base::Char(c)) if !plain => {
                 // `c-u` ends a *Search Replace* as `esc` does, and SKPlus says so.
                 if notice == Notice::Replace && c == 'u' && key.ctrl && !key.alt {
                     self.replacing = None;
@@ -4167,12 +4174,12 @@ impl Editor {
                     self.notice = Some(notice);
                 }
             }
-            (Notice::DeleteHidden, Base::Char('y' | 'Y')) => {
-                self.remove(self.cur, self.subtree_end(self.cur));
+            (Notice::DeleteHeadline { hidden, .. }, Base::Char('y' | 'Y')) => {
+                self.remove_headline(hidden);
                 self.keep_last_column_clear();
             }
             // Nothing is deleted. SKPlus shows its dot after a No all the same.
-            (Notice::DeleteHidden, Base::Char('n' | 'N') | Base::Esc) => {}
+            (Notice::DeleteHeadline { .. }, Base::Char('n' | 'N') | Base::Esc) => {}
             (Notice::Replace, Base::Esc | Base::Char('q' | 'Q')) => {
                 return replaced(self.replacing.take().map_or(0, |run| run.done));
             }
@@ -4211,7 +4218,7 @@ impl Editor {
                 self.keep_last_column_clear();
                 return outcome;
             }
-            (Notice::DeleteHidden | Notice::Replace, _) => self.notice = Some(notice),
+            (Notice::DeleteHeadline { .. } | Notice::Replace, _) => self.notice = Some(notice),
         }
         Outcome::Done
     }
@@ -4664,10 +4671,8 @@ impl Editor {
         self.col = self.text_col(i);
     }
 
-    /// *Insert Headline Current Level*. With the cursor at the end of the text or
-    /// beyond it: a new, empty headline below this one and below what is hidden
-    /// under it; what shows under this one is then under the new one. With the
-    /// cursor inside the text the headline is cut in two there: the part before
+    /// At or beyond the end, insert a sibling after the whole subtree,
+    /// whether the headline is open or closed. Inside the text, the part before
     /// the cursor becomes a headline of its own above, with nothing under it,
     /// and the part from the cursor on keeps the note and all that was under
     /// the headline. Either way the cursor goes to the start of the lower one.
@@ -4675,7 +4680,7 @@ impl Editor {
         let (cur, pos, row) = (self.cur, self.pos(), self.cursor_row());
         let h = &self.lines[cur];
         let lower = if pos >= h.text.len() {
-            let at = self.next_showing(cur).unwrap_or(self.lines.len());
+            let at = self.subtree_end(cur);
             // A headline made from one in the marked block is in the block,
             // if the block shows.
             let mut new = Headline::empty(h.level, h.no_indent);
@@ -4705,19 +4710,16 @@ impl Editor {
         // headline the cursor was on, or the part of it before the cursor.
         self.changed = true;
         self.land_on(lower);
-        self.one_row_down(row);
+        if lower > cur + 1 && self.lines[cur].open {
+            self.keep_last_row_clear();
+        } else {
+            self.one_row_down(row);
+        }
     }
 
-    /// *Insert Headline Deeper Level*: a new, empty headline right under this
-    /// one, a level deeper, wherever the cursor is in the text. All that was
-    /// under this headline goes a level deeper with it, under the new one, and
-    /// this headline is opened.
+    /// Insert a first child. Existing children remain its siblings.
     fn insert_headline_deeper(&mut self) {
         let (cur, row) = (self.cur, self.cursor_row());
-        let end = self.subtree_end(cur);
-        for h in &mut self.lines[cur + 1..end] {
-            h.level += 1;
-        }
         let h = &mut self.lines[cur];
         h.open = true;
         let mut new = Headline::empty(h.level + 1, h.no_indent);
@@ -4728,17 +4730,30 @@ impl Editor {
         self.one_row_down(row);
     }
 
-    /// *Delete Headline*. The headlines under an open one stay, each a level up.
-    /// Under a closed one they are out of sight, and SKPlus asks before it
-    /// deletes them with it; the cursor is at the start of the text by then.
+    /// Ask once about everything that would be lost besides the headline.
     fn delete_headline(&mut self) {
+        let h = &self.lines[self.cur];
+        let note = h.note.is_some();
+        let hidden = !h.open && self.has_children(self.cur);
+        if hidden {
+            self.col = self.text_col(self.cur);
+        }
+        if note || hidden {
+            self.notice = Some(Notice::DeleteHeadline { note, hidden });
+        } else {
+            self.remove_headline(false);
+        }
+    }
+
+    /// Delete a closed branch as a unit. Otherwise promote the children,
+    /// preserving any closed branches among them.
+    fn remove_headline(&mut self, hidden: bool) {
         let cur = self.cur;
-        self.col = self.text_col(cur);
-        if !self.lines[cur].open && self.has_children(cur) {
-            self.notice = Some(Notice::DeleteHidden);
+        let end = self.subtree_end(cur);
+        if hidden {
+            self.remove(cur, end);
             return;
         }
-        let end = self.subtree_end(cur);
         for h in &mut self.lines[cur + 1..end] {
             h.level -= 1;
         }
@@ -8486,6 +8501,143 @@ mod tests {
     }
 
     #[test]
+    fn arg_motion_uses_the_original_anchor_in_both_directions() {
+        fn line(ed: &Editor) -> &[u8] {
+            ed.note().map_or_else(|| ed.text(), |note| &note.lines()[0])
+        }
+        for view in ["", "f9"] {
+            let mut ed = Editor::new();
+            keys(&mut ed, view);
+            ed.paste("one two three").unwrap();
+            keys(&mut ed, "home c-f f10 end");
+            let selection = |ed: &Editor| {
+                let r = ed.argument_selection().unwrap();
+                r.start.at..r.end.at
+            };
+            assert_eq!(selection(&ed), 4..13);
+            keys(&mut ed, "c-a");
+            assert_eq!(selection(&ed), 4..8);
+            keys(&mut ed, "home");
+            assert_eq!(selection(&ed), 0..4);
+            keys(&mut ed, "c-f");
+            assert_eq!(ed.argument_form(), Form::NullArg);
+            assert_eq!(keys(&mut ed, "del"), [Outcome::NeedSelection]);
+            keys(&mut ed, "right end left");
+            assert_eq!(selection(&ed), 4..12);
+            assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("two thre".into())]);
+            keys(&mut ed, "end f10 home del");
+            assert_eq!(ed.argument_form(), Form::NoArg);
+            assert!(line(&ed).is_empty());
+            keys(&mut ed, "a-bksp");
+            assert_eq!(line(&ed), b"one two three");
+        }
+    }
+
+    #[test]
+    fn arg_end_delete_keeps_the_branch_and_the_clipboard() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:Parent f9 n esc a-enter text:kid c-pgup right right",
+        );
+        ed.set_changed(false);
+        ed.import_clipboard("keep").unwrap();
+        keys(&mut ed, "kp-center end");
+        assert_eq!(keys(&mut ed, "down"), [Outcome::BadArgument]);
+        assert_eq!(keys(&mut ed, "del"), [Outcome::Done]);
+        assert_eq!(shape(&ed), ["Pa[n]", ".kid"]);
+        assert_eq!(ed.cursor_place(), Place::text(0, 2));
+        assert_eq!(ed.text_clipboard, [b"keep"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["Parent[n]", ".kid"]);
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(shape(&ed), ["Pa[n]", ".kid"]);
+    }
+
+    #[test]
+    fn arg_moves_across_note_lines_and_deletes_the_stream_as_one_edit() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "f9");
+        ed.paste("abc\ndef\nghi").unwrap();
+        keys(&mut ed, "c-pgup right f10 down end");
+        assert_eq!(ed.note_selection(), [(0, 1..4), (1, 0..3)]);
+        keys(&mut ed, "c-pgdn");
+        assert_eq!(ed.note_selection(), [(0, 1..4), (1, 0..4), (2, 0..3)]);
+        keys(&mut ed, "up home right del");
+        assert_eq!(note_of(&ed).unwrap(), "aef\r\nghi");
+        assert_eq!(ed.note().unwrap().place(), (0, 1));
+        assert_eq!(ed.argument_form(), Form::NoArg);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "abc\r\ndef\r\nghi");
+        keys(&mut ed, "c-pgdn f10 c-pgup del");
+        assert!(ed.note().unwrap().bytes().is_none());
+        keys(&mut ed, "a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "abc\r\ndef\r\nghi");
+    }
+
+    #[test]
+    fn vertical_arg_motion_keeps_the_column_across_short_note_lines() {
+        for (motion, back) in [("down", "up"), ("pgdn", "pgup"), ("c-end", "c-home")] {
+            let mut ed = Editor::new();
+            ed.set_size(4, 40);
+            keys(&mut ed, "f9");
+            ed.paste("abc\n\nx\n\ndef").unwrap();
+            keys(&mut ed, "c-pgup right right f10");
+            keys(&mut ed, motion);
+            assert_eq!(ed.argument_form(), Form::StreamArg);
+            assert_eq!(ed.note().unwrap().line_and_col().1, 3);
+            keys(&mut ed, back);
+            assert_eq!(ed.argument_form(), Form::NullArg, "{motion} {back}");
+            assert_eq!(keys(&mut ed, "del"), [Outcome::NeedSelection]);
+            assert_eq!(note_of(&ed).unwrap(), "abc\r\n\r\nx\r\n\r\ndef");
+        }
+    }
+
+    #[test]
+    fn reviewed_insert_without_clipboard_text_leaves_the_note_alone() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "f9 text:abc f10 home");
+        let query = 1..3;
+        assert_eq!(ed.insert_reviewed("x?q", &[query]), Outcome::EmptyClipboard);
+        assert_eq!(ed.argument_form(), Form::BoxArg);
+        assert_eq!(note_of(&ed).unwrap(), "abc");
+    }
+
+    #[test]
+    fn arg_end_reaches_the_end_of_an_imported_note_line() {
+        let mut ed = Editor::new();
+        let long = vec![b'x'; MAX_LINE_CHARS + 8];
+        ed.lines[0].note = Some(long.clone());
+        keys(&mut ed, "f9 f10 end esc f10 left del");
+        assert_eq!(ed.note().unwrap().place(), (0, long.len() - 1));
+        assert_eq!(ed.note().unwrap().lines()[0], long[1..]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.note().unwrap().lines()[0], long);
+    }
+
+    #[test]
+    fn selection_delete_refuses_read_only_and_an_overlong_join_without_losing_the_range() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abc");
+        ed.lines[0].note = Some([vec![b'x'; MAX_LINE_CHARS], b"\r\ny".to_vec()].concat());
+        keys(&mut ed, "f9 end f10 right");
+        let before = ed.to_otl();
+        assert_eq!(keys(&mut ed, "del"), [Outcome::NoteLineFull]);
+        assert_eq!(ed.argument_form(), Form::StreamArg);
+        assert_eq!(ed.to_otl(), before);
+        let mut viewer = Editor::open(Some(&before), true).unwrap();
+        for view in ["", "f9"] {
+            keys(&mut viewer, view);
+            keys(&mut viewer, "home f10 end");
+            assert_eq!(keys(&mut viewer, "del"), [Outcome::ReadOnly]);
+            assert_eq!(viewer.argument_form(), Form::BoxArg);
+            keys(&mut viewer, "esc");
+            assert!(!viewer.changed());
+        }
+    }
+
+    #[test]
     fn cutting_and_exchanging_text_is_atomic() {
         let mut ed = Editor::new();
         keys(&mut ed, "text:abc home f10 right right");
@@ -9136,6 +9288,9 @@ mod tests {
         }
     }
 
+    // Inserting a sibling skips the open branch, including its visible children.
+    const AFTER_SUBTREE: &[&str] = &["file", "line and level", "rows", "bar", "cursor"];
+
     // SKPlus appended a dated headline. otled leaves the outline and cursor alone.
     const NO_DATE_HEADLINE: &[&str] = &[
         "key",
@@ -9153,6 +9308,16 @@ mod tests {
     /// kept as the record of what SKPlus does; `at_the_limit` and
     /// `the_window_comes_back` say what otled does instead.
     const DIFFERENT_ON_PURPOSE: &[(&str, &[&str])] = &[
+        ("enter-at-end", AFTER_SUBTREE),
+        ("enter-at-end-type", AFTER_SUBTREE),
+        ("enter-keypad", AFTER_SUBTREE),
+        ("enter-past-end", AFTER_SUBTREE),
+        ("enter-twice", AFTER_SUBTREE),
+        ("enter-wordstar", AFTER_SUBTREE),
+        // The new child is a sibling of all existing children.
+        ("deeper-at-end", &["file", "rows"]),
+        ("deeper-closed", &["file", "rows"]),
+        ("deeper-mid", &["file", "rows"]),
         // Retired outline insert commands. Each unassigned key is reported
         // once. The note's Tab command still accepts Ctrl+I.
         ("date-at-end", NO_DATE_HEADLINE),
@@ -9464,6 +9629,114 @@ mod tests {
             ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "C"]
         );
         ed
+    }
+
+    #[test]
+    fn enter_keeps_the_note_and_branch_together() {
+        for (position, expected, cursor) in [
+            ("home", vec!["", "Parent[n]", ".kid", "..leaf", "Next"], 1),
+            (
+                "home right right",
+                vec!["Pa", "rent[n]", ".kid", "..leaf", "Next"],
+                1,
+            ),
+            ("end", vec!["Parent[n]", ".kid", "..leaf", "", "Next"], 3),
+            (
+                "end right",
+                vec!["Parent[n]", ".kid", "..leaf", "", "Next"],
+                3,
+            ),
+        ] {
+            let mut ed = Editor::new();
+            keys(
+                &mut ed,
+                "text:Parent f9 n esc enter text:Next up a-enter text:kid a-enter text:leaf c-pgup",
+            );
+            ed.set_size(3, 30);
+            keys(&mut ed, position);
+            let before = shape(&ed);
+            keys(&mut ed, "enter");
+            assert_eq!(shape(&ed), expected, "{position}");
+            assert_eq!(ed.cursor_place(), Place::text(cursor, 0));
+            assert_eq!(sound(&ed), Ok(()));
+            assert_eq!(shape(&Editor::from_otl(&ed.to_otl()).unwrap()), expected);
+            keys(&mut ed, "a-bksp");
+            assert_eq!(shape(&ed), before);
+            keys(&mut ed, "as-bksp");
+            assert_eq!(shape(&ed), expected);
+        }
+    }
+
+    #[test]
+    fn a_sibling_follows_the_branch_and_a_first_child_preserves_the_others() {
+        for (close, row) in [("", 5), ("c-kp-", 2)] {
+            let mut ed = to_hoist();
+            keys(&mut ed, "c-pgup down down down f9 n esc a-[");
+            keys(&mut ed, close);
+            keys(&mut ed, "end enter text:S");
+            assert_eq!(ed.line_and_level(), Some((row, 1)));
+            assert_eq!(shape(&ed)[4..9], [".b1", ".b2", "..deep", "S", "C"]);
+            assert_eq!(sound(&ed), Ok(()));
+            keys(&mut ed, "a-bksp a-bksp home");
+            keys(&mut ed, close);
+            keys(&mut ed, "a-enter");
+            assert_eq!(ed.cursor_place(), Place::text(1, 0));
+            assert_eq!(shape(&ed)[3..], ["B[n]", ".", ".b1", ".b2", "..deep", "C"]);
+            keys(&mut ed, "a-bksp");
+            assert_eq!(shape(&ed)[4..], [".b1", ".b2", "..deep", "C"]);
+            assert_eq!(sound(&ed), Ok(()));
+        }
+    }
+
+    #[test]
+    fn deleting_a_split_tail_requires_consent_and_preserves_the_visible_children() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:Parent f9 n esc a-enter text:kid a-enter text:leaf c-pgup home right right enter",
+        );
+        let split = shape(&ed);
+        ed.set_changed(false);
+        for cancel in ["n", "esc"] {
+            keys(&mut ed, "c-y enter c-y a-y x");
+            assert_eq!(
+                ed.notice(),
+                Some(Notice::DeleteHeadline {
+                    note: true,
+                    hidden: false
+                })
+            );
+            keys(&mut ed, cancel);
+            assert_eq!(ed.notice(), None);
+            assert_eq!(shape(&ed), split);
+            assert!(!ed.changed());
+        }
+        keys(&mut ed, "c-y y");
+        assert_eq!(shape(&ed), ["Pa", "kid", ".leaf"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), split);
+        assert!(!ed.changed());
+        // The restored note still has its own undo history.
+        keys(&mut ed, "f9 a-bksp");
+        assert!(ed.note().unwrap().bytes().is_none());
+    }
+
+    #[test]
+    fn deleting_a_noted_leaf_waits_for_consent_even_if_it_is_the_last_headline() {
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        keys(&mut ed, "f9 n esc text:@wed");
+        ed.set_changed(false);
+        keys(&mut ed, "c-y esc");
+        assert_eq!(shape(&ed), ["@wed[n]"]);
+        assert!(!ed.changed());
+        keys(&mut ed, "c-y");
+        assert!(ed.notice().unwrap().is_question());
+        assert_eq!(shape(&ed), ["@wed[n]"]);
+        keys(&mut ed, "y");
+        assert_eq!(shape(&ed), [""]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["@wed[n]"]);
     }
 
     /// The cursor keeps its column on the screen from headline to headline,

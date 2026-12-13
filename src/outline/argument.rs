@@ -29,7 +29,7 @@ pub(super) struct Argument {
 }
 
 enum Replacement<'a> {
-    Cut,
+    Delete,
     Clipboard,
     Reviewed(&'a [Vec<u8>]),
     LongUrl(Vec<u8>),
@@ -56,7 +56,9 @@ impl Editor {
             (OpenTarget | OpenOutline, Form::StreamArg) => Outcome::MultilineArgument,
             (Reverse, Form::StreamArg) => Outcome::MultilineReverse,
             (LastText, Form::StreamArg) => Outcome::MultilineField,
-            (Copy | Cut | Export, Form::NullArg | Form::TextArg) => Outcome::NeedSelection,
+            (Copy | Cut | Export | DeleteChar, Form::NullArg | Form::TextArg) => {
+                Outcome::NeedSelection
+            }
             _ => Outcome::BadArgument,
         }
     }
@@ -170,8 +172,19 @@ impl Editor {
         Self::export(&self.text_clipboard)
     }
 
-    pub(super) fn cut_selection(&mut self) -> Outcome {
-        self.replace_selection(Replacement::Cut)
+    pub(super) fn delete_selection(&mut self, cut: bool) -> Outcome {
+        let Some(range) = self.argument_selection() else {
+            return Outcome::NeedSelection;
+        };
+        let removed = cut.then(|| self.selected_text(range));
+        let outcome = self.replace_selection(Replacement::Delete);
+        if outcome == Outcome::Done {
+            if let Some(removed) = removed {
+                self.text_clipboard = removed;
+                return Outcome::CutText;
+            }
+        }
+        outcome
     }
 
     pub(super) fn begin_argument(&mut self, recall: bool) -> Outcome {
@@ -381,30 +394,23 @@ impl Editor {
         Some(at)
     }
 
-    pub(super) fn move_argument(&mut self, right: bool) {
+    /// Keep the anchor fixed. Only character motion differs from ordinary
+    /// motion: stop at actual text and cross line breaks inside a note.
+    pub(super) fn move_argument(&mut self, command: Command) -> Outcome {
         let Some(at) = self.argument_place() else {
-            return;
+            return Outcome::Done;
         };
-        if let Some((note, row)) = self.note.as_mut().zip(at.note) {
-            let lines = note.lines();
-            let col = at.at;
-            let (row, col) = match right {
-                true if col < lines[row].len() => (row, col + 1),
-                true if row + 1 < lines.len() => (row + 1, 0),
-                false if col > 0 => (row, col - 1),
-                false if row > 0 => (row - 1, lines[row - 1].len()),
-                _ => (row, col),
-            };
-            note.go_to(row, col);
-        } else {
-            let pos = if right {
-                (at.at + 1).min(self.text().len())
-            } else {
-                at.at.saturating_sub(1)
-            };
-            self.set_pos(pos);
-            self.keep_last_column_clear();
+        if let Some(note) = self.note.as_mut() {
+            note.move_selection(command);
+            return Outcome::Done;
         }
+        match command {
+            Command::PreviousChar => self.set_pos(at.at.saturating_sub(1)),
+            Command::NextChar => self.set_pos((at.at + 1).min(self.text().len())),
+            _ => return self.run(command),
+        }
+        self.keep_last_column_clear();
+        Outcome::Done
     }
 
     fn selected_text(&self, range: Range<Place>) -> Vec<Vec<u8>> {
@@ -579,23 +585,17 @@ impl Editor {
 
     fn replace_selection(&mut self, replacement: Replacement<'_>) -> Outcome {
         let selection = self.argument_selection();
-        let removed = if matches!(replacement, Replacement::Cut) {
-            let Some(range) = selection.clone() else {
-                return Outcome::NeedSelection;
-            };
-            Some(self.selected_text(range))
-        } else {
-            None
-        };
         if self.read_only {
             return Outcome::ReadOnly;
         }
-        if self.current().is_none() || (removed.is_none() && self.text_clipboard.is_empty()) {
+        if self.current().is_none()
+            || (!matches!(replacement, Replacement::Delete) && self.text_clipboard.is_empty())
+        {
             return Outcome::EmptyClipboard;
         }
         let empty = [Vec::new()];
         let pasted = match &replacement {
-            Replacement::Cut => &empty[..],
+            Replacement::Delete => &empty[..],
             Replacement::Clipboard => &self.text_clipboard,
             Replacement::Reviewed(lines) => *lines,
             Replacement::LongUrl(line) => std::slice::from_ref(line),
@@ -618,9 +618,8 @@ impl Editor {
                 self.changed = true;
             }
             self.finish_argument();
-            if let Some(removed) = removed {
-                self.text_clipboard = removed;
-                return Outcome::CutText;
+            if matches!(replacement, Replacement::Delete) {
+                return Outcome::Done;
             }
             return if result == Step::BeyondSkplus {
                 Outcome::NoteBeyondSkplus
@@ -648,9 +647,8 @@ impl Editor {
         // A cut or replacement edited the date itself. Its old positions
         // are invalid, and the replacement is a single undo step.
         self.argument = None;
-        if let Some(removed) = removed {
-            self.text_clipboard = removed;
-            Outcome::CutText
+        if matches!(replacement, Replacement::Delete) {
+            Outcome::Done
         } else {
             Outcome::PastedText
         }

@@ -135,3 +135,18 @@ the current editor and its history available.
 
 link:editor.adoc[Editor guide] ·
 link:../src/bin/otled/app.rs[Switching and regression tests]
+
+== December 13, 2026 | Keep notes and children together when inserting headlines
+
+In Sidekick Plus, pressing Enter at the end of an expanded headline
+transfers its children to the new sibling. Collapsing it first changes
+the result. In otled, Enter at the end places the sibling after the
+whole branch. Alt+Enter adds a first child without reparenting the others.
+
+Splitting within the text still leaves the note and children with the
+lower half. Deleting that half could silently discard the note, so Ctrl+Y
+now asks first. To remove just the text, select it with Arg and cursor
+movement, then press Delete. Both clipboards keep their contents.
+
+link:editor.adoc[Editor guide] ·
+link:../about_skplus/otled_differences.md[Recorded differences]

@@ -436,6 +436,17 @@ the window shows the outline's own headlines, not copies.
 
 ## The outline's shape
 
+- At or beyond the end of a headline, `enter` inserts a sibling after
+  the entire branch. SKPlus puts it before the visible children, which
+  then belong to the new headline (`enter-at-end`, `enter-at-end-type`,
+  `enter-keypad`, `enter-past-end`, `enter-twice`, `enter-wordstar`).
+- `a-enter` inserts a new first child. In SKPlus the previous children
+  go a level deeper under the new one (`deeper-at-end`, `deeper-closed`,
+  `deeper-mid`). In otled they remain children of the original headline.
+- `c-y` in the outline asks before deleting a headline with an attached
+  note. If the headline also has hidden descendants, one question names
+  both consequences. Answering Y on an open headline still promotes
+  its children. Canceling leaves any date word unexpanded.
 - At "Delete hidden headlines (Y/N)?" `esc` is a No, as at otled's own
   questions. SKPlus takes only Y or N there
   (`delete-headline-closed-other-key`).
@@ -627,6 +638,11 @@ match through the end of the outline. The Search Options menu has six rows.
   character.
 
 ## The clipboards
+
+After Arg, character and word movement, Home and End select text.
+In a note, moving by line, page, window or to either end of the note
+also extends the selection. `del` removes it without changing either
+clipboard. A selection cannot cross a headline boundary.
 
 In otled, `kp+` or `as-c` copies an Arg selection to the session clipboard
 and `kp-` or `as-x` cuts it there. Without Arg, `kp+` and `kp-` open and
@@ -1193,9 +1209,6 @@ Looks like a mistake:
 
 Not what one expects:
 
-- A new headline takes over the headlines under the cursor's: after `enter`
-  at the end of an open headline they are under the new one, and after
-  `a-enter` they are a level deeper under it (`enter-at-end`, `deeper-at-end`).
 - *Promote* and *Demote* move the one headline and not the headlines showing
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it

@@ -64,10 +64,10 @@ macro_rules! commands {
 commands! {
     PreviousHeadline [NOARG] "up" "Go to Previous Headline";
     NextHeadline [NOARG] "down" "Go to Next Headline";
-    PreviousScreen [NOARG] "pgup" "Go to Previous Screen";
-    NextScreen [NOARG] "pgdn" "Go to Next Screen";
-    StartOfWindow [NOARG] "c-home" "Go to Start of Window";
-    EndOfWindow [NOARG] "c-end" "Go to End of Window";
+    PreviousScreen [NOARG, NULLARG, BOXARG, STREAMARG] "pgup" "Go to Previous Screen";
+    NextScreen [NOARG, NULLARG, BOXARG, STREAMARG] "pgdn" "Go to Next Screen";
+    StartOfWindow [NOARG, NULLARG, BOXARG, STREAMARG] "c-home" "Go to Start of Window";
+    EndOfWindow [NOARG, NULLARG, BOXARG, STREAMARG] "c-end" "Go to End of Window";
     StartOfFile [NOARG] "c-pgup" "Go to Start of File";
     EndOfFile [NOARG] "c-pgdn" "Go to End of File";
     PreviousPosition [NOARG] "c-q p" "Go to Previous Position";
@@ -77,15 +77,15 @@ commands! {
     ScrollDown [NOARG] "c-z" "Scroll Down";
     PreviousChar [NOARG, NULLARG, BOXARG, STREAMARG] "left" "Go to Previous Character";
     NextChar [NOARG, NULLARG, BOXARG, STREAMARG] "right" "Go to Next Character";
-    PreviousWord [NOARG] "c-a" "Go to Previous Word";
-    NextWord [NOARG] "c-f" "Go to Next Word";
-    StartOfLine [NOARG] "home" "Go to Start of Line";
-    EndOfLine [NOARG] "end" "Go to End of Line";
+    PreviousWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-a" "Go to Previous Word";
+    NextWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-f" "Go to Next Word";
+    StartOfLine [NOARG, NULLARG, BOXARG, STREAMARG] "home" "Go to Start of Line";
+    EndOfLine [NOARG, NULLARG, BOXARG, STREAMARG] "end" "Go to End of Line";
     Date [NOARG] "c-d" "Insert Time & Date at Cursor";
     InsertHeadline [NOARG] "enter" "Split Headline at Cursor";
     InsertHeadlineDeeper [NOARG] "a-enter" "Insert Empty Child Headline";
     DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
-    DeleteChar [NOARG] "del" "Delete Character";
+    DeleteChar [NOARG, BOXARG, STREAMARG] "del" "Delete character or selection";
     DeleteWord [NOARG] "c-t" "Delete Word";
     DeleteRest [NOARG] "c-q y" "Delete rest of line";
     DeleteHeadline [NOARG] "c-y" "Delete Headline";
@@ -140,10 +140,10 @@ commands! {
     Abandon [NOARG] "c-k q" "Leave without saving";
     Tell [NOARG] "a-t" "Tell what a key does";
     Help [NOARG] "F1" "This list of keys";
-    PreviousLine [NOARG] "up" "Go to Previous Line";
-    NextLine [NOARG] "down" "Go to Next Line";
-    StartOfNote [NOARG] "c-pgup" "Go to Start of Note";
-    EndOfNote [NOARG] "c-pgdn" "Go to End of Note";
+    PreviousLine [NOARG, NULLARG, BOXARG, STREAMARG] "up" "Go to Previous Line";
+    NextLine [NOARG, NULLARG, BOXARG, STREAMARG] "down" "Go to Next Line";
+    StartOfNote [NOARG, NULLARG, BOXARG, STREAMARG] "c-pgup" "Go to Start of Note";
+    EndOfNote [NOARG, NULLARG, BOXARG, STREAMARG] "c-pgdn" "Go to End of Note";
     NewLine [NOARG] "enter" "New Line";
     Tab [NOARG] "tab, c-i" "Tab, to under the line above";
     DeleteLine [NOARG] "c-y" "Delete Line";
@@ -154,6 +154,15 @@ use Command::*;
 
 impl Command {
     pub fn forms(self, view: View) -> Vec<Form> {
+        // Only a note can extend a selection onto another line.
+        if view == View::Outline
+            && matches!(
+                self,
+                PreviousScreen | NextScreen | StartOfWindow | EndOfWindow
+            )
+        {
+            return vec![Form::NoArg];
+        }
         self.arguments()
             .iter()
             .map(|&(form, _)| form)
@@ -374,6 +383,8 @@ impl Map {
                 .collect::<Vec<_>>()
                 .join(", ");
             let description = match (row.command, row.forms.as_slice()) {
+                (DeleteChar, [Form::NoArg]) => "Delete Character",
+                (DeleteChar, forms) if !forms.contains(&Form::NoArg) => "Delete selection",
                 (Reverse, [Form::NoArg]) => "Swap adjacent characters",
                 (Reverse, [Form::BoxArg]) => "Reverse selected text",
                 (Save, [Form::NullArg3]) => "Save whole outline",
@@ -418,7 +429,7 @@ impl Input {
             _ if form != Form::NoArg => DatePolicy::Keep,
             Self::Run(
                 Arg | LastText | ClipText | OpenTarget | OpenOutline | Reverse | Insert | Export
-                | Import | Undo | Redo | ExitHint | Tell,
+                | Import | Undo | Redo | ExitHint | Tell | DeleteHeadline,
             ) => DatePolicy::Keep,
             Self::Type(_)
             | Self::Run(PreviousChar | NextChar | DeleteChar | DeletePreviousChar) => {
@@ -611,12 +622,12 @@ impl Keymap {
                 return Input::Ignore;
             }
         }
-        // The keypad copy and cut shortcuts ask for a selection after
-        // empty Arg. Other printable keys can still start literals.
+        // Editing a literal takes precedence over selection commands, but
+        // with an empty Arg these keys need a selection.
         if form == Form::NullArg
             && plain
-            && matches!(key.base, Base::Keypad('+' | '-'))
-            && matches!(result, Input::Invalid(Copy | Cut))
+            && matches!(key.base, Base::Keypad('+' | '-') | Base::Delete)
+            && matches!(result, Input::Invalid(Copy | Cut | DeleteChar))
         {
             return result;
         }

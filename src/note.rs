@@ -316,6 +316,28 @@ impl Note {
 
     // ---- keys ----
 
+    /// Left and Right can select a line break. Vertical movements keep the
+    /// cursor column on short lines. Only the selection endpoint is clamped
+    /// to the line's text, by `place`.
+    pub(crate) fn move_selection(&mut self, command: Command) {
+        let (row, col) = self.place();
+        match command {
+            Command::NextChar if col == self.lines[row].len() && row + 1 < self.lines.len() => {
+                self.go_to(row + 1, 0);
+            }
+            Command::PreviousChar if col == 0 && row > 0 => {
+                self.go_to(row - 1, self.lines[row - 1].len());
+            }
+            Command::NextChar => self.go_to(row, (col + 1).min(self.lines[row].len())),
+            Command::PreviousChar => self.go_to(row, col.saturating_sub(1)),
+            _ => {
+                self.edited = false;
+                self.run(command);
+                self.follow();
+            }
+        }
+    }
+
     /// Execute an already resolved edit. Shared commands stay in Editor.
     pub(crate) fn edit(&mut self, input: Input, read_only: bool) -> Step {
         use Command::*;
@@ -745,14 +767,21 @@ impl Note {
         let (first, start) = range.start;
         let (last, end) = range.end;
         let tail = self.lines[last].len().saturating_sub(end);
+        // Deleting within a long imported line can only shorten it.
+        // Joining two lines still has to respect the normal limit.
+        let limit = if first == last && start < end && matches!(pasted, [part] if part.is_empty()) {
+            MAX_LINE_CHARS.max(self.lines[first].len())
+        } else {
+            MAX_LINE_CHARS
+        };
         if pasted.iter().enumerate().any(|(i, part)| {
             let prefix = if i == 0 { start } else { 0 };
             let suffix = if i + 1 == pasted.len() { tail } else { 0 };
-            prefix + part.len() + suffix > MAX_LINE_CHARS
+            prefix + part.len() + suffix > limit
         }) {
             return Step::LineFull;
         }
-        self.change(|note| {
+        self.change_with_limit(limit, |note| {
             let mut lines = pasted.to_vec();
             let mut head = note.lines[first][..start.min(note.lines[first].len())].to_vec();
             head.resize(start, b' ');

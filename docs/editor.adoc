@@ -46,6 +46,16 @@ and make, cut, join, delete, promote, demote or move headlines.
 |Close all levels |`c-kp-` |`ca--`
 |===
 
+* At the start of a nonempty headline, `enter` inserts a blank sibling
+  above it. Inside the text, `enter` splits at the cursor. The lower
+  headline keeps the note and all children. At or beyond the end,
+  `enter` inserts a blank sibling after the entire branch, open or closed.
+* `a-enter` opens the headline and inserts a blank first child. Existing
+  children keep their parent and follow the new child.
+* `c-y` deletes the headline. Its children move up one level if the
+  headline is open. If it is closed, deleting it also deletes its hidden
+  descendants. When a note or hidden descendants would be lost, otled
+  asks once. Press `y` to confirm or `n` or `esc` to cancel.
 * `f9` or `kp*` opens the current headline's note or starts a new one.
   `esc` closes it. Closing a new note while it is still empty leaves
   the headline unchanged.
@@ -54,8 +64,18 @@ and make, cut, join, delete, promote, demote or move headlines.
 == Text arguments and selection
 
 * Keypad center (`kp-center`, keypad 5 with Num Lock off) or `f10` starts
-  Arg. Type an argument on the status line, or use `left` and `right` to
-  select text in the document. A selection can cross lines in an open note.
+  Arg. Type an argument on the status line or move the cursor to select
+  text. The selection extends from where you started Arg to the cursor.
+* Use `left` and `right` for characters, `c-a` and `c-f` for words,
+  or `home` and `end` for the start and end of the line. A headline
+  selection stays within that headline.
+* In a note you can also select across lines with `up` and `down`,
+  by page with `pgup` and `pgdn`, to the top or bottom of the window
+  with `c-home` and `c-end`, or to either end of the note with
+  `c-pgup` and `c-pgdn`.
+* `del` deletes the selection in one undo step and leaves both clipboards
+  alone. For example, Arg then `end del` deletes through the end of the line.
+  The direct shortcut `c-q y` still deletes the rest of the line.
 * Edit a typed argument with `left`, `right`, `home`, `end`, `bksp` and `del`.
   Use `f3` or `f4` to find it, `f2` to follow a reference,
   `c-o` to switch outlines, or `esc` to cancel.
@@ -84,8 +104,8 @@ With Num Lock on, the key types `5`.
 
 == OTL text and the session clipboard
 
-The session clipboard belongs to otled. Press Arg and use `left` or
-`right` to select text in a headline or note.
+The session clipboard belongs to otled. Press Arg and move the cursor
+to select text in a headline or note.
 
 [cols="1,3",options="header"]
 |===

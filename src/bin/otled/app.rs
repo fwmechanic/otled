@@ -8,8 +8,8 @@ use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
-    cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Outcome, Pasted, Portion,
-    Prompt, Wiki, MARK_CLOSED, MARK_NOTE,
+    cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Notice, Outcome, Pasted,
+    Portion, Prompt, Wiki, MARK_CLOSED, MARK_NOTE,
 };
 use otl::search::{self, Direction};
 use otl::tag::{self, Clock, Filter};
@@ -2441,7 +2441,25 @@ impl App {
                 (OPTIONS_KEYS.to_string(), false)
             }
             (None, Some(asking), _, _) => (self.question(asking), false),
-            (None, None, Some(notice), _) => (notice.said().to_string(), !notice.is_question()),
+            (None, None, Some(notice), _) => {
+                let mut text = notice.said();
+                if let Notice::DeleteHeadline { note, hidden } = notice {
+                    // A destructive question must fit even at 20 columns.
+                    // Give it the entire row if the rules and dot won't fit.
+                    let extra = if state.is_empty() { 5 } else { 8 + len(state) };
+                    if len(text) + extra > width {
+                        text = match (note, hidden) {
+                            (true, true) => "Del branch+note? Y/N",
+                            (true, false) => "Del line+note? Y/N",
+                            _ => "Del branch? Y/N",
+                        };
+                        if len(text) + extra > width {
+                            return (Line::from(text), Some(len(text)));
+                        }
+                    }
+                }
+                (text.to_string(), !notice.is_question())
+            }
             (None, None, None, Some(key)) => (key.to_string(), false),
             (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
                 let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
@@ -2480,7 +2498,7 @@ impl App {
                         "Arg x3: {} saves the outline",
                         self.binding(EditorCommand::Save, Form::NullArg3)
                     ),
-                    _ => "Arg: select or type".to_owned(),
+                    _ => "Arg: type or move to select".to_owned(),
                 };
                 (text, false)
             }
@@ -3049,6 +3067,9 @@ mod tests {
             ("c-x", "c-x  unassigned"),
             ("c-i", "c-i  unassigned"),
             ("c-q u", "c-q u  unassigned"),
+            ("home", "home  StartOfLine (NOARG+NULLARG+BOXARG)"),
+            ("end", "end  EndOfLine (NOARG+NULLARG+BOXARG)"),
+            ("del", "del  DeleteChar (NOARG+BOXARG)"),
             ("c-s", "c-s  Reverse (NOARG+BOXARG)"),
             ("a-t", "a-t  Tell (NOARG)"),
             ("x", "x  type 'x' (NOARG)"),
@@ -3076,6 +3097,8 @@ mod tests {
         assert_eq!(app.message, "c-x  unassigned");
         keys(&mut app, "a-t c-i");
         assert_eq!(app.message, "c-i  Tab (NOARG)");
+        keys(&mut app, "a-t del");
+        assert_eq!(app.message, "del  DeleteChar (NOARG+BOXARG+STREAMARG)");
         keys(&mut app, "a-t c-k d");
         assert_eq!(app.message, "c-k d  unassigned");
         keys(&mut app, "b a-bksp");
@@ -3608,10 +3631,10 @@ mod tests {
     #[test]
     fn headlines_are_made_moved_and_joined() {
         let (mut app, _scratch) = app("shape");
-        // A new headline below the first, typed into, then put under it.
+        // A new first child alongside B mid.
         keys(&mut app, "end a-enter n e w");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
-        assert_eq!(rows[1..4], ["   A top", "     new", "       B mid"]);
+        assert_eq!(rows[1..4], ["   A top", "     new", "     B mid"]);
         assert_eq!(cursor, (8, 2));
         assert!(rows[0].starts_with("═ T.OTL ═ ● ═══"), "{}", rows[0]);
         // enter in the middle of a text cuts the headline in two; bksp at the
@@ -3621,9 +3644,9 @@ mod tests {
         assert_eq!(rows[1..4], ["   A top", "     ne", "     w"]);
         keys(&mut app, "bksp");
         let Drawn { rows, cursor, .. } = draw(&mut app, 40, 8);
-        assert_eq!(rows[1..4], ["   A top", "     new", "       B mid"]);
+        assert_eq!(rows[1..4], ["   A top", "     new", "     B mid"]);
         assert_eq!(cursor, (7, 2));
-        // Without it, B mid is right under A top again. It goes below B2 mid
+        // After deleting the new child, move B mid below B2 mid
         // leaf with all that is under it; s-tab then takes B2 mid leaf a level
         // up, and B mid is under it.
         keys(&mut app, "c-y c-down up s-tab");
@@ -3671,6 +3694,33 @@ mod tests {
         let Drawn { rows, .. } = draw(&mut app, 80, 8);
         assert_eq!(rows[1..3], ["   A top", "     B2 mid leaf"]);
         assert_eq!(app.ed.headlines().len(), 4);
+    }
+
+    #[test]
+    fn deleting_a_noted_headline_asks_once_and_names_what_will_be_lost() {
+        let (mut app, _scratch) = app("delete-note");
+        keys(&mut app, "down f9 x esc c-y");
+        assert!(draw(&mut app, 80, 8).rows[0].contains("Delete headline and attached note (Y/N)?"));
+        for width in [20, 30, 40] {
+            assert!(draw(&mut app, width, 8).rows[0].contains("Del line+note? Y/N"));
+        }
+        let before = app.ed.to_otl();
+        app.paste("yes");
+        keys(&mut app, "c-y enter n");
+        assert_eq!(app.ed.to_otl(), before);
+        assert!(app.ed.notice().is_none());
+        keys(&mut app, "c-kp- c-y");
+        assert!(draw(&mut app, 80, 8).rows[0]
+            .contains("Delete headline, note and hidden headlines (Y/N)?"));
+        for width in [20, 30, 40] {
+            assert!(draw(&mut app, width, 8).rows[0].contains("Del branch+note? Y/N"));
+        }
+        keys(&mut app, "y");
+        assert!(app.ed.notice().is_none());
+        assert_eq!(app.ed.headlines().len(), 4);
+        keys(&mut app, "a-bksp");
+        assert_eq!(app.ed.headlines().len(), 7);
+        assert_eq!(app.ed.headlines()[1].note.as_deref(), Some(&b"x"[..]));
     }
 
     #[test]
@@ -4024,7 +4074,7 @@ mod tests {
             app.message,
             "Pasted: the headline, and 1 line into its note"
         );
-        assert_eq!(app.ed.headlines()[1].text, b"Title");
+        assert_eq!(app.ed.current().unwrap().text, b"Title");
         // A line too long for the headline.
         app.paste(&"word ".repeat(60));
         assert_eq!(
@@ -4033,7 +4083,7 @@ mod tests {
         );
         assert!(!app.refused);
         // What cannot go in.
-        let note = app.ed.headlines()[1].note.clone();
+        let note = app.ed.current().unwrap().note.clone();
         for (text, said) in [
             ("a€", "Not pasted: an .OTL file cannot hold the character €"),
             (
@@ -4053,8 +4103,8 @@ mod tests {
             assert_eq!(app.message, said);
             assert!(app.refused);
         }
-        assert_eq!(app.ed.headlines()[1].text, b"Title");
-        assert_eq!(app.ed.headlines()[1].note, note);
+        assert_eq!(app.ed.current().unwrap().text, b"Title");
+        assert_eq!(app.ed.current().unwrap().note, note);
         // Beyond what SKPlus's Notepad holds, it says so with the rest.
         app.paste(&"words and words\n".repeat(500));
         assert_eq!(
