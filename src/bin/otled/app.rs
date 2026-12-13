@@ -1571,8 +1571,8 @@ impl App {
             Outcome::NoOutlineName => self.refuse("Type an outline filename or press Esc"),
             Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
-            Outcome::NothingToUndo => self.refuse("No change to take back"),
-            Outcome::NothingToRedo => self.refuse("Nothing to put back"),
+            Outcome::NothingToUndo => self.refuse("Nothing to undo"),
+            Outcome::NothingToRedo => self.refuse("Nothing to redo"),
             Outcome::NothingToHoist => self.refuse("Nothing is outside this headline"),
             Outcome::NotHoisted => self.refuse("No headline is hoisted"),
             Outcome::NoBlock => self.refuse("No block shows"),
@@ -6220,19 +6220,19 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_says_when_it_has_nothing() {
+    fn undo_and_redo_report_empty_history_in_headlines_and_notes() {
         let (mut app, _scratch) = app("note-undo");
         keys(&mut app, "a-bksp");
-        assert_eq!(app.message, "No change to take back");
+        assert_eq!(app.message, "Nothing to undo");
         assert!(app.refused && !app.ed.changed());
         keys(&mut app, "as-bksp");
-        assert_eq!(app.message, "Nothing to put back");
+        assert_eq!(app.message, "Nothing to redo");
         assert!(app.refused && !app.ed.changed());
         // SKPlus's own key for it is no command.
         keys(&mut app, "c-q l");
         assert_eq!(app.message, "l is not a command in this version");
         keys(&mut app, "f9 a-bksp");
-        assert_eq!(app.message, "No change to take back");
+        assert_eq!(app.message, "Nothing to undo");
         assert!(app.refused && !app.ed.changed());
         keys(&mut app, "x y a-bksp");
         assert_eq!(app.message, "");
@@ -6242,10 +6242,9 @@ mod tests {
         assert_eq!(app.message, "");
         assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"xy"[..]));
         keys(&mut app, "as-bksp");
-        assert_eq!(app.message, "Nothing to put back");
+        assert_eq!(app.message, "Nothing to redo");
         assert!(app.refused);
-        // In the outline again, the visit to the note is one change. With it
-        // taken back the outline is what the file holds: no dot.
+        // Undoing the note visit in the outline restores the saved state.
         keys(&mut app, "esc a-bksp");
         assert_eq!(app.message, "");
         assert_eq!(app.ed.current().unwrap().note, None);
@@ -6828,7 +6827,7 @@ mod tests {
     fn ctrl_4_leaves_and_saves_only_a_changed_outline() {
         // As in SKPlus, a headline closed or a cursor moved is not a change. Nor,
         // other than in SKPlus, is a command that had nothing to do: del at the
-        // end of the text, an undo with nothing to take back.
+        // end of the text, an undo with no history.
         let (mut clean, scratch) = app("exit-clean");
         let before = fs::metadata(&scratch.path).unwrap().modified().unwrap();
         keys(&mut clean, "c-kp- down end del a-bksp esc");
