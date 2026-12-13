@@ -704,6 +704,8 @@ const OUTLINE: &[Group] = &[
         "Searching",
         &[FindForward, FindBackward, SearchReplace, SearchOptions],
     ),
+    OTL_CLIPBOARD,
+    DESKTOP_CLIPBOARD,
     (
         "Block",
         &[
@@ -717,8 +719,6 @@ const OUTLINE: &[Group] = &[
             WriteBlock,
         ],
     ),
-    OTL_CLIPBOARD,
-    DESKTOP_CLIPBOARD,
     ("Tags", &[MarkDone, Filters, FilterAgain]),
     (
         "File",
