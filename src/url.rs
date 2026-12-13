@@ -1,10 +1,6 @@
-//! URLs in a note: what otled takes for one, where they are, and how one that
-//! is longer than a note's line is kept. SKPlus has none of this: to it a note
-//! with a URL in it is a note like any other.
-//!
-//! A "URL" here is anything in a note that otled can hand to the desktop to
-//! open: a web address, a `file://` address, or the path of a file on this
-//! computer.
+//! Links in headlines and notes. A URL here is a web address, a `file://`
+//! address or a local path beginning with `/` or `~/`. A long URL can span
+//! several lines of a note.
 
 use crate::note::MAX_LINE_CHARS;
 use crate::outline::screen_char;
@@ -17,7 +13,7 @@ const SCHEMES: [&[u8]; 3] = [b"http://", b"https://", b"file://"];
 /// What a local path starts with: at the root, or in the home folder.
 const PATHS: [&[u8]; 2] = [b"/", b"~/"];
 
-/// A URL found in a note.
+/// A URL found in a headline or note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     pub text: String,
@@ -72,6 +68,45 @@ fn word_end(line: &[u8], from: usize) -> usize {
         .map_or(line.len(), |n| from + n)
 }
 
+/// A possible local filename under the cursor. Only the opener can check
+/// whether it exists beside the outline. Quotes can include spaces.
+pub(crate) fn filename_at(line: &[u8], col: usize) -> Option<String> {
+    let mut start = 0;
+    while start <= col && start < line.len() {
+        if line[start] <= b' ' || matches!(line[start], b'(' | b'[' | b'{' | b'<') {
+            start += 1;
+            continue;
+        }
+        let quote = line[start];
+        if matches!(quote, b'\'' | b'"') {
+            if let Some(len) = line[start + 1..].iter().position(|&b| b == quote) {
+                let end = start + 1 + len;
+                if col <= end {
+                    return Some(
+                        line[start + 1..end]
+                            .iter()
+                            .copied()
+                            .map(screen_char)
+                            .collect(),
+                    );
+                }
+                start = end + 1;
+                continue;
+            }
+        }
+        let end = word_end(line, start);
+        if col < end {
+            let word = &line[start..end];
+            let name = &word[..address_end(word)];
+            // A slash on its own often separates words in prose.
+            return (col < start + name.len() && !PATHS.contains(&name))
+                .then(|| name.iter().copied().map(screen_char).collect());
+        }
+        start = end + 1;
+    }
+    None
+}
+
 /// The URLs in a note's lines, in their order: each word that starts with
 /// http://, https:// or file://, and each local path (a word that starts with
 /// `/` or `~/`), up to the next space or the line's end. A period, a comma or
@@ -111,7 +146,13 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
             text.extend_from_slice(&lines[*row].as_ref()[on.clone()]);
         }
         // What is right behind it and not part of it.
-        let end = address_end(&text);
+        let mut end = address_end(&text);
+        // The opening quote precedes the scheme. Leave its mate and
+        // any punctuation outside the quotes out of the link.
+        if start > 0 && matches!(line[start - 1], b'\'' | b'"') && text[end - 1] == line[start - 1]
+        {
+            end -= 1;
+        }
         let mut extra = text.len() - end;
         text.truncate(end);
         while extra > 0 {
@@ -338,6 +379,28 @@ mod tests {
     }
 
     #[test]
+    fn filenames_under_the_cursor_include_quoted_spaces_and_exclude_prose() {
+        let line = b"see (notes.txt), 'two words' and \"a.b c\"";
+        for (start, end, expected) in [
+            (5, 14, "notes.txt"),
+            (17, 28, "two words"),
+            (33, 40, "a.b c"),
+        ] {
+            for col in start..end {
+                assert_eq!(filename_at(line, col).as_deref(), Some(expected), "{col}");
+            }
+        }
+        for col in [3, 4, 14, 15, 16, 28, line.len(), line.len() + 1] {
+            assert_eq!(filename_at(line, col), None, "{col}");
+        }
+        assert_eq!(filename_at(b"caf\x82.txt", 3).as_deref(), Some("café.txt"));
+        assert_eq!(filename_at(b"A / B", 2), None);
+        assert_eq!(filename_at(b"~/.", 1), None);
+        assert_eq!(filename_at(b"~/", 0), None);
+        assert_eq!(filename_at(b"\"/\"", 1).as_deref(), Some("/"));
+    }
+
+    #[test]
     fn a_url_is_a_word_that_starts_with_http() {
         assert_eq!(found(&["https://a.example/x"]), ["https://a.example/x"]);
         assert_eq!(
@@ -449,6 +512,12 @@ mod tests {
 
     #[test]
     fn what_is_right_behind_a_url_is_not_part_of_it() {
+        let quoted =
+            urls(&[r#"see "https://a.example", 'https://b.example/.' and https://c.example/'"#]);
+        assert_eq!(quoted[0].text, "https://a.example");
+        assert_eq!(quoted[0].parts, [(0, 5..22)]);
+        assert_eq!(quoted[1].text, "https://b.example/.");
+        assert_eq!(quoted[2].text, "https://c.example/'");
         assert_eq!(
             found(&["(https://a.example/x), <https://b.example>. [http://c.example]"]),
             [

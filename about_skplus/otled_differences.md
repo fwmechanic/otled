@@ -19,14 +19,13 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
 | `c-4` | save changes and exit from the outline or an open note |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
-| `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser; on a WikiWord, go to the headline that begins with it ("WikiWords") |
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
 | `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
 | `as-bksp` | put back the change that `a-bksp` took back last |
 | `a-[` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
 | `c-k [` | hoist the marked block: its headlines, each with those under it, are all that shows ("Hoisting") |
 | `a-]` | leave the hoist |
-| `a-left` | go back to where `a-u` left for a WikiWord's headline ("WikiWords") |
+| `a-left` | go back to where `f2` left for a WikiWord's headline ("WikiWords") |
 | `a-right` | go forward again, to where `a-left` came from |
 | `a-x` | mark the cursor's headline done, with `@!` and today's date, or take that mark away ("Time tags") |
 | `a-f` | list the filters, and show the headlines that one of them finds ("Time tags") |
@@ -51,6 +50,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-s` | *Go to Previous Character* | swap the current and next character or reverse a one-line selection |
 | `c-v` | *Options Insert Mode*, as `ins` | import desktop text into the session clipboard |
 | `ins` | *Options Insert Mode* | paste from the session's text clipboard |
+| `f2` | save the outline | follow a reference or open a note link. Triple Arg then `f2` saves |
 | `f3`, `f4` | *New Outline*, *Print* | find forward and backward |
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor* |
@@ -97,8 +97,8 @@ up, window-end and window-start.
 - The first file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
 - `c-k d` saves from the outline. Three Arg presses
-  before `f2` save from either view. Bare `f2` opens the target at
-  the cursor, as it does with an empty Arg.
+  before `f2` save from either view. Bare `f2` follows a reference or
+  opens a link in the note ("URLs" and "WikiWords").
 - Only one otled session can edit an outline at a time, including a new
   outline before its first save. Another session opens a read-only snapshot
   and says why. It can search, copy, and export to a new file. Reopen after
@@ -693,19 +693,20 @@ To SKPlus a URL in a note is text like any other. otled finds them, shows
 where they are, and opens them. The file is the same: a note with a URL in it
 is an ordinary note.
 
-- A URL is a word in a note that starts with `http://` or `https://`, up to
-  the next space or the line's end. A period, a comma or a closing bracket
-  right behind it is not part of it, unless the bracket closes one that the
-  URL itself opens. A URL in a headline's text is not looked for.
+- `f2` recognizes a URL in a headline or a note. A web address starts with
+  `http://` or `https://` and ends at the next space or the line's end.
+  Matching quotes around it, a trailing period or comma and an unmatched
+  closing bracket stay outside the address.
 - A file on this computer is linked the same way, and "URL" below means
   these too: a word that starts with `file://`, and a local path, which is a
   word that starts with `/` or `~/` and has more after it. A path starts
   only at the start of a word: at the line's start, behind a space, or
   behind an opening bracket. So the slash in "and/or" or "1/2" starts none,
   but any word that does start with a slash is taken for a path.
-  - A path with a space in it is found only up to the space. As a `file://`
-    address with `%20` for each space it is found whole.
-  - `f2` or Arg followed by `a-u` can open a relative path (`notes.txt`,
+  - For a path containing spaces, quote the filename under the cursor
+    for `f2`. To have it recognized as a link in the note's list, use
+    a `file://` address with `%20` for each space.
+  - `f2`, with or without Arg, can open a relative path (`notes.txt`,
     `./x`) beside the current outline.
   - Whether the file is there is not looked at while drawing, only when it
     is opened: a path on a share that does not answer cannot hold up the
@@ -713,16 +714,14 @@ is an ordinary note.
 - A headline whose note holds a URL shows `↗` where the note's mark `≡` is,
   in the same color; so does the status line of that note's window. In an
   open note a URL is underlined.
-- `a-u` in the outline opens the URL in the note of the cursor's headline.
-  If the note has several, a list of them takes the outline's place: `up`
-  and `down` choose, `enter` opens the chosen one, `c-c` copies it to the
-  clipboard, `esc` goes back, and no other key does anything. In an open
-  note `a-u` opens the URL the cursor is on; if it is on none, it does what
-  it does in the outline. With no URL, the status line says so.
-- `f2` uses the URL under the cursor in a note or reads a token starting
-  at the cursor. Arg followed by `a-u` or `f2` opens the typed or selected
-  URL, path, or WikiWord. Quotes can group a path with spaces. Both commands
-  hand URLs and files to `xdg-open`. Use `c-o` to switch outlines.
+- `f2` follows a reference in a headline or an open note. It checks
+  the whole reference under the cursor before trying the links in the
+  note. "WikiWords" gives the priority order. If the note has several
+  links, `up` and `down` choose, `enter` opens, `c-c` copies and `esc` goes back.
+- Arg followed by `f2` opens a typed or selected URL, path or WikiWord.
+  An empty Arg takes the URL under the cursor in an open note or reads
+  from the cursor forward. Quotes can group a path with spaces. Use
+  `c-o` to switch outlines.
 - Opening hands the URL to `xdg-open`, which gives it to the desktop: an
   address to the browser, a file to the program the desktop has for its
   kind, a folder to the file manager. otled itself runs nothing and does
@@ -781,7 +780,7 @@ by looking.
   window. The word that a headline begins with is that headline's name and
   drawn as any text there.
 - A WikiWord that no headline begins with is drawn as any text, with an
-  amber line under it: `a-u` on it offers to make its headline. So one color
+  amber line under it. So one color
   says WikiWord, the word in it says that there is a headline to go to, and
   the line says that there is none yet. (A paler line of the text's own
   color, the first try, was hard to see at any size of font.)
@@ -793,43 +792,39 @@ by looking.
   gets its yellow for amber, and one that cannot color a line draws it in
   the text's color.
 - While the cursor is in a WikiWord that a headline begins with, in a
-  headline's text, that headline shows where `a-u` would go: its first word,
+  headline's text, that headline shows where `f2` would go: its first word,
   which is that word, is in reverse video in the WikiWords' color. Only a
   headline that is in the window can show it, and every such headline does
   if several begin with the word. A note's window is in the outline's
   place, so nothing shows it from there.
-- `a-u` is the key, as for a URL. It takes the first of these that is there,
-  in the outline and in a note's window:
-  - the URL or path that the cursor is in, in a note's window: it is opened
-    ("URLs");
-  - the WikiWord that the cursor is in or right behind, if a headline begins
-    with it, and it is not the word that the cursor's own headline begins
-    with: the cursor goes to that headline, at the start of its text, and
-    what hides the headline is opened. A note's window closes for it, and a
-    hoist that the headline is outside of is left. `a-left` goes back;
-  - the URLs in the headline's note: opened, or listed if there are several;
-  - the WikiWord that the cursor is in, if no headline begins with it: otled
-    asks "No headline begins with ... Make one? (Y/N)", and Y makes it at
-    the outline's end, on the top level, with the cursor behind the word.
-    That is one change for `a-bksp`.
-- So with the cursor in an underlined word, on a headline whose note holds
-  a URL, `a-u` goes to the word's headline and does not open the URL.
-  Anywhere else on that headline it opens the URL.
+- In either view, `f2` without Arg takes the first match in this order.
+  - The URL or path beginning with `/` or `~/` under the cursor ("URLs").
+  - A reference to a defined WikiWord, with the cursor in or just after
+    the word. The word that defines a headline is not itself a reference.
+    The cursor goes to the start of the defining headline. A note's window
+    closes, hidden ancestors open and a hoist is left if necessary.
+    `a-left` goes back.
+  - An existing filename under the cursor, relative to the outline's directory.
+  - The links in the headline's note, listed if there are several.
+  - An undefined WikiWord at the cursor. otled asks "No headline begins
+    with ... Make one? (Y/N)". Y makes a top-level headline at the end
+    of the outline with the cursor behind the word. That is one change
+    for `a-bksp`.
 - If several headlines begin with the word, they are listed in the
   outline's place, as several URLs are: `up` and `down` choose, `enter` goes
   to the chosen one, `esc` goes back.
 
-- `a-left` goes back to where `a-u` left for a WikiWord's headline, and
+- `a-left` goes back to where `f2` left for a WikiWord's headline, and
   `a-right` goes forward again, as a browser does with its pages. otled
-  keeps the places that `a-u` left, the latest 100 of them:
+  keeps the places that `f2` left, the latest 100 of them:
   - a place is the headline, the cursor's place in its text, the note's
     window with its cursor if that was open, and the hoist, if a headline
     was hoisted. `a-left` puts all of it back: the note's window opens
     again, and the hoist that the way out had left is entered again;
   - each `a-left` goes one place farther back, and each `a-right` one
-    forward again. An `a-u` from a place gone back to drops the places
+    forward again. Pressing `f2` from a place gone back to drops the places
     that were ahead;
-  - only `a-u`'s ways to a headline are kept: to a WikiWord's headline, to
+  - only `f2`'s ways to a headline are kept: to a WikiWord's headline, to
     one chosen from the list, and to one that it made. A search, `c-q p`
     and the other commands that move the cursor leave no place;
   - a place stays with its headline when the outline changes around it. A
@@ -984,7 +979,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   is seen without being loud: a save is owed. SKPlus's is a small dot (`•`)
   on its frame's bottom line.
 - While a list is in the outline's place (the keys of `f1`, the Search
-  Options, the URLs of `a-u`, the filters of `a-f`, what the saves took
+  Options, the URLs of `f2`, the filters of `a-f`, what the saves took
   away), the status line
   holds only the dot and what the list is, with its keys: the file's name
   (or the note's headline) says nothing about a list, and is left out.
@@ -1187,7 +1182,7 @@ Not what one expects:
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it
   (`promote-kids`, `promote-closed`, `demote-kids`).
-- In an open note SKPlus ignores `f2`. otled opens the target at the cursor
+- In an open note SKPlus ignores `f2`. otled follows references
   on `f2` and saves the whole outline on triple Arg followed by `f2`.
 - In a note, typing before the margin never wraps the line, however long it
   gets; only a character typed beyond the margin does

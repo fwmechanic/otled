@@ -48,7 +48,7 @@ enum Asking {
     Abandon,
     /// The file is no longer what otled read or wrote.
     Overwrite(AfterSave),
-    /// `a-u` on a WikiWord that no headline begins with (`App::wiki_word`):
+    /// `f2` on a WikiWord that no headline begins with (`App::wiki_word`):
     /// Y makes the headline, at the outline's end.
     MakeHeadline,
 }
@@ -625,7 +625,7 @@ struct Look {
     wiki: Style,
     unmade: Style,
     /// The word that a headline begins with, while the cursor is in that
-    /// WikiWord elsewhere: where `a-u` would go. Reverse video in the
+    /// WikiWord elsewhere: where `f2` would go. Reverse video in the
     /// WikiWords' color.
     target: Style,
     /// A time tag that otled knows (`@bh`, `@261209`): cyan, as the marks
@@ -1537,8 +1537,7 @@ impl App {
             Outcome::MultilineReverse => self.refuse("Select one line of text to reverse"),
             Outcome::MultilineArgument => self.refuse("Select one line of text to open"),
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
-            Outcome::Url => self.url(),
-            Outcome::Follow(target) => self.follow(&target),
+            Outcome::OpenTarget(target) => self.follow(target.as_deref()),
             Outcome::OpenOutline(name) => self.open_outline(name.as_deref()),
             Outcome::NoOutlineName => self.refuse("Type an outline filename or press Esc"),
             Outcome::Lost => self.list_lost(),
@@ -1765,27 +1764,60 @@ impl App {
         }
     }
 
-    /// `a-u`: open the URL the cursor is on in a note, or else the note's URL;
-    /// if it has several, list them to choose from.
-    fn url(&mut self) {
-        if let Some(url) = self.ed.url_at_cursor() {
-            return self.open(&url);
-        }
-        // A WikiWord at the cursor that a headline begins with comes before
-        // the note's URLs: the cursor goes to that headline, or to one chosen
-        // from a list if several begin with the word. A WikiWord without a
-        // headline comes after them.
-        let wiki = match self.ed.wiki_at_cursor() {
-            Some(wiki) if !wiki.headlines.is_empty() => return self.follow_wiki(wiki),
-            wiki => wiki,
+    /// F2 with Arg names an exact target. With NOARG, a reference under
+    /// the cursor has priority over the links in the headline's note.
+    fn follow(&mut self, argument: Option<&str>) {
+        let cursor = if argument.is_none() {
+            self.ed
+                .url_at_cursor()
+                .or_else(|| self.ed.filename_at_cursor())
+        } else {
+            None
         };
-        let mut urls = self.ed.urls();
-        match (urls.len(), wiki) {
-            (0, Some(wiki)) => self.follow_wiki(wiki),
-            (0, None) if self.ed.note().is_some() => self.refuse("No URL in this note"),
-            (0, None) => self.refuse("No URL in this headline's note"),
-            (1, _) => self.open(&urls.remove(0)),
-            _ => self.choices = Some((urls.into_iter().map(Listed::Url).collect(), 0)),
+        let target = argument.or(cursor.as_deref()).map(str::trim);
+        if let Some(url) = target.filter(|text| is_url(text)) {
+            return self.open(url);
+        }
+        let target = target.filter(|text| {
+            !text.is_empty() && !text.contains("://") && !text.chars().any(char::is_control)
+        });
+        let wiki = match (argument, target) {
+            (None, _) => self.ed.wiki_at_cursor(),
+            (Some(_), Some(text)) => self.ed.wiki_named(text),
+            (Some(_), None) => return self.refuse("Not opened: expected a URL, path, or WikiWord"),
+        };
+        let wiki = match wiki {
+            Some(wiki) if !wiki.headlines.is_empty() => return self.follow_wiki(wiki),
+            other => other,
+        };
+        if let Some(name) = target {
+            let path = match name.strip_prefix("~/") {
+                Some(rest) => Path::new(&self.home).join(rest),
+                None => self.file.folder().join(name),
+            };
+            if path.exists() {
+                return self.open_target(name, &path.to_string_lossy());
+            }
+        }
+        // Ordinary words need not be filenames. Only NOARG can fall back
+        // to the note, before offering to create an undefined WikiWord.
+        if argument.is_none() {
+            let mut urls = self.ed.urls();
+            match urls.len() {
+                0 => {}
+                1 => return self.open(&urls.remove(0)),
+                _ => {
+                    self.choices = Some((urls.into_iter().map(Listed::Url).collect(), 0));
+                    return;
+                }
+            }
+        }
+        if let Some(wiki) = wiki {
+            self.follow_wiki(wiki);
+        } else if let Some(name) = target.filter(|s| argument.is_some() || s.contains(['/', '.'])) {
+            self.refuse(format!("No such file: {name}"));
+        } else {
+            self.refuse("No link or file here");
         }
     }
 
@@ -1809,7 +1841,7 @@ impl App {
         }
     }
 
-    /// Ctrl+O switches outlines. F2 and Alt+U still follow references.
+    /// Ctrl+O switches outlines. F2 follows references.
     fn open_outline(&mut self, name: Option<&str>) {
         if let Some(name) = name {
             if name.trim().is_empty() || name.contains("://") || name.chars().any(char::is_control)
@@ -1841,32 +1873,6 @@ impl App {
                 Listed::sort_outlines(&mut items, self.outlines_by_name);
                 self.choices = Some((items, 0));
             }
-        }
-    }
-
-    /// Arg names the target directly. Relative paths are beside the outline.
-    fn follow(&mut self, target: &str) {
-        let target = target.trim();
-        if is_url(target) {
-            return self.open(target);
-        }
-        if target.is_empty() || target.contains("://") || target.chars().any(char::is_control) {
-            return self.refuse("Not opened: expected a URL, path, or WikiWord");
-        }
-        let wiki = match self.ed.wiki_named(target) {
-            Some(wiki) if !wiki.headlines.is_empty() => return self.follow_wiki(wiki),
-            wiki => wiki,
-        };
-        let path = match target.strip_prefix("~/") {
-            Some(rest) => Path::new(&self.home).join(rest),
-            None => self.file.folder().join(target),
-        };
-        if path.exists() {
-            self.open_target(target, &path.to_string_lossy());
-        } else if let Some(wiki) = wiki {
-            self.follow_wiki(wiki);
-        } else {
-            self.refuse(format!("No such file: {target}"));
         }
     }
 
@@ -4296,24 +4302,104 @@ mod tests {
         assert_eq!(app.ed.window()[1].text, "    ≡B mid");
     }
 
-    /// `a-u` opens the URL of the headline's note; of several it lists them.
     #[test]
-    fn a_u_opens_a_url() {
+    fn f2_uses_the_note_for_prose_but_arg_f2_names_a_target() {
+        let (mut app, _scratch) = app("open-prose");
+        let opened = opened(&mut app);
+        app.ed.paste_url("https://example.org").unwrap();
+        keys(&mut app, "home f2");
+        assert_eq!(*opened.borrow(), ["https://example.org"]);
+        keys(&mut app, "f10 f2");
+        assert_eq!(app.message, "No such file: A");
+        assert!(!app.ed.argument_active());
+        keys(&mut app, "end space @ w e d f2");
+        assert_eq!(app.ed.current().unwrap().text, b"A top @wed");
+        assert_eq!(*opened.borrow(), ["https://example.org"; 2]);
+        keys(&mut app, "space / space B left left left f2");
+        assert_eq!(*opened.borrow(), ["https://example.org"; 3]);
+    }
+
+    #[test]
+    fn f2_prefers_a_defined_wikiword_then_a_file_then_note_links_then_creation() {
+        let (mut app, scratch) = app("open-priority");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space W i k i W o r d left f2");
+        assert_eq!(app.asking, Some(Asking::MakeHeadline));
+        keys(&mut app, "n");
+        app.ed.paste_url("https://note.example").unwrap();
+        keys(&mut app, "f2");
+        assert!(app.asking.is_none());
+        assert_eq!(*opened.borrow(), ["https://note.example"]);
+        let path = scratch.dir.join("WikiWord");
+        fs::write(&path, "content").unwrap();
+        keys(&mut app, "f2");
+        assert_eq!(opened.borrow()[1], path.to_str().unwrap());
+        keys(&mut app, "down home W i k i W o r d space up end left f2");
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
+        keys(&mut app, "a-left");
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
+        assert_eq!(opened.borrow().len(), 2);
+    }
+
+    #[test]
+    fn f2_opens_the_whole_reference_under_the_cursor_in_either_view() {
+        let (mut app, scratch) = app("open-references");
+        let opened = opened(&mut app);
+        let file = scratch.dir.join("two words.txt");
+        fs::write(&file, "content").unwrap();
+        let link = "https://site.example/WikiWord";
+        app.ed.paste_url("https://other.example").unwrap();
+        keys(&mut app, "down home W i k i W o r d space up home");
+        let text = format!("see \"{link}\", \"two words.txt\" ");
+        for view in ["", "f9 enter up home"] {
+            keys(&mut app, view);
+            app.ed.paste(&text).unwrap();
+            keys(&mut app, "left left left left left f2");
+            assert_eq!(opened.borrow_mut().pop().as_deref(), file.to_str());
+            keys(&mut app, "home");
+            for _ in 0..text.find("WikiWord").unwrap() + 2 {
+                keys(&mut app, "right");
+            }
+            keys(&mut app, "f2");
+            assert_eq!(opened.borrow_mut().pop().as_deref(), Some(link));
+            assert!(app.choices.is_none());
+        }
+    }
+
+    #[test]
+    fn alt_u_is_unassigned_in_both_views_even_with_an_argument() {
+        let (mut app, _scratch) = app("no-alt-u");
+        app.ed.paste_url("https://example.org").unwrap();
+        for view in ["", "f9"] {
+            keys(&mut app, view);
+            keys(&mut app, "a-t a-u");
+            assert_eq!(app.message, "a-u  unassigned");
+            keys(&mut app, "a-u");
+            assert!(app.message.contains("not a command"));
+            keys(&mut app, "f10 x a-u");
+            assert!(app.refused && app.ed.argument_active());
+            keys(&mut app, "esc");
+        }
+    }
+
+    /// F2 opens a single link in the note or lists several for selection.
+    #[test]
+    fn f2_opens_a_url() {
         let (mut app, _scratch) = app("url-open");
         let opened = opened(&mut app);
         // No note, and a note without a URL.
-        keys(&mut app, "a-u");
-        assert_eq!(app.message, "No URL in this headline's note");
+        keys(&mut app, "f2");
+        assert_eq!(app.message, "No link or file here");
         assert!(app.refused);
-        keys(&mut app, "f9 x a-u");
-        assert_eq!(app.message, "No URL in this note");
+        keys(&mut app, "f9 x f2");
+        assert_eq!(app.message, "No link or file here");
         assert!(opened.borrow().is_empty());
         // One URL: it opens, from the note and from the outline.
         app.paste(" https://a.example/x ");
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(app.message, "Opened https://a.example/x");
         assert!(!app.refused);
-        keys(&mut app, "esc a-u");
+        keys(&mut app, "esc f2");
         assert_eq!(
             *opened.borrow(),
             ["https://a.example/x", "https://a.example/x"]
@@ -4323,10 +4409,10 @@ mod tests {
         // Several: with the cursor on one in the note, that one opens.
         keys(&mut app, "f9 end");
         app.paste(" and http://b.example/y\nhttps://c.example");
-        keys(&mut app, "up end left a-u");
+        keys(&mut app, "up end left f2");
         assert_eq!(opened.borrow().last().unwrap(), "http://b.example/y");
         // Otherwise they are listed in the outline's place, the first chosen.
-        keys(&mut app, "esc a-u");
+        keys(&mut app, "esc f2");
         assert_eq!(opened.borrow().len(), 3);
         let Drawn { rows, cursor, bar } = draw(&mut app, 70, 6);
         assert_eq!(
@@ -4365,7 +4451,7 @@ mod tests {
         assert_eq!(app.message, "Opened http://b.example/y");
         assert_eq!(draw(&mut app, 70, 6).rows[1], "  ↗A top");
         // esc leaves the list with nothing opened.
-        keys(&mut app, "a-u down esc");
+        keys(&mut app, "f2 down esc");
         assert!(app.choices.is_none());
         assert_eq!(opened.borrow().len(), 4);
         assert_eq!(app.message, "");
@@ -4373,7 +4459,7 @@ mod tests {
         // A list longer than the window moves with the chosen one.
         keys(&mut app, "f9 c-pgdn");
         app.paste("\nhttps://d.example\nhttps://e.example\nhttps://f.example");
-        keys(&mut app, "esc a-u down down down down down");
+        keys(&mut app, "esc f2 down down down down down");
         let Drawn { rows, cursor, .. } = draw(&mut app, 70, 5);
         assert_eq!(
             rows[1..5],
@@ -5153,7 +5239,7 @@ mod tests {
     /// A file on this computer is a link too, by its `file://` address or by
     /// its path. Whether it is there is looked at when it is opened.
     #[test]
-    fn a_u_opens_a_file_or_says_that_there_is_none() {
+    fn f2_opens_a_file_or_says_that_there_is_none() {
         let (mut app, scratch) = app("file-open");
         let opened = opened(&mut app);
         let dir = scratch.dir.to_str().unwrap().to_string();
@@ -5173,7 +5259,7 @@ mod tests {
         );
         keys(&mut app, "esc");
         assert_eq!(draw(&mut app, 100, 6).rows[1], "  ↗A top");
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(
             draw(&mut app, 100, 6).rows[1..5],
             [
@@ -5188,14 +5274,14 @@ mod tests {
         assert_eq!(app.message, "Opened ~/T.OTL");
         assert_eq!(*opened.borrow(), [format!("{dir}/T.OTL")]);
         // An address goes as it is written.
-        keys(&mut app, "a-u down enter");
+        keys(&mut app, "f2 down enter");
         assert!(!app.refused);
         assert_eq!(
             opened.borrow().last().unwrap(),
             &format!("file://{dir}/my%20file.txt")
         );
         // A file that is not there: said, and nothing is opened.
-        keys(&mut app, "a-u down down enter");
+        keys(&mut app, "f2 down down enter");
         assert_eq!(app.message, format!("No such file: {dir}/gone.txt"));
         assert!(app.refused);
         assert_eq!(opened.borrow().len(), 2);
@@ -5205,7 +5291,7 @@ mod tests {
         assert_eq!(app.message, "No such file: ~/gone.txt");
         assert_eq!(opened.borrow().len(), 2);
         // A folder opens as a file does.
-        keys(&mut app, "a-u down down down enter");
+        keys(&mut app, "f2 down down down enter");
         assert_eq!(opened.borrow().last().unwrap(), &dir);
         // A file on another computer cannot be looked for: it is handed over.
         app.open("file://server/share/x");
@@ -5628,14 +5714,9 @@ mod tests {
         assert!(!app.ed.changed());
     }
 
-    /// The undo says when it has nothing to take back or to put back, and
-    /// nothing when it did its work: the outline's, and a note's.
-    /// `a-u` on a WikiWord goes to the headline that begins with it, from a
-    /// list if several do, and asks whether to make one if none does. A
-    /// WikiWord that has a headline is underlined, and comes before the
-    /// note's URL.
+    /// F2 follows a defined WikiWord before opening the note's URLs.
     #[test]
-    fn a_u_follows_a_wiki_word() {
+    fn f2_follows_a_wiki_word() {
         let (mut app, _scratch) = app("wiki");
         let opened = opened(&mut app);
         keys(&mut app, "O T L space down end space O T L");
@@ -5658,17 +5739,17 @@ mod tests {
         // It comes before a URL in the headline's note: the cursor goes to
         // the word's headline, and nothing is opened.
         app.ed.paste_url("https://a.example/x").unwrap();
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         assert!(opened.borrow().is_empty() && app.message.is_empty());
-        // Back, and with the cursor off the word, `a-u` opens the URL.
-        keys(&mut app, "c-q p home a-u");
+        // Back, and with the cursor off the word, `f2` opens the URL.
+        keys(&mut app, "c-q p home f2");
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert_eq!(opened.borrow()[..], ["https://a.example/x"]);
 
         // Several headlines begin with the word: they are listed in the
         // outline's place, and `enter` goes to the chosen one.
-        keys(&mut app, "c-pgdn home O T L space c-pgup down end a-u");
+        keys(&mut app, "c-pgdn home O T L space c-pgup down end f2");
         assert!(app.choices.is_some());
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
@@ -5681,9 +5762,9 @@ mod tests {
         assert!(app.choices.is_none());
         assert_eq!(app.ed.line_and_level(), Some((7, 1)));
 
-        // No headline begins with the word, and the note has no URL: `a-u`
+        // No headline begins with the word, and the note has no URL: `f2`
         // asks, and Y makes the headline at the outline's end.
-        keys(&mut app, "end space P D F a-u");
+        keys(&mut app, "end space P D F f2");
         assert_eq!(app.asking, Some(Asking::MakeHeadline));
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
@@ -5698,7 +5779,7 @@ mod tests {
         assert_eq!(app.ed.line_and_level(), Some((8, 1)));
         assert_eq!(app.message, "Made the headline PDF, at the outline's end");
         // N makes none.
-        keys(&mut app, "space X Y a-u n");
+        keys(&mut app, "space X Y f2 n");
         assert_eq!((app.asking, app.ed.headlines().len()), (None, 8));
         assert_eq!(opened.borrow().len(), 1);
     }
@@ -5761,7 +5842,7 @@ mod tests {
 
     /// While the cursor is in a WikiWord that a headline begins with, that
     /// headline's first word is in reverse video in the WikiWords' color: it
-    /// is where `a-u` would go.
+    /// is where `f2` would go.
     #[test]
     fn the_headline_that_a_wiki_word_leads_to_is_set_off() {
         let (mut app, _scratch) = app("wiki-target");
@@ -5794,15 +5875,15 @@ mod tests {
         there.retain(|at| at.1 == 1);
         assert_eq!(there, [(3, 1), (4, 1), (5, 1)]);
 
-        // On the headline itself, after `a-u`, nothing is set off: the
+        // On the headline itself, after `f2`, nothing is set off: the
         // cursor is in the word that its own headline begins with.
         app.look = Look::new(Some(DARK));
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(app.ed.window().iter().position(|row| row.current), Some(0));
         assert_eq!(set_off(&mut app, amber), []);
     }
 
-    /// `a-left` goes back to where `a-u` left for a WikiWord's headline, with
+    /// `a-left` goes back to where `f2` left for a WikiWord's headline, with
     /// the cursor where it was, and `a-right` forward again. With no place to
     /// go to, each says so.
     #[test]
@@ -5818,7 +5899,7 @@ mod tests {
             (&app.message[..], app.refused),
             ("No place to go forward to", true)
         );
-        keys(&mut app, "O T L space down end space O T L a-u");
+        keys(&mut app, "O T L space down end space O T L f2");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         keys(&mut app, "a-left");
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
@@ -5827,7 +5908,7 @@ mod tests {
         keys(&mut app, "a-right");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         // From a note's window, which opens again on the way back.
-        keys(&mut app, "f9 a s k space O T L a-u");
+        keys(&mut app, "f9 a s k space O T L f2");
         assert!(app.ed.note().is_none());
         keys(&mut app, "a-left");
         let note = app.ed.note().expect("the note's window is open again");
@@ -6363,7 +6444,7 @@ mod tests {
         app.ed.paste_url("https://note.example").unwrap();
         keys(&mut app, "kp-center");
         app.paste("https://other.example/?x=1");
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(*opened.borrow(), ["https://other.example/?x=1"]);
         assert!(!app.ed.argument_active());
 
@@ -6401,7 +6482,7 @@ mod tests {
 
         keys(&mut app, "esc c-pgup W i k i W o r d space down home");
         app.ed.paste("WikiWord").unwrap();
-        keys(&mut app, "f10 left left left left left left left left a-u");
+        keys(&mut app, "f10 left left left left left left left left f2");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         assert_eq!(opened.borrow().len(), 6);
         keys(&mut app, "f10");
@@ -6411,7 +6492,7 @@ mod tests {
         let link = format!("https://example.org/{}?foo=123", "q".repeat(270));
         keys(&mut app, "f10");
         app.paste(&link);
-        keys(&mut app, "a-u");
+        keys(&mut app, "f2");
         assert_eq!(opened.borrow()[7], link);
     }
 

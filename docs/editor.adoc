@@ -55,7 +55,7 @@ and make, cut, join, delete, promote, demote or move headlines.
   Arg. Type an argument on the status line, or use `left` and `right` to
   select text in the document. A selection can cross lines in an open note.
 * Edit a typed argument with `left`, `right`, `home`, `end`, `bksp` and `del`.
-  Use `f3` or `f4` to find it, `f2` or `a-u` to follow a reference,
+  Use `f3` or `f4` to find it, `f2` to follow a reference,
   `c-o` to switch outlines, or `esc` to cancel.
 * `a-d` (Alt+D, _lasttext_) recalls the last editable argument, even if you canceled it.
   With a single line of text selected, `a-d` lets you edit a copy of that
@@ -140,7 +140,7 @@ being edited elsewhere opens read-only.
 
 One outline is open at a time. Switching keeps the session clipboard,
 editable argument, search terms and options. Undo and jump histories
-start fresh. To open a reference with the desktop, use `f2` or `a-u`.
+start fresh. To open a reference with the desktop, use `f2`.
 
 == Saving and recovery
 
@@ -201,19 +201,30 @@ releases the lock when the writer switches outlines, exits or crashes.
   Search Replace at the first headline when the outline is in view.
   Block sorting and sound-alike search are still unimplemented.
 
-== Saving & Opening references to websites and local files
+== Opening and pasting links
 
-* A headline shows `↗` when its note contains a web address (`http://` or
-  `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
-  The address can appear anywhere in the note.
-* Pressing `a-u` will open the site or file using `xdg-open`.
-* Pressing `a-u` when the headline's note contains multiple URL/or local file
-  references will cause a menu from which one can be chosen, to be offered.
-* `f2` uses the URL under the cursor in a note or reads the target starting
-  at the cursor. Arg followed by `a-u` or `f2` also opens a URL, path, or
-  WikiWord you type or select. Quote a path containing spaces.
-  Relative paths are resolved beside the current outline. These commands
-  send local files, including `.OTL` files, to `xdg-open`.
+A headline shows `↗` when its note contains a web address (`http://` or
+`https://`), a `file://` address, or a local path beginning with `/` or `~/`.
+The address can appear anywhere in the note.
+
+Press *F2* in a headline or an open note. The first match wins.
+
+. Open the URL under the cursor, including a path beginning with `/` or `~/`.
+. Follow a reference to a defined WikiWord.
+. Open an existing file under the cursor. Relative paths start in the
+  outline's directory. Quote filenames containing spaces.
+. Open the link in the current headline's note. If there are several,
+  choose one with the arrow keys and press `enter` to open or `c-c` to copy.
+. Offer to create a headline for an undefined WikiWord at the cursor.
+
+To specify a target directly, press Arg, type or select a URL, path, or
+WikiWord, then press `f2`. An empty Arg uses the target starting at the
+cursor or the URL under the cursor in an open note. Links and files,
+including `.OTL` files, open through `xdg-open`. Use `c-o` to switch
+outlines inside otled.
+
+=== Pasting links
+
 * On a headline, pasting just a URL or local path appends it to the
   headline's note. A list of links separated by spaces or line breaks
   goes there too, one per line. The headline stays intact. In an open
@@ -237,8 +248,9 @@ releases the lock when the writer switches outlines, exits or crashes.
  ** When the cursor is on or just after a reference in headline text, the first
     word of each visible defining headline appears in reverse video in the
     WikiWord color.
- * Pressing `a-u` with the cursor on a WikiWord, jumps to its defining headline or offers to create one
-   when there is no URL to open. `a-left` jumps back and `a-right` jumps forward again.
+ * Press `f2` on a reference to go to its defining headline. If several
+   headlines define it, choose one from the list. `a-left` jumps back and
+   `a-right` jumps forward again.
 
 == Dates and filters
 

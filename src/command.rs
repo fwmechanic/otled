@@ -107,7 +107,6 @@ commands! {
     Note [NOARG] "F9, kp*" "Insert Attached Note";
     PreviousNote [NOARG] "c-q w" "Go to Previous Attached Note";
     NextNote [NOARG] "c-q z" "Go to Next Attached Note";
-    OpenLink [NOARG, TEXTARG, NULLEOW, BOXSTR] "a-u" "Open URL or WikiWord (Arg)";
     Back [NOARG] "a-left" "Go back to the previous link";
     Forward [NOARG] "a-right" "Go forward again";
     FindForward [NOARG, TEXTARG, NULLEOW, BOXSTR] "F3" "Find forward";
@@ -133,7 +132,7 @@ commands! {
     MarkDone [NOARG] "a-x" "Mark headline done, or not done";
     Filters [NOARG] "a-f" "Filter headlines by their tags";
     FilterAgain [NOARG] "a-r" "Filter again";
-    OpenTarget [NOARG, TEXTARG, NULLEOW, BOXSTR] "F2" "Open target at cursor (or Arg)";
+    OpenTarget [NOARG, TEXTARG, NULLEOW, BOXSTR] "F2" "Open URL, file or WikiWord";
     Reverse [NOARG, BOXARG] "c-s" "Swap or reverse selection";
     OpenOutline [NOARG, TEXTARG, NULLEOW, BOXSTR] "c-o" "Open outline (list or Arg filename)";
     Save [NOARG, NULLARG_X3] "c-k d" "Save outline";
@@ -695,10 +694,7 @@ const OUTLINE: &[Group] = &[
             MoveDown,
         ],
     ),
-    (
-        "Notes",
-        &[Note, PreviousNote, NextNote, OpenLink, Back, Forward],
-    ),
+    ("Notes", &[Note, PreviousNote, NextNote, Back, Forward]),
     (
         "Searching",
         &[FindForward, FindBackward, SearchReplace, SearchOptions],
@@ -790,7 +786,6 @@ const NOTE: &[Group] = &[
             Cut,
             Copy,
             Insert,
-            OpenLink,
             OpenTarget,
             Save,
             Reverse,

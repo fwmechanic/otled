@@ -391,11 +391,9 @@ pub enum Outcome {
     MultilineReverse,
     MultilineArgument,
     MultilineInHeadline,
-    /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
-    /// `Editor::urls`.
-    Url,
-    /// Open or follow the exact target given by Arg.
-    Follow(String),
+    /// F2 follows the reference at the cursor or in the note. An argument
+    /// names a specific target and bypasses the contextual search.
+    OpenTarget(Option<String>),
     /// Ctrl+O lists other outlines, or names one with an argument.
     OpenOutline(Option<String>),
     NoOutlineName,
@@ -508,11 +506,11 @@ pub struct Row {
     /// with: links to that headline (`crate::wiki`).
     pub links: Vec<Range<usize>>,
     /// The columns of the other WikiWords in the text, which no headline
-    /// begins with: `a-u` on one offers to make its headline.
+    /// begins with: `f2` on one offers to make its headline.
     pub unmade: Vec<Range<usize>>,
     /// The columns of the word that this headline begins with, while the
     /// cursor is in that WikiWord somewhere in a headline's text: this is a
-    /// headline that `a-u` would go to.
+    /// headline that `f2` would go to.
     pub target: Option<Range<usize>>,
     /// The columns of the time tags in the text (`crate::tag`), and how each
     /// is to show. A WikiWord inside a tag (`@BH`) is the tag's, and is in
@@ -638,7 +636,7 @@ pub enum Hoisted<'a> {
     Parts(usize),
 }
 
-/// The WikiWord at the cursor, for `a-u`, and the headlines that begin with
+/// The WikiWord at the cursor, for `f2`, and the headlines that begin with
 /// it: for each its place in the whole outline, for `Editor::go_to_headline`,
 /// and
 /// its text.
@@ -900,7 +898,7 @@ pub struct Editor {
     made: usize,
     /// Why the last command was taken back, if it was (`follow_parts`).
     refused: Option<Refused>,
-    /// The places that `a-u` left for a WikiWord's headline, which
+    /// The places that `f2` left for a WikiWord's headline, which
     /// `a-left` goes back to, and those that `a-left` left in turn, which
     /// `a-right` goes forward to: as a browser keeps its pages.
     jumps: Jumps,
@@ -1707,9 +1705,17 @@ impl Editor {
         found.into_iter().map(|url| url.text).collect()
     }
 
-    /// The URL the cursor is on in the open note, if it is on one.
+    /// The URL under the cursor in the headline or the open note.
     pub fn url_at_cursor(&self) -> Option<String> {
-        self.note.as_ref()?.url_at_cursor()
+        if let Some(note) = &self.note {
+            return note.url_at_cursor();
+        }
+        let line = &self.current()?.text;
+        let col = self.pos();
+        url::urls(&[line])
+            .into_iter()
+            .find(|url| url.parts[0].1.contains(&col))
+            .map(|url| url.text)
     }
 
     /// Pasted lines go to the end of the note of the cursor's headline, and
@@ -2434,7 +2440,7 @@ impl Editor {
     }
 
     /// The cursor goes to a headline, by its place in the whole outline, as
-    /// `a-u` on a WikiWord sends it: what hides the headline is opened, a
+    /// `f2` on a WikiWord sends it: what hides the headline is opened, a
     /// note's window closes, and a hoist that the headline is outside of is
     /// left. The headline the cursor was on is the previous position, where
     /// `c-q p` goes. Not while a box or a question is open.
@@ -2455,7 +2461,7 @@ impl Editor {
         true
     }
 
-    /// A headline for a WikiWord that has none, as the answer Y to `a-u`'s
+    /// A headline for a WikiWord that has none, as the answer Y to `f2`'s
     /// question makes it: at the outline's end, on the top level, with the
     /// word for its text and the cursor behind it. A note's window closes for
     /// it, and a hoist is left.
@@ -2529,7 +2535,7 @@ impl Editor {
         })
     }
 
-    /// `a-left`: back to where the latest `a-u` left for a WikiWord's
+    /// `a-left`: back to where the latest `f2` left for a WikiWord's
     /// headline, and with each press a place farther back. The cursor is where
     /// it was: in the headline's text, or in the note's window, which opens
     /// again, and in the hoist that the way out had left.
@@ -3348,8 +3354,8 @@ impl Editor {
             FindForward => self.find_direction(Direction::Forward),
             FindBackward => self.find_direction(Direction::Backward),
             OpenOutline if form == Form::NoArg => Outcome::OpenOutline(None),
-            OpenLink if form == Form::NoArg => Outcome::Url,
-            OpenTarget | OpenLink | OpenOutline => self.follow_argument(command == OpenOutline),
+            OpenTarget if form == Form::NoArg => Outcome::OpenTarget(None),
+            OpenTarget | OpenOutline => self.follow_argument(command == OpenOutline),
             Reverse => self.reverse(),
             Insert if matches!(form, Form::NullArg | Form::TextArg) => self.insert_in_argument(),
             Insert => self.insert_clipboard(),
@@ -6683,7 +6689,7 @@ mod tests {
         assert!(!ed.changed());
     }
 
-    /// A headline whose note holds a URL says so on its row, `a-u` asks for a
+    /// A headline whose note holds a URL says so on its row, `f2` asks for a
     /// URL to be opened, and the editor gives the URLs there are.
     #[test]
     fn a_headline_knows_the_urls_of_its_note() {
@@ -6697,10 +6703,16 @@ mod tests {
         // In the open note: all of them, and the one under the cursor.
         assert_eq!(ed.urls(), ["https://a.example/x", "http://b.example"]);
         assert_eq!(ed.url_at_cursor(), None);
-        assert_eq!(keys(&mut ed, "left a-u"), [Outcome::Done, Outcome::Url]);
+        assert_eq!(
+            keys(&mut ed, "left f2"),
+            [Outcome::Done, Outcome::OpenTarget(None)]
+        );
         assert_eq!(ed.url_at_cursor().as_deref(), Some("http://b.example"));
-        // In the outline: those of the cursor's headline, and none at a cursor.
-        assert_eq!(keys(&mut ed, "esc a-u"), [Outcome::Done, Outcome::Url]);
+        // The note still has both links. The headline itself has none.
+        assert_eq!(
+            keys(&mut ed, "esc f2"),
+            [Outcome::Done, Outcome::OpenTarget(None)]
+        );
         assert_eq!(ed.urls(), ["https://a.example/x", "http://b.example"]);
         assert_eq!(ed.url_at_cursor(), None);
         let links: Vec<bool> = ed.window().iter().map(|row| row.link).collect();
@@ -8513,7 +8525,7 @@ mod tests {
         keys(&mut ed, "f10");
         let long = "x".repeat(300);
         type_text(&mut ed, &long);
-        assert_eq!(keys(&mut ed, "f2"), [Outcome::Follow(long)]);
+        assert_eq!(keys(&mut ed, "f2"), [Outcome::OpenTarget(Some(long))]);
     }
 
     #[test]
@@ -9866,7 +9878,7 @@ mod tests {
     }
 
     /// A WikiWord is a link to the headline that begins with it, wherever else
-    /// it stands; `Editor::wiki_at_cursor` tells `a-u` where it leads. SKPlus
+    /// it stands; `Editor::wiki_at_cursor` tells `f2` where it leads. SKPlus
     /// knows nothing of this.
     #[test]
     fn a_wiki_word_leads_to_the_headline_that_begins_with_it() {
@@ -10006,11 +10018,11 @@ mod tests {
         sound(&ed).unwrap();
     }
 
-    /// `a-left` goes back to where `a-u` left for a WikiWord's headline, and
+    /// `a-left` goes back to where `f2` left for a WikiWord's headline, and
     /// `a-right` forward again, as a browser does with its pages. SKPlus has
     /// its previous position only.
     #[test]
-    fn a_left_goes_back_to_where_a_u_came_from() {
+    fn a_left_goes_back_to_where_f2_came_from() {
         let mut ed = Editor::new();
         keys(&mut ed, "text:OTL space text:format enter");
         keys(

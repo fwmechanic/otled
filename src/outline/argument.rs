@@ -53,7 +53,7 @@ impl Editor {
         use Command::*;
         match (command, form) {
             (FindForward | FindBackward, Form::StreamArg) => Outcome::MultilineSearch,
-            (OpenTarget | OpenLink | OpenOutline, Form::StreamArg) => Outcome::MultilineArgument,
+            (OpenTarget | OpenOutline, Form::StreamArg) => Outcome::MultilineArgument,
             (Reverse, Form::StreamArg) => Outcome::MultilineReverse,
             (LastText, Form::StreamArg) => Outcome::MultilineField,
             (Copy | Cut | Export, Form::NullArg | Form::TextArg) => Outcome::NeedSelection,
@@ -322,7 +322,7 @@ impl Editor {
         }
         self.finish_argument();
         let Some(target) = target else {
-            return Outcome::Url;
+            return Outcome::OpenTarget(None);
         };
         let text = target.trim();
         let quoted = ['\'', '"']
@@ -332,12 +332,19 @@ impl Editor {
         if outline {
             Outcome::OpenOutline(Some(target))
         } else {
-            Outcome::Follow(target)
+            Outcome::OpenTarget(Some(target))
         }
     }
 
-    /// With no explicit argument, read the target from the cursor. Quotes
-    /// can group a path that contains spaces.
+    /// NOARG can look anywhere inside a filename. Its existence is checked
+    /// by the application only when the command runs.
+    pub fn filename_at_cursor(&self) -> Option<String> {
+        let at = self.argument_place()?;
+        url::filename_at(self.argument_line(at), at.at)
+    }
+
+    /// NULLEOW reads the target starting at the cursor. Quotes can group
+    /// a path that contains spaces.
     fn target_at_cursor(&self, outline: bool) -> Option<String> {
         let at = self.argument_place()?;
         let bytes = &self.argument_line(at)[at.at..];
@@ -349,11 +356,13 @@ impl Editor {
             }
         }
         // Ctrl+O reads from the cursor, including dots and path separators.
-        // Only the link commands look behind the cursor for a URL.
+        // F2 also recognizes a URL anywhere under the cursor in an open note.
         if outline {
             return tail.split_whitespace().next().map(str::to_owned);
         }
-        self.url_at_cursor()
+        self.note
+            .as_ref()
+            .and_then(|note| note.url_at_cursor())
             .or_else(|| {
                 crate::url::urls(&[bytes.trim_ascii_start()])
                     .into_iter()
