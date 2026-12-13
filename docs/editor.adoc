@@ -30,7 +30,8 @@ and make, cut, join, delete, promote, demote or move headlines.
   Arg. Type an argument on the status line, or use `left` and `right` to
   select text in the document. A selection can cross lines in an open note.
 * Edit a typed argument with `left`, `right`, `home`, `end`, `bksp` and `del`.
-  Use `f3` or `f4` to find it, `f2` or `a-u` to open it, or `esc` to cancel.
+  Use `f3` or `f4` to find it, `f2` or `a-u` to follow a reference,
+  `c-o` to switch outlines, or `esc` to cancel.
 * `a-d` (Alt+D, _lasttext_) recalls the last editable argument, even if you canceled it.
   With a single line of text selected, `a-d` lets you edit a copy of that
   text as the argument. Use Arg then `a-d` to recall text for a regex find.
@@ -77,6 +78,30 @@ With Num Lock on, the key types `5`.
   to undo an earlier change. `as-bksp` redoes the most recently undo'ne
   change.  Inside a note these keys act on the note.
 
+== Switching outlines
+
+Press *Ctrl+O* (`c-o`) in a headline or an open note to choose another
+outline. The list shows other `.OTL` files in the current outline's
+directory. Use the arrows, `home` or `end` to choose, `enter` to switch,
+or `esc` to return without saving.
+
+* To open a file by name, press Arg, type or select the filename, then
+  press `c-o`. For example, Arg then `errands` then `c-o` opens `errands.OTL`.
+* To read a filename starting at the cursor, press Arg then `c-o`.
+  Put the cursor on the opening quote for a quoted path with spaces.
+* Relative paths start in the current outline's directory. Absolute paths
+  and `~/` work too. The file must exist. Include the extension as spelled
+  on disk if it differs from the default `.OTL`.
+
+`otled` checks the destination and saves pending changes before closing
+the current outline. If opening or saving fails, or you decline to
+overwrite a changed file, you stay in the current outline. A destination
+being edited elsewhere opens read-only.
+
+One outline is open at a time. Switching keeps the session clipboard,
+editable argument, search terms and options. Undo and jump histories
+start fresh. To open a reference with the desktop, use `f2` or `a-u`.
+
 == Saving and recovery
 
 * `c-k d` saves the whole outline from the headline view. Press Arg three
@@ -94,7 +119,7 @@ A second opens the last saved outline with *Read-only* on the status line.
 You can browse, search, copy text, and export to a new file. To edit the
 latest version, close the writer and reopen the outline. An empty file such
 as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The system
-releases the lock when the writer exits, even after a crash.
+releases the lock when the writer switches outlines, exits or crashes.
 
 == Blocks and hoisting
 
@@ -142,8 +167,8 @@ releases the lock when the writer exits, even after a crash.
 * `f2` uses the URL under the cursor in a note or reads the target starting
   at the cursor. Arg followed by `a-u` or `f2` also opens a URL, path, or
   WikiWord you type or select. Quote a path containing spaces.
-  Relative paths are resolved beside the current outline. Local files,
-  including `.OTL` files, go to `xdg-open`.
+  Relative paths are resolved beside the current outline. These commands
+  send local files, including `.OTL` files, to `xdg-open`.
 * When a paste into a headline or note includes a web URL with a query,
   `S` strips the query and `K` or `enter` keeps it. With several queries,
   `A` strips all remaining queries and `N` keeps them. Stripping preserves

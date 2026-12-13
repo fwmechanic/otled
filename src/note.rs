@@ -148,6 +148,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("ins", "Paste session text or fill Arg"),
             ("a-u", "Open URL or WikiWord (Arg)"),
             ("F2", "Open target (three Args save)"),
+            ("c-o", "Open outline (list or Arg filename)"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
             ("c-q w", "Go to Previous Attached Note"),

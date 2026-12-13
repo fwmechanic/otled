@@ -80,7 +80,14 @@ up, window-end and window-start.
 
 ## The file
 
-- The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
+- `c-o` opens another outline in the same session. SKPlus uses numbered
+  Outlook windows with default filenames. Here the list shows other
+  `.OTL` files in the current directory. With Arg, use a typed or
+  selected filename or the filename starting at the cursor. An omitted
+  extension defaults to `.OTL`. The destination must exist. The editor
+  checks it before saving changes and keeps the current outline open on
+  failure or cancellation. Switching resets undo and jump histories.
+- The first file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
 - `c-k d` saves from the outline. Press Arg three times before `f2` to
   save from the outline or an open note. Bare `f2` opens the target at
@@ -90,7 +97,7 @@ up, window-end and window-start.
   and says why. It can search, copy, and export to a new file. Reopen after
   the writer exits to edit the latest contents.
 - Otled locks a persistent empty sibling named `.NAME.OTL.lock`. The system
-  releases the lock when the editor exits or crashes. If otled cannot lock
+  releases the lock when the editor switches files, exits or crashes. If otled cannot lock
   the sibling, it shows the reason and opens for browsing.
 - Every save keeps the version of the file that it replaces, in a folder
   `.kbackup` beside the file, as `NAME.OTL.YYYYMMDD_HHMMSS`: the time (by
@@ -705,8 +712,8 @@ is an ordinary note.
   it does in the outline. With no URL, the status line says so.
 - `f2` uses the URL under the cursor in a note or reads a token starting
   at the cursor. Arg followed by `a-u` or `f2` opens the typed or selected
-  URL, path, or WikiWord. Quotes can group a path with spaces. otled hands
-  URLs and files to `xdg-open`.
+  URL, path, or WikiWord. Quotes can group a path with spaces. Both commands
+  hand URLs and files to `xdg-open`. Use `c-o` to switch outlines.
 - Opening hands the URL to `xdg-open`, which gives it to the desktop: an
   address to the browser, a file to the program the desktop has for its
   kind, a folder to the file manager. otled itself runs nothing and does

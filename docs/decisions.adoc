@@ -120,3 +120,18 @@ the session clipboard. The terminal's paste command still inserts directly.
 
 link:editor.adoc[Editor guide] ·
 link:../src/outline/argument.rs[Clipboard and argument handling]
+
+== December 12, 2026 | Give Open Outline its own key
+
+Outlines can refer to websites and local files of many kinds. F2, with
+or without Arg, continues to follow those references. Ctrl+O opens
+another outline in this session. It can use a name or show the other
+outlines in the same directory, so a user can switch without remembering
+a filename or assigning files to numbered windows.
+
+Validate the destination while the current outline is still open. Save
+changes before releasing the current lock. If either step fails, keep
+the current editor and its history available.
+
+link:editor.adoc[Editor guide] ·
+link:../src/bin/otled/app.rs[Switching and regression tests]

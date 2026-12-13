@@ -387,6 +387,9 @@ pub enum Outcome {
     Url,
     /// Open or follow the exact target given by Arg.
     Follow(String),
+    /// Ctrl+O lists other outlines, or names one with an argument.
+    OpenOutline(Option<String>),
+    NoOutlineName,
     /// `a-h`: list what the saves took away; `Editor::bring_back` puts one of
     /// them back.
     Lost,
@@ -590,6 +593,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "File",
         commands: &[
             ("F2", "Open target (three Args save)"),
+            ("c-o", "Open outline (list or Arg filename)"),
             ("c-k d", "Save Outline to File"),
             ("a-h", "Bring back what a save took away"),
             ("esc", "Leave, saving a changed outline"),
@@ -1193,6 +1197,30 @@ impl Editor {
         };
         editor.read_only = read_only;
         Ok(editor)
+    }
+
+    /// Leaving the outline also leaves the date word at the cursor.
+    /// Wait until a destination has been selected and parsed.
+    pub fn prepare_switch(&mut self) {
+        if let Some(word) = self.word_here() {
+            self.date_step(word, None);
+        }
+    }
+
+    /// Install a freshly parsed outline. Keep session settings and text,
+    /// but leave positions, notes, hoists and both undo stacks with their file.
+    pub fn switch_to(&mut self, mut next: Editor) {
+        next.set_indent(self.indent);
+        next.set_size(self.rows, self.cols);
+        next.clock = self.clock;
+        next.text_clipboard = std::mem::take(&mut self.text_clipboard);
+        next.last_text = std::mem::take(&mut self.last_text);
+        next.search = Search {
+            in_note: false,
+            resume: None,
+            ..std::mem::take(&mut self.search)
+        };
+        *self = next;
     }
 
     /// A new outline, as SKPlus starts one when there is no file: one headline,
@@ -2141,6 +2169,7 @@ impl Editor {
                 || Self::starts_argument(key)
                 || Self::recalls_argument(key)
                 || Self::desktop_key(key)
+                || Self::opens_outline(key)
                 || (key.base == Base::Insert && !(key.ctrl || key.alt || key.shift))
         };
         let here = (!text_edit).then(|| self.word_here()).flatten();

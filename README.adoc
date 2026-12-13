@@ -27,6 +27,8 @@ highlighted below.
   from notes.
 * Add dates, deadlines, and done marks to headlines. Filter for what is
   relevant now, today, or this week, or find overdue or completed items.
+* Switch outlines with Ctrl+O. Pick a nearby file or supply a filename.
+  The editor saves pending changes before closing the current outline.
 * Recover earlier versions, restore deleted headlines and notes, and
   export a branch to a new `.OTL` file. A second editor session on the same
   outline opens it read-only.

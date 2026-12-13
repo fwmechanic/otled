@@ -3,7 +3,7 @@
 use otl::versions::{self, stamp as local_stamp, KEPT_DIR};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::SystemTime;
@@ -158,6 +158,11 @@ impl Access {
     }
 }
 
+pub fn is_outline(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("otl"))
+}
+
 pub struct OutlineFile {
     access: Access,
     path: PathBuf,
@@ -169,9 +174,9 @@ pub struct OutlineFile {
 
 impl OutlineFile {
     /// The file's bytes, or `None` if there is no such file yet (a new outline).
-    pub fn open(path: &str) -> io::Result<(OutlineFile, Option<Vec<u8>>)> {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<(OutlineFile, Option<Vec<u8>>)> {
         // A link is followed, so that a save replaces the file and not the link.
-        let path = versions::outline_path(Path::new(path))?;
+        let path = versions::outline_path(path.as_ref())?;
         let access = Access::open(&path);
         let seen = read_disk(&path)?;
         let bytes = seen.as_ref().map(|old| old.bytes.clone());
@@ -184,6 +189,51 @@ impl OutlineFile {
             },
             bytes,
         ))
+    }
+
+    // A writer may have replaced the file since this session read it.
+    // Compare aliases with the current inode, even in a read-only viewer.
+    fn current_id(&self) -> Option<(u64, u64)> {
+        let meta = self.path.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    pub fn other_outlines(&self) -> io::Result<Vec<PathBuf>> {
+        let current = self.current_id();
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(self.folder())? {
+            let path = entry?.path();
+            if path == self.path || !is_outline(&path) {
+                continue;
+            }
+            let Ok(meta) = path.metadata() else { continue };
+            if meta.is_file() && Some((meta.dev(), meta.ino())) != current {
+                paths.push(path);
+            }
+        }
+        paths.sort_by_cached_key(|p| {
+            (
+                p.file_name().unwrap_or_default().to_ascii_lowercase(),
+                p.clone(),
+            )
+        });
+        Ok(paths)
+    }
+
+    /// A switch requires an existing file. Keep the old lock held while
+    /// acquiring the new one, and check the actual bytes under that lock.
+    pub fn open_other(&self, path: &Path) -> io::Result<(OutlineFile, Vec<u8>)> {
+        let resolved = fs::canonicalize(path)?;
+        let meta = fs::metadata(&resolved)?;
+        if resolved == self.path || self.current_id() == Some((meta.dev(), meta.ino())) {
+            return Err(io::Error::other("Already editing this outline"));
+        }
+        if !meta.is_file() {
+            return Err(io::Error::other("Expected a regular outline file"));
+        }
+        let (file, bytes) = Self::open(&resolved)?;
+        let bytes = bytes.ok_or(io::ErrorKind::NotFound)?;
+        Ok((file, bytes))
     }
 
     /// The file is itself a version that a save kept: it is in a folder of
@@ -727,6 +777,25 @@ mod tests {
         assert_eq!(file.save(b"five", true).unwrap(), Save::Saved);
         assert_eq!(names(&kept), all);
         assert_eq!(fs::read(&path).unwrap(), b"five");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn picker_recognizes_aliases_after_the_writer_replaces_a_viewed_file() {
+        let dir = scratch("picker-alias");
+        let path = dir.join("T.OTL");
+        let link = dir.join("alias.otl");
+        let old = dir.join("old.OTL");
+        fs::write(&path, b"first").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        fs::hard_link(&path, &old).unwrap();
+        let (mut writer, _) = OutlineFile::open(&path).unwrap();
+        let (view, _) = OutlineFile::open(&path).unwrap();
+        assert!(view.other_outlines().unwrap().is_empty());
+        assert_eq!(writer.save(b"second", false).unwrap(), Save::Saved);
+        assert_eq!(view.other_outlines().unwrap(), std::slice::from_ref(&old));
+        assert!(view.open_other(&link).is_err());
+        assert_eq!(view.open_other(&old).unwrap().1, b"first");
         fs::remove_dir_all(dir).unwrap();
     }
 

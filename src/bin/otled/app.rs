@@ -1,6 +1,6 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
-use crate::file::{OutlineFile, Save};
+use crate::file::{is_outline, OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
@@ -24,18 +24,26 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
+/// Resume the original command after a confirmed overwrite.
+#[derive(Debug, PartialEq)]
+enum AfterSave {
+    Stay,
+    Leave,
+    Switch(PathBuf),
+}
+
 /// A question on the status line, answered with Y or N.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Asking {
     /// `c-k q` with changes not saved.
     Abandon,
-    /// A save when the file is no longer what otled read or wrote; then leave or not.
-    Overwrite { leave: bool },
+    /// The file is no longer what otled read or wrote.
+    Overwrite(AfterSave),
     /// Y puts a standalone URL into the headline's note. N pastes it as text.
     UrlIntoNote,
     /// `a-u` on a WikiWord that no headline begins with (`App::wiki_word`):
@@ -43,18 +51,18 @@ enum Asking {
     MakeHeadline,
 }
 
-/// A row of the list that `a-u` puts in the outline's place: a URL of a note,
-/// or a headline that begins with a WikiWord, with its place in the outline.
+/// Keep the destination with each row, separate from its display text.
 #[derive(Debug, Clone, PartialEq)]
 enum Listed {
     Url(String),
     Headline(usize, String),
+    Outline(PathBuf, String),
 }
 
 impl Listed {
     fn text(&self) -> &str {
         match self {
-            Listed::Url(text) | Listed::Headline(_, text) => text,
+            Listed::Url(text) | Listed::Headline(_, text) | Listed::Outline(_, text) => text,
         }
     }
 }
@@ -796,7 +804,7 @@ fn line_of(cells: impl IntoIterator<Item = (char, Style)>) -> Line<'static> {
 pub struct App {
     ed: Editor,
     file: OutlineFile,
-    /// The file as named on the command line, for the status line.
+    /// The current filename for the status line.
     name: String,
     look: Look,
     message: String,
@@ -809,10 +817,8 @@ pub struct App {
     help_pages: usize,
     /// A text that `c-c` copied, on its way to the host's clipboard.
     copied: Option<String>,
-    /// The URLs of a note, listed in the outline's place for `a-u` to open one
-    /// of, or the headlines that begin with a WikiWord, for it to go to one;
-    /// and the one chosen.
-    urls: Option<(Vec<Listed>, usize)>,
+    /// The list of links, WikiWord targets or outlines and the chosen row.
+    choices: Option<(Vec<Listed>, usize)>,
     /// The filters, listed in the outline's place for `a-f` to run one of:
     /// the row that is chosen.
     filters: Option<usize>,
@@ -895,7 +901,7 @@ impl App {
             help: None,
             help_pages: 1,
             copied: None,
-            urls: None,
+            choices: None,
             filters: None,
             lost: None,
             lost_page: 1,
@@ -970,7 +976,7 @@ impl App {
     /// ignores a paste. On a headline, ask where a pasted URL should go.
     fn paste(&mut self, text: &str) {
         let list = self.help.is_some()
-            || self.urls.is_some()
+            || self.choices.is_some()
             || self.lost.is_some()
             || self.filters.is_some();
         if list
@@ -1144,10 +1150,10 @@ impl App {
     }
 
     /// What the status line asks while `asking` is open.
-    fn question(&self, asking: Asking) -> String {
+    fn question(&self, asking: &Asking) -> String {
         match asking {
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
-            Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+            Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
             Asking::MakeHeadline => {
                 let word = self.wiki_word.as_deref().unwrap_or_default();
                 format!("No headline begins with {word}. Make one? (Y/N)")
@@ -1264,31 +1270,35 @@ impl App {
             };
             return;
         }
-        // While the list of URLs is up, the keys choose one and open or copy
-        // it; no other key does anything.
-        if let Some((urls, chosen)) = &mut self.urls {
+        // One picker for outlines, URLs and WikiWord targets.
+        if let Some((items, chosen)) = &mut self.choices {
             let ctrl = key.ctrl && !key.alt && !key.shift;
             self.message.clear();
             match key.base {
                 Base::Up => *chosen = chosen.saturating_sub(1),
-                Base::Down => *chosen = (*chosen + 1).min(urls.len() - 1),
+                Base::Down => *chosen = (*chosen + 1).min(items.len() - 1),
+                Base::Home if matches!(items.first(), Some(Listed::Outline(..))) => *chosen = 0,
+                Base::End if matches!(items.first(), Some(Listed::Outline(..))) => {
+                    *chosen = items.len() - 1
+                }
                 Base::Char('c') if ctrl => {
-                    if let Listed::Url(url) = &urls[*chosen] {
+                    if let Listed::Url(url) = &items[*chosen] {
                         self.copied = Some(url.clone());
                         self.say("Copied the URL");
                     }
                 }
                 Base::Enter => {
-                    let chosen = urls.swap_remove(*chosen);
-                    self.urls = None;
+                    let chosen = items.swap_remove(*chosen);
+                    self.choices = None;
                     match chosen {
                         Listed::Url(url) => self.open(&url),
+                        Listed::Outline(path, _) => self.save(AfterSave::Switch(path), false),
                         Listed::Headline(at, _) => {
                             self.ed.go_to_headline(at);
                         }
                     }
                 }
-                Base::Esc => self.urls = None,
+                Base::Esc => self.choices = None,
                 _ => {}
             }
             return;
@@ -1329,7 +1339,7 @@ impl App {
         if self.lost.is_some() {
             return self.lost_key(key);
         }
-        if let Some(asking) = self.asking {
+        if self.asking.is_some() {
             if key.ctrl || key.alt {
                 return;
             }
@@ -1338,10 +1348,10 @@ impl App {
                 Base::Char('n' | 'N') | Base::Esc => false,
                 _ => return,
             };
-            self.asking = None;
+            let asking = self.asking.take().expect("a question is open");
             match (asking, yes) {
                 (Asking::Abandon, true) => self.leaving = true,
-                (Asking::Overwrite { leave }, true) => self.write(leave, true),
+                (Asking::Overwrite(after), true) => self.save(after, true),
                 (Asking::MakeHeadline, true) => {
                     let word = self.wiki_word.take().unwrap_or_default();
                     self.ed.make_headline(&word);
@@ -1368,8 +1378,8 @@ impl App {
         match outcome {
             Outcome::Done | Outcome::Prefix | Outcome::Date | Outcome::DateAtEnd => {}
             Outcome::ReadOnly => self.refuse_read_only(),
-            Outcome::Save => self.save(false),
-            Outcome::Leave if self.ed.changed() => self.save(true),
+            Outcome::Save => self.save(AfterSave::Stay, false),
+            Outcome::Leave if self.ed.changed() => self.save(AfterSave::Leave, false),
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
@@ -1425,6 +1435,8 @@ impl App {
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::Url => self.url(),
             Outcome::Follow(target) => self.follow(&target),
+            Outcome::OpenOutline(name) => self.open_outline(name.as_deref()),
+            Outcome::NoOutlineName => self.refuse("Type an outline filename or press Esc"),
             Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
@@ -1643,7 +1655,7 @@ impl App {
             (0, None) if self.ed.note().is_some() => self.refuse("No URL in this note"),
             (0, None) => self.refuse("No URL in this headline's note"),
             (1, _) => self.open(&urls.remove(0)),
-            _ => self.urls = Some((urls.into_iter().map(Listed::Url).collect(), 0)),
+            _ => self.choices = Some((urls.into_iter().map(Listed::Url).collect(), 0)),
         }
     }
 
@@ -1662,7 +1674,40 @@ impl App {
             }
             _ => {
                 let listed = |(at, text)| Listed::Headline(at, text);
-                self.urls = Some((wiki.headlines.into_iter().map(listed).collect(), 0));
+                self.choices = Some((wiki.headlines.into_iter().map(listed).collect(), 0));
+            }
+        }
+    }
+
+    /// Ctrl+O switches outlines. F2 and Alt+U still follow references.
+    fn open_outline(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            if name.trim().is_empty() || name.contains("://") || name.chars().any(char::is_control)
+            {
+                return self.refuse("Expected an outline filename");
+            }
+            let path = self.file.beside(name, &self.home);
+            if !is_outline(&path) {
+                return self.refuse("Expected an .OTL file");
+            }
+            return self.save(AfterSave::Switch(path), false);
+        }
+        match self.file.other_outlines() {
+            Err(e) => self.refuse(format!("Cannot list outlines: {e}")),
+            Ok(paths) if paths.is_empty() => self.refuse("No other .OTL files in this directory"),
+            Ok(paths) => {
+                let items = paths
+                    .into_iter()
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .replace(char::is_control, "?");
+                        Listed::Outline(path, name)
+                    })
+                    .collect();
+                self.choices = Some((items, 0));
             }
         }
     }
@@ -1733,31 +1778,69 @@ impl App {
         );
     }
 
-    fn save(&mut self, leave: bool) {
-        if self.file.read_only_reason().is_some() {
-            return self.refuse_read_only();
-        }
-        if self.file.is_kept() {
-            // A version that a save kept stays as it was.
-            self.refuse("A kept version is not saved over: c-k q leaves it as it is");
+    fn save(&mut self, after: AfterSave, confirmed: bool) {
+        // Validate and lock the destination before touching the current file.
+        // An overwrite question keeps just the path. On Y we read it afresh.
+        let next = if let AfterSave::Switch(path) = &after {
+            let opened = self.file.open_other(path).and_then(|(file, bytes)| {
+                let editor = Editor::open(Some(&bytes), file.read_only_reason().is_some())?;
+                Ok((file, editor))
+            });
+            match opened {
+                Ok(next) => {
+                    self.ed.set_clock(Clock::of((self.now)()));
+                    self.ed.prepare_switch();
+                    if self.ed.date_unfit() {
+                        return self
+                            .refuse("No room for the date: a headline holds 254 characters");
+                    }
+                    Some(next)
+                }
+                Err(e) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    return self
+                        .refuse(format!("Cannot open {name}: {e}").replace(char::is_control, "?"));
+                }
+            }
         } else {
-            self.write(leave, false);
-        }
-    }
+            None
+        };
 
-    fn write(&mut self, leave: bool, confirmed: bool) {
-        match self.file.save(&self.ed.to_otl(), confirmed) {
-            Ok(Save::Changed) => self.asking = Some(Asking::Overwrite { leave }),
-            Ok(Save::SavedWithConcurrentVersion(path)) => {
-                self.ed.set_changed(false);
-                self.say(format!("Saved. Concurrent edit kept at {}", path.display()));
+        // Like Esc, switching writes only an edited outline. Explicit saves
+        // also write cursor and fold changes, even with no changed dot.
+        if next.is_none() || self.ed.changed() {
+            if self.file.read_only_reason().is_some() {
+                return self.refuse_read_only();
             }
-            Ok(Save::Saved) => {
-                self.ed.set_changed(false);
-                self.say("Saved");
-                self.leaving = leave;
+            if self.file.is_kept() {
+                return self.refuse("A kept version is not saved over: c-k q leaves it as it is");
             }
-            Err(e) => self.refuse(format!("Not saved: {e}")),
+            match self.file.save(&self.ed.to_otl(), confirmed) {
+                Ok(Save::Changed) => {
+                    self.asking = Some(Asking::Overwrite(after));
+                    return;
+                }
+                Ok(Save::SavedWithConcurrentVersion(path)) => {
+                    self.ed.set_changed(false);
+                    return self.say(format!("Saved. Concurrent edit kept at {}", path.display()));
+                }
+                Ok(Save::Saved) => {
+                    self.ed.set_changed(false);
+                    self.say("Saved");
+                }
+                Err(e) => return self.refuse(format!("Not saved: {e}")),
+            }
+        }
+        match after {
+            AfterSave::Stay => {}
+            AfterSave::Leave => self.leaving = true,
+            AfterSave::Switch(path) => {
+                let (file, editor) = next.expect("validated destination");
+                self.ed.switch_to(editor);
+                self.name = path.to_string_lossy().replace(char::is_control, "?");
+                self.say(file.read_only_reason().unwrap_or(""));
+                self.file = file;
+            }
         }
     }
 
@@ -1808,14 +1891,17 @@ impl App {
         let (status, question_end) = self.status_line(width);
         let mut lines = vec![status];
         lines.extend(key_list.into_iter().map(line_of));
-        // So does the list of a note's URLs, the chosen one under the bar. It
+        // So does the picker, the chosen one under the bar. It
         // moves up as far as it must for that one to show.
         let mut chosen_row = None;
-        if let Some((urls, chosen)) = &self.urls {
+        if let Some((items, chosen)) = &self.choices {
             let first = (chosen + 2).saturating_sub(height);
             chosen_row = Some(1 + chosen - first);
-            for (n, url) in urls.iter().enumerate().skip(first).take(height - 1) {
-                let cells = [' ', ' '].into_iter().chain(url.text().chars()).take(width);
+            for (n, item) in items.iter().enumerate().skip(first).take(height - 1) {
+                let cells = [' ', ' ']
+                    .into_iter()
+                    .chain(item.text().chars())
+                    .take(width);
                 let cells: Vec<char> = cells.collect();
                 let end = if n == *chosen { width } else { cells.len() };
                 lines.push(line_of((0..end).map(|col| {
@@ -1897,7 +1983,7 @@ impl App {
             }
         }
         let listed = self.help.is_some()
-            || self.urls.is_some()
+            || self.choices.is_some()
             || self.filters.is_some()
             || options.is_some()
             || self.lost.is_some();
@@ -2046,7 +2132,7 @@ impl App {
         // and for its keys: the file's name or the note's headline says
         // nothing about a list, and is left out. The dot stays.
         let listed = self.help.is_some()
-            || self.urls.is_some()
+            || self.choices.is_some()
             || self.filters.is_some()
             || self.lost.is_some()
             || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
@@ -2151,7 +2237,7 @@ impl App {
             Some((asks, text, true)) if !text.is_empty() => Some(asks.len() + 1),
             _ => None,
         };
-        let (said, refused) = match (keys, self.asking, notice, self.ed.prefix()) {
+        let (said, refused) = match (keys, self.asking.as_ref(), notice, self.ed.prefix()) {
             (Some(keys), ..) => (keys, false),
             (None, None, None, _) if field.is_some() => {
                 let (asks, text, _) = field.unwrap_or_default();
@@ -2179,15 +2265,14 @@ impl App {
                     false,
                 )
             }
-            // The list of URLs says its keys, unless one of them just said more.
-            (None, None, None, None) if self.urls.is_some() && self.message.is_empty() => {
-                let headlines = self.urls.as_ref().is_some_and(|(listed, _)| {
-                    matches!(listed.first(), Some(Listed::Headline(..)))
-                });
-                match headlines {
-                    true => (HEADLINE_LIST_KEYS.to_string(), false),
-                    false => (URL_LIST_KEYS.to_string(), false),
-                }
+            // Show the picker keys unless a command just reported a result.
+            (None, None, None, None) if self.choices.is_some() && self.message.is_empty() => {
+                let keys = match self.choices.as_ref().and_then(|(items, _)| items.first()) {
+                    Some(Listed::Headline(..)) => HEADLINE_LIST_KEYS,
+                    Some(Listed::Outline(..)) => "Outlines: up, down; enter opens, esc cancels",
+                    _ => URL_LIST_KEYS,
+                };
+                (keys.to_string(), false)
             }
             (None, None, None, None) if self.filters.is_some() && self.message.is_empty() => {
                 (FILTER_KEYS.to_string(), false)
@@ -2332,7 +2417,6 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::{Buffer, Cell};
     use std::fs;
-    use std::path::PathBuf;
 
     /// A top / B mid / C deep / D deepest / B2 mid leaf / E closed leaf / F open leaf,
     /// all open but E.
@@ -3910,12 +3994,12 @@ mod tests {
         assert_eq!(draw(&mut app, 70, 6).cursor, (2, 3));
         keys(&mut app, "up x f2 c-y");
         assert_eq!(draw(&mut app, 70, 6).cursor, (2, 2));
-        assert!(app.urls.is_some());
+        assert!(app.choices.is_some());
         // c-c copies the chosen one, and the list stays.
         keys(&mut app, "c-c");
         assert_eq!(app.copied.take().as_deref(), Some("http://b.example/y"));
         assert_eq!(app.message, "Copied the URL");
-        assert!(app.urls.is_some());
+        assert!(app.choices.is_some());
         // A paste does nothing here.
         app.paste("https://d.example");
         assert!(app.asking.is_none());
@@ -3927,7 +4011,7 @@ mod tests {
         assert_eq!(draw(&mut app, 70, 6).rows[1], "  ↗A top");
         // esc leaves the list with nothing opened.
         keys(&mut app, "a-u down esc");
-        assert!(app.urls.is_none());
+        assert!(app.choices.is_none());
         assert_eq!(opened.borrow().len(), 4);
         assert_eq!(app.message, "");
 
@@ -5084,7 +5168,7 @@ mod tests {
         // Several headlines begin with the word: they are listed in the
         // outline's place, and `enter` goes to the chosen one.
         keys(&mut app, "c-pgdn home O T L space c-pgup down end a-u");
-        assert!(app.urls.is_some());
+        assert!(app.choices.is_some());
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
             rows[0].starts_with("═ ● ═ Headlines: up, down; enter goes there, esc goes back ═"),
@@ -5093,7 +5177,7 @@ mod tests {
         );
         assert_eq!(rows[1..4], ["  OTL A top", "  OTL F open leaf", ""]);
         keys(&mut app, "down enter");
-        assert!(app.urls.is_none());
+        assert!(app.choices.is_none());
         assert_eq!(app.ed.line_and_level(), Some((7, 1)));
 
         // No headline begins with the word, and the note has no URL: `a-u`
@@ -5497,6 +5581,233 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_cursor_target_keeps_arg_active_until_esc() {
+        let (mut app, _scratch) = app("switch-no-name");
+        keys(&mut app, "end f10 c-o");
+        assert!(app.refused && app.ed.argument_active());
+        keys(&mut app, "esc");
+        assert!(!app.leaving && !app.ed.argument_active());
+        keys(&mut app, "f9 f10 c-o esc");
+        assert!(app.ed.note().is_some());
+    }
+
+    #[test]
+    fn switching_dates_a_word_at_selection_time_but_cancel_leaves_it_alone() {
+        let (mut app, scratch) = app("switch-date");
+        fs::write(scratch.dir.join("other.OTL"), OUTLINE).unwrap();
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "end space @ t o d a y c-o esc");
+        assert_eq!(app.ed.current().unwrap().text, b"A top @today");
+        keys(&mut app, "c-o");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945 + 86_400);
+        keys(&mut app, "enter");
+        let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
+        assert_eq!(
+            saved.current().unwrap().text,
+            format!("A top @{}", day_after(86_400)).as_bytes()
+        );
+    }
+
+    #[test]
+    fn outline_picker_excludes_aliases_and_cancel_keeps_the_open_note() {
+        let (mut app, scratch) = app("outline-picker");
+        keys(&mut app, "c-o");
+        assert!(app.refused && app.message.contains("No other"));
+        fs::write(scratch.dir.join("x.txt"), OUTLINE).unwrap();
+        fs::create_dir(scratch.dir.join("folder.OTL")).unwrap();
+        std::os::unix::fs::symlink(&scratch.path, scratch.dir.join("alias.OTL")).unwrap();
+        fs::hard_link(&scratch.path, scratch.dir.join("hard.otl")).unwrap();
+        for name in ["Z.OTL", "alpha.otl", "middle.OtL"] {
+            fs::write(scratch.dir.join(name), OUTLINE).unwrap();
+        }
+        keys(&mut app, "down a-[ f9 x c-o");
+        let view = draw(&mut app, 70, 6);
+        assert!(view.rows[0].contains("Outlines:"));
+        assert_eq!(
+            &view.rows[1..5],
+            ["  alpha.otl", "  middle.OtL", "  Z.OTL", ""]
+        );
+        assert_eq!(view.cursor, (2, 1));
+        app.paste("ignored");
+        keys(&mut app, "end");
+        let small = draw(&mut app, 40, 3);
+        assert_eq!(small.rows[2], "  Z.OTL");
+        keys(&mut app, "esc");
+        assert!(app.choices.is_none() && !app.leaving && app.ed.note().is_some());
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"x"[..]));
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        let edited = app.ed.to_otl();
+        keys(&mut app, "c-o end home down enter");
+        assert!(app.name.ends_with("middle.OtL"));
+        assert_eq!(fs::read(&scratch.path).unwrap(), edited);
+        assert_eq!(scratch.kept(), [OUTLINE]);
+        assert!(app.ed.hoisted().is_none() && app.ed.note().is_none());
+        assert!(!app.ed.changed() && !app.leaving);
+        keys(&mut app, "a-bksp");
+        assert!(app.refused && !app.ed.changed());
+    }
+
+    #[test]
+    fn switching_preserves_session_text_search_and_indent_and_transfers_the_lock() {
+        let (mut app, scratch) = app("switch-session");
+        let path = scratch.dir.join("new file.OTL");
+        fs::write(&path, OUTLINE).unwrap();
+        app.ed.set_indent(5);
+        keys(&mut app, "kp-center right kp+ f10 m i d f3 f10");
+        app.paste("\"new file.OTL\"");
+        keys(&mut app, "c-o");
+        assert_eq!(app.name, path.to_str().unwrap());
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        assert!(scratch.kept().is_empty());
+        assert!(OutlineFile::open(&scratch.path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_none());
+        assert!(OutlineFile::open(&path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_some());
+        keys(&mut app, "a-d");
+        assert_eq!(app.ed.argument_field().unwrap().text, b"\"new file.OTL\"");
+        keys(&mut app, "esc f3");
+        assert_eq!(app.ed.current().unwrap().text, b"B mid");
+        assert_eq!(app.ed.cursor_col(), 10);
+        keys(&mut app, "end ins esc");
+        assert!(app.leaving);
+        assert_eq!(
+            Editor::from_otl(&fs::read(&path).unwrap())
+                .unwrap()
+                .headlines()[1]
+                .text,
+            b"B midA"
+        );
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+    }
+
+    #[test]
+    fn outline_names_can_come_from_cursor_selection_home_or_relative_path() {
+        let (mut app, scratch) = app("switch-paths");
+        app.home = scratch.dir.to_string_lossy().into_owned();
+        let subdir = scratch.dir.join("sub");
+        fs::create_dir(&subdir).unwrap();
+        let other = subdir.join("other.OTL");
+        fs::write(&other, OUTLINE).unwrap();
+        app.paste("see sub/other.OTL ");
+        keys(&mut app, "home right right right right f10 c-o");
+        assert_eq!(app.file.folder(), subdir);
+        keys(&mut app, "f9");
+        app.paste("../T");
+        keys(&mut app, "home f10 right right right right c-o");
+        assert_eq!(app.file.folder(), scratch.dir);
+        assert_eq!(app.ed.current().unwrap().text, b"see sub/other.OTL A top");
+        keys(&mut app, "f10");
+        app.paste("~/sub/other");
+        keys(&mut app, "c-o");
+        assert_eq!(app.file.folder(), subdir);
+        keys(&mut app, "f10");
+        app.paste(scratch.path.to_str().unwrap());
+        keys(&mut app, "c-o");
+        assert_eq!(app.file.folder(), scratch.dir);
+    }
+
+    #[test]
+    fn bad_destination_and_failed_save_keep_edits_and_the_original_lock() {
+        let (mut app, scratch) = app("switch-failed");
+        let target = scratch.dir.join("bad.OTL");
+        fs::write(&target, b"invalid").unwrap();
+        keys(&mut app, "x");
+        let edited = app.ed.to_otl();
+        for name in [
+            "T.OTL",
+            "missing.OTL",
+            "bad.OTL",
+            "file.txt",
+            "https://a.example/x.OTL",
+        ] {
+            keys(&mut app, "f10");
+            app.paste(name);
+            keys(&mut app, "c-o");
+            assert!(app.refused && app.ed.changed(), "{name}");
+            assert_eq!(app.ed.to_otl(), edited);
+            assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        }
+        assert!(!scratch.dir.join("missing.OTL").exists());
+        fs::write(&target, OUTLINE).unwrap();
+        fs::write(scratch.dir.join(".kbackup"), b"not a directory").unwrap();
+        keys(&mut app, "c-o enter");
+        assert!(app.refused && app.message.contains("Not saved"));
+        assert!(app.ed.changed() && app.name == "T.OTL");
+        assert_eq!(app.ed.to_otl(), edited);
+        assert!(OutlineFile::open(&scratch.path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_some());
+        assert!(OutlineFile::open(&target)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_none());
+    }
+
+    #[test]
+    fn switching_rechecks_the_target_after_an_overwrite_question() {
+        let (mut app, scratch) = app("switch-conflict");
+        let other = scratch.dir.join("other.OTL");
+        fs::write(&other, OUTLINE).unwrap();
+        fs::write(&scratch.path, b"outside").unwrap();
+        keys(&mut app, "x c-o enter");
+        assert!(matches!(
+            app.asking,
+            Some(Asking::Overwrite(AfterSave::Switch(_)))
+        ));
+        keys(&mut app, "n");
+        assert!(!app.leaving && app.ed.changed());
+        keys(&mut app, "c-o enter");
+        fs::remove_file(&other).unwrap();
+        keys(&mut app, "y");
+        assert!(app.refused && app.ed.changed());
+        assert_eq!(fs::read(&scratch.path).unwrap(), b"outside");
+        fs::write(&other, OUTLINE).unwrap();
+        keys(&mut app, "c-o enter");
+        let mut fresh = Editor::new();
+        fresh.paste("new target").unwrap();
+        fs::write(&other, fresh.to_otl()).unwrap();
+        keys(&mut app, "y");
+        assert_eq!(app.ed.current().unwrap().text, b"new target");
+        assert_eq!(scratch.kept(), [b"outside".to_vec()]);
+        assert_eq!(
+            Editor::from_otl(&fs::read(&scratch.path).unwrap())
+                .unwrap()
+                .current()
+                .unwrap()
+                .text,
+            b"xA top"
+        );
+    }
+
+    #[test]
+    fn switching_to_a_locked_outline_and_back_respects_both_access_modes() {
+        let (mut app, scratch) = app("switch-lock");
+        let other = scratch.dir.join("other.OTL");
+        fs::write(&other, OUTLINE).unwrap();
+        let (_writer, _) = OutlineFile::open(&other).unwrap();
+        keys(&mut app, "x c-o enter");
+        assert!(app.file.read_only_reason().is_some());
+        assert!(draw(&mut app, 100, 6).rows[0].contains("Read-only"));
+        keys(&mut app, "z");
+        assert!(app.refused && !app.ed.changed());
+        keys(&mut app, "c-o enter");
+        assert!(app.file.read_only_reason().is_none());
+        assert_eq!(app.ed.current().unwrap().text, b"xA top");
+        keys(&mut app, "z");
+        assert!(app.ed.changed());
+        assert_eq!(fs::read(other).unwrap(), OUTLINE);
+    }
+
+    #[test]
     fn arg_opens_explicit_urls_paths_and_wiki_words() {
         let (mut app, scratch) = app("arg-link");
         let opened = opened(&mut app);
@@ -5700,7 +6011,7 @@ mod tests {
         let (mut app, scratch) = app("overwrite");
         fs::write(&scratch.path, b"someone else wrote this meanwhile").unwrap();
         keys(&mut app, "c-kp- f10 f10 f10 f2");
-        assert_eq!(app.asking, Some(Asking::Overwrite { leave: false }));
+        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Stay)));
         assert_eq!(
             fs::read(&scratch.path).unwrap(),
             b"someone else wrote this meanwhile"

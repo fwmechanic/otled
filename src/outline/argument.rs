@@ -75,6 +75,10 @@ impl Editor {
         key.alt && !key.ctrl && !key.shift && key.base == Base::Char('d')
     }
 
+    pub(super) fn opens_outline(key: Key) -> bool {
+        key.ctrl && !key.alt && !key.shift && key.base == Base::Char('o')
+    }
+
     pub(super) fn desktop_key(key: Key) -> bool {
         !key.shift
             && match key.base {
@@ -143,6 +147,7 @@ impl Editor {
             && !start
             && !recall
             && !Self::desktop_key(key)
+            && !Self::opens_outline(key)
             && !(plain && matches!(key.base, Base::F(2..=4) | Base::Insert))
         {
             return None;
@@ -169,8 +174,10 @@ impl Editor {
         let done = match key.base {
             Base::F(3) if plain => self.find_direction(Direction::Forward),
             Base::F(4) if plain => self.find_direction(Direction::Backward),
-            Base::F(2) if plain => self.follow_argument(),
-            Base::Char('u') if alt => self.follow_argument(),
+            Base::Char('o') if ctrl && !self.argument_active() => Outcome::OpenOutline(None),
+            Base::Char('o') if ctrl => self.follow_argument(true),
+            Base::F(2) if plain => self.follow_argument(false),
+            Base::Char('u') if alt => self.follow_argument(false),
             Base::Insert
                 if plain && self.argument_active() && self.argument_selection().is_none() =>
             {
@@ -306,7 +313,7 @@ impl Editor {
             .get_or_insert_with(|| Field::with(Vec::new()))
     }
 
-    fn follow_argument(&mut self) -> Outcome {
+    fn follow_argument(&mut self, outline: bool) -> Outcome {
         let target = if let Some(range) = self.argument_selection() {
             let lines = self.selected_text(range);
             let [line] = lines.as_slice() else {
@@ -316,21 +323,31 @@ impl Editor {
         } else if let Some(field) = self.argument_field() {
             Some(field.text.iter().copied().map(screen_char).collect())
         } else {
-            self.target_at_cursor()
+            self.target_at_cursor(outline)
         };
+        if outline && target.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            // Leave Arg active so a filename can still be typed or canceled.
+            return Outcome::NoOutlineName;
+        }
         self.finish_argument();
-        target.map_or(Outcome::Url, |target| {
-            let text = target.trim();
-            let quoted = ['\'', '"']
-                .into_iter()
-                .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
-            Outcome::Follow(quoted.unwrap_or(text).to_owned())
-        })
+        let Some(target) = target else {
+            return Outcome::Url;
+        };
+        let text = target.trim();
+        let quoted = ['\'', '"']
+            .into_iter()
+            .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
+        let target = quoted.unwrap_or(text).to_owned();
+        if outline {
+            Outcome::OpenOutline(Some(target))
+        } else {
+            Outcome::Follow(target)
+        }
     }
 
     /// With no explicit argument, read the target from the cursor. Quotes
     /// can group a path that contains spaces.
-    fn target_at_cursor(&self) -> Option<String> {
+    fn target_at_cursor(&self, outline: bool) -> Option<String> {
         let at = self.argument_place()?;
         let bytes = &self.argument_line(at)[at.at..];
         let tail: String = bytes.iter().copied().map(screen_char).collect();
@@ -339,6 +356,11 @@ impl Editor {
             if let Some((quoted, _)) = tail[1..].split_once(quote) {
                 return Some(quoted.to_owned());
             }
+        }
+        // Ctrl+O reads from the cursor, including dots and path separators.
+        // Only the link commands look behind the cursor for a URL.
+        if outline {
+            return tail.split_whitespace().next().map(str::to_owned);
         }
         self.url_at_cursor()
             .or_else(|| {
