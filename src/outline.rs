@@ -365,6 +365,8 @@ pub enum Outcome {
     Abandon,
     /// `f1`: show the list of keys (`Editor::key_list`).
     Help,
+    /// Ask which key to describe, without executing it.
+    Tell,
     /// Export the supplied text to the desktop.
     Export(String),
     /// Import desktop text into the session clipboard.
@@ -2011,10 +2013,11 @@ impl Editor {
         } else {
             self.keymap.resolve(self.view(), form, self.prefix, key)
         };
-        // An extra Esc must not even break a run of typing or reset find.
-        if input == Input::Run(Command::ExitHint) {
+        // Asking about a key or the exit shortcut must not break a run of
+        // typing, expand a date or reset find.
+        if let Input::Run(cmd @ (Command::ExitHint | Command::Tell)) = input {
             self.prefix = None;
-            return Outcome::ExitHint;
+            return self.execute(cmd, form);
         }
         let policy = input.date_policy(form);
         let here = (policy != DatePolicy::Keep)
@@ -2024,7 +2027,13 @@ impl Editor {
         if let Some(word) = here.filter(|_| policy == DatePolicy::Before) {
             self.date_step(word, None);
         }
-        let done = self.one_step(|ed| ed.do_key(key, input, form));
+        // A prefix alone has no undo boundary. Its completion may be Tell.
+        let done = if matches!(input, Input::Prefix(_)) {
+            self.prefix = Some(key);
+            Outcome::Prefix
+        } else {
+            self.one_step(|ed| ed.do_key(key, input, form))
+        };
         if let Some(word) = here.filter(|_| policy == DatePolicy::OnLeaving) {
             if self.word_here() != Some(word) {
                 self.date_step(word, was);
@@ -3262,7 +3271,6 @@ impl Editor {
         let outcome = self.take_key(key, input, form);
         if !held
             && !matches!(outcome, Outcome::NoMatch | Outcome::ClipText)
-            && self.prefix.is_none()
             && self.prompt.is_none()
             && self.argument.is_none()
         {
@@ -3292,11 +3300,7 @@ impl Editor {
             note.end_typing();
         }
         match input {
-            Input::Modal => unreachable!("handled above"),
-            Input::Prefix(_) => {
-                self.prefix = Some(key);
-                Outcome::Prefix
-            }
+            Input::Modal | Input::Prefix(_) => unreachable!("handled before dispatch"),
             Input::Run(command) => self.execute(command, form),
             Input::Ignore => Outcome::Done,
             Input::Cancel => {
@@ -3325,6 +3329,7 @@ impl Editor {
             }
             Abandon => Outcome::Abandon,
             Help => Outcome::Help,
+            Tell => Outcome::Tell,
             Lost => Outcome::Lost,
             WriteBlock => self.write_asks(),
             Date => Outcome::Date,

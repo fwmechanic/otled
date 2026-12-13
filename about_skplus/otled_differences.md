@@ -34,6 +34,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `kp-center`, `f10` | start Arg for a selection or editable text |
 | `as-c` | copy a selection to the session clipboard |
 | `a-y` | use the first line of the desktop clipboard as an editable argument |
+| `a-t` | Tell shows what the next key or two-key sequence does in the current view without running it |
 
 The first four are for a keyboard without a numeric keypad.
 

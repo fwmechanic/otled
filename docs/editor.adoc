@@ -7,6 +7,18 @@ started. Press `f1` in `otled` for the key list. The
 link:../about_skplus/otled_differences.md[behavior reference] documents how
 the editor departs from Sidekick Plus.
 
+== Inspecting a key
+
+Press *Alt+T* (`a-t`, _Tell_) in the outline or a note, then press the
+key you want to check. For a two-key command such as `c-k d`, press both
+keys in sequence. Tell shows the command and its argument forms on the
+status line without running it. Even `esc` and `c-4` are safe to inspect.
+
+For example, `a-t f2` shows `OpenTarget (bare, empty Arg, text, selection)`
+and `Save (Arg x3)`. _Bare_ means you pressed the key by itself.
+_Empty Arg_ means you pressed Arg without typing or selecting anything.
+_Selection_ covers one line and _stream_ spans multiple lines in a note.
+
 == Headlines and notes
 
 `otled` uses SKPlus's keys to move through the outline, edit headline text,

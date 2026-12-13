@@ -39,9 +39,11 @@ enum AfterSave {
     Switch(PathBuf),
 }
 
-/// A question on the status line, answered with Y or N.
+/// A question on the status line.
 #[derive(Debug, PartialEq)]
 enum Asking {
+    /// Tell reads a key or a two-key sequence. Other questions take Y or N.
+    Tell { first: Option<Key>, prompt: String },
     /// `c-k q` with changes not saved.
     Abandon,
     /// The file is no longer what otled read or wrote.
@@ -1201,6 +1203,7 @@ impl App {
     /// What the status line asks while `asking` is open.
     fn question(&self, asking: &Asking) -> String {
         match asking {
+            Asking::Tell { prompt, .. } => prompt.clone(),
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
             Asking::MakeHeadline => {
@@ -1407,6 +1410,16 @@ impl App {
         if self.lost.is_some() {
             return self.lost_key(key);
         }
+        if let Some(Asking::Tell { first, prompt }) = &mut self.asking {
+            let text = self.ed.keymap().tell(self.ed.view(), first, key);
+            if first.is_some() {
+                *prompt = text;
+            } else {
+                self.asking = None;
+                self.say(text);
+            }
+            return;
+        }
         if self.asking.is_some() {
             if key.ctrl || key.alt {
                 return;
@@ -1418,6 +1431,7 @@ impl App {
             };
             let asking = self.asking.take().expect("a question is open");
             match (asking, yes) {
+                (Asking::Tell { .. }, _) => unreachable!("handled above"),
                 (Asking::Abandon, true) => self.leaving = true,
                 (Asking::Overwrite(after), true) => self.save(after, true),
                 (Asking::MakeHeadline, true) => {
@@ -1460,6 +1474,12 @@ impl App {
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
             Outcome::Help => self.help = Some(0),
+            Outcome::Tell => {
+                self.asking = Some(Asking::Tell {
+                    first: None,
+                    prompt: "Tell: press a key".into(),
+                });
+            }
             Outcome::Export(text) => {
                 self.copied = Some(text);
                 self.say("Exported to the desktop clipboard");
@@ -2939,6 +2959,95 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Red),
             cols(14, 49, 0)
         );
+    }
+
+    #[test]
+    fn tell_inspects_a_sequence_without_saving_or_interrupting_typing() {
+        let (mut app, scratch) = app("tell");
+        keys(&mut app, "end space @ w e d a-t");
+        assert!(draw(&mut app, 80, 6).rows[0].contains("Tell: press a key"));
+        app.paste("https://example.org/?x");
+        keys(&mut app, "c-k");
+        assert!(draw(&mut app, 80, 6).rows[0].contains("c-k  Press the second key"));
+        app.paste("ignored");
+        keys(&mut app, "c-d");
+        assert_eq!(app.message, "c-k d  Save (bare)");
+        assert!(app.ed.prefix().is_none() && app.asking.is_none());
+        keys(&mut app, "a-t c-4");
+        assert_eq!(app.message, "c-4  Exit (bare)");
+        assert!(!app.leaving && scratch.kept().is_empty());
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        assert_eq!(app.ed.headlines()[0].text, b"A top @wed");
+        keys(&mut app, "x a-bksp");
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn tell_reports_all_forms_in_the_current_view() {
+        let (mut app, _scratch) = app("tell-views");
+        for (key, expected) in [
+            (
+                "f2",
+                "F2  OpenTarget (bare, empty Arg, text, selection)  Save (Arg x3)",
+            ),
+            ("kp+", "kp+  OpenOneLevel (bare)  Copy (selection)"),
+            ("c-s", "c-s  Reverse (bare, selection)"),
+            ("a-t", "a-t  Tell (bare)"),
+            ("x", "x  type 'x' (bare)"),
+            ("—", "—  type '-' (bare)"),
+            ("€", "€  unsupported character (bare)"),
+            ("f6", "F6  unassigned"),
+            ("c-q x", "c-q x  unassigned"),
+        ] {
+            keys(&mut app, &format!("a-t {key}"));
+            assert!(draw(&mut app, 80, 6).rows[0].contains(expected), "{key}");
+        }
+        assert!(!app.ed.changed());
+        keys(&mut app, "f9 a a-t esc");
+        assert_eq!(app.message, "esc  CloseNote (bare)");
+        keys(&mut app, "a-t kp+");
+        assert_eq!(
+            app.message,
+            "kp+  type '+' (bare)  Copy (selection, stream)"
+        );
+        keys(&mut app, "a-t c-k d");
+        assert_eq!(app.message, "c-k d  unassigned");
+        keys(&mut app, "b a-bksp");
+        assert!(app.ed.note().is_some() && !app.ed.changed());
+    }
+
+    #[test]
+    fn a_two_key_tell_binding_preserves_typing_in_both_views() {
+        let (mut app, _scratch) = app("tell-prefix");
+        for open in ["", "f9"] {
+            keys(&mut app, open);
+            app.ed
+                .rebind(app.ed.view(), EditorCommand::Tell, &[Form::Bare], "c-p t")
+                .unwrap();
+            keys(&mut app, "a c-p t c-k q");
+            assert!(app.asking.is_none() && app.ed.prefix().is_none());
+            assert!(!app.leaving);
+            keys(&mut app, "b a-bksp");
+            assert!(!app.ed.changed(), "{:?}", app.ed.view());
+        }
+    }
+
+    #[test]
+    fn tell_follows_reassigned_keys_and_argument_forms() {
+        use otl::command::{Command as Cmd, View};
+        let (mut app, _scratch) = app("tell-remapped");
+        app.ed
+            .rebind(View::Outline, Cmd::Tell, &[Form::Bare], "F6")
+            .unwrap();
+        app.ed
+            .rebind(View::Outline, Cmd::Reverse, &[Form::Selection], "c-p r")
+            .unwrap();
+        keys(&mut app, "f6 a-t");
+        assert_eq!(app.message, "a-t  unassigned");
+        keys(&mut app, "f6 c-s");
+        assert_eq!(app.message, "c-s  Reverse (bare)");
+        keys(&mut app, "f6 c-p R");
+        assert_eq!(app.message, "c-p r  Reverse (selection)");
     }
 
     #[test]

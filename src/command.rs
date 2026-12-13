@@ -3,6 +3,7 @@
 //! fall through to an editor command.
 
 use crate::key::{Base, Key, KeyGroup};
+use crate::outline::{cp437_byte, screen_char};
 use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +132,7 @@ commands! {
     Exit [Bare] "c-4" "Save changes and exit";
     ExitHint [Bare] "esc" "Show the exit key";
     Abandon [Bare] "c-k q" "Leave without saving";
+    Tell [Bare] "a-t" "Tell what a key does";
     Help [Bare] "F1" "This list of keys";
     PreviousLine [Bare] "up" "Go to Previous Line";
     NextLine [Bare] "down" "Go to Next Line";
@@ -393,7 +395,7 @@ impl Input {
             _ if form != Form::Bare => DatePolicy::Keep,
             Self::Run(
                 Arg | LastText | ClipText | OpenTarget | OpenOutline | Reverse | Insert | Export
-                | Import | Undo | Redo | ExitHint,
+                | Import | Undo | Redo | ExitHint | Tell,
             ) => DatePolicy::Keep,
             Self::Type(_)
             | Self::Run(PreviousChar | NextChar | DeleteChar | DeletePreviousChar) => {
@@ -455,6 +457,49 @@ impl Keymap {
             .iter()
             .find(|row| row.command == command && row.forms.contains(&form))
             .map(|row| row.keys[0].label())
+    }
+
+    /// Describe the actual assignments in this view, including keys shared
+    /// by several commands. Keep a two-key sequence local to the question.
+    pub fn tell(&self, view: View, pending: &mut Option<Key>, key: Key) -> String {
+        let first = pending.take();
+        let label = Chord::new(first, key).label();
+        let mut descriptions = Vec::new();
+        let mut commands: Vec<(Command, Vec<&str>)> = Vec::new();
+        for (form, name) in [
+            (Form::Bare, "bare"),
+            (Form::Empty, "empty Arg"),
+            (Form::Text, "text"),
+            (Form::Selection, "selection"),
+            (Form::Stream, "stream"),
+            (Form::Triple, "Arg x3"),
+        ] {
+            match self.resolve(view, form, first, key) {
+                Input::Run(cmd) => {
+                    if let Some((_, forms)) = commands.iter_mut().find(|(c, _)| *c == cmd) {
+                        forms.push(name);
+                    } else {
+                        commands.push((cmd, vec![name]));
+                    }
+                }
+                Input::Prefix(_) => *pending = Some(key),
+                Input::Type(c) => descriptions.push(match cp437_byte(c) {
+                    Some(byte) => format!("type {:?} (bare)", screen_char(byte)),
+                    None => "unsupported character (bare)".to_owned(),
+                }),
+                Input::Ignore => descriptions.push("ignored (bare)".to_owned()),
+                _ => {}
+            }
+        }
+        for (cmd, forms) in commands {
+            descriptions.push(format!("{} ({})", cmd.name(), forms.join(", ")));
+        }
+        if pending.is_some() {
+            descriptions.push("Press the second key".to_owned());
+        } else if descriptions.is_empty() {
+            descriptions.push("unassigned".to_owned());
+        }
+        format!("{label}  {}", descriptions.join("  "))
     }
 
     /// A modal list can borrow a subset of the editor commands. Keep
@@ -660,6 +705,7 @@ const OUTLINE: &[Group] = &[
             Exit,
             ExitHint,
             Abandon,
+            Tell,
             Help,
         ],
     ),
@@ -726,6 +772,7 @@ const NOTE: &[Group] = &[
             Forward,
             PreviousNote,
             NextNote,
+            Tell,
             Help,
         ],
     ),
