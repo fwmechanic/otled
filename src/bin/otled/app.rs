@@ -2774,7 +2774,7 @@ mod tests {
         keys(&mut view, "f9");
         assert!(view.ed.note().is_some());
         for command in [
-            "x", "enter", "tab", "c-q y", "c-y", "c-d", "c-q a", "ins", "a-bksp",
+            "x", "enter", "tab", "del", "c-y", "c-d", "c-q a", "ins", "a-bksp",
         ] {
             keys(&mut view, command);
             assert!(view.refused, "{command}");
@@ -3067,6 +3067,7 @@ mod tests {
             ("c-x", "c-x  unassigned"),
             ("c-i", "c-i  unassigned"),
             ("c-q u", "c-q u  unassigned"),
+            ("c-q y", "c-q y  unassigned"),
             ("home", "home  StartOfLine (NOARG+NULLARG+BOXARG)"),
             ("end", "end  EndOfLine (NOARG+NULLARG+BOXARG)"),
             ("del", "del  DeleteChar (NOARG+BOXARG)"),
@@ -3099,6 +3100,8 @@ mod tests {
         assert_eq!(app.message, "c-i  Tab (NOARG)");
         keys(&mut app, "a-t del");
         assert_eq!(app.message, "del  DeleteChar (NOARG+BOXARG+STREAMARG)");
+        keys(&mut app, "a-t c-q y");
+        assert_eq!(app.message, "c-q y  unassigned");
         keys(&mut app, "a-t c-k d");
         assert_eq!(app.message, "c-k d  unassigned");
         keys(&mut app, "b a-bksp");

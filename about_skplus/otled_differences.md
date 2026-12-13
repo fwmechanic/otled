@@ -74,13 +74,20 @@ on a headline without Arg.
 | `c-q e`, `c-q x` | `c-home`, `c-end` |
 | `c-q r`, `c-q c` | `c-pgup`, `c-pgdn` |
 | `c-q t` | `c-d` |
+| `c-q y` | Arg then `end del` |
 | `c-k b`, `c-k k` | `f7`, `f8` |
 
 In a note the dedicated keys leave the previous position for `c-q p`
 alone. SKPlus's letter shortcuts set it. The replay checks this difference
-in the 15 `note-position-set-` cases for delete, delete-before, down, join,
+in the 16 `note-position-set-` cases for delete, delete-before, delete-rest, down, join,
 left, line-end, line-start, note-end, note-start, page-down, page-up, right,
 up, window-end and window-start.
+
+Arg then `end del` deletes the selected suffix. In a note, spaces just
+before the selection stay in the file (`note-delete-rest-last-word`,
+`note-trail-delete-rest`). From beyond the text, `end` moves back to
+its end (`col-past-end-delete-rest`). With nothing selected, `del`
+leaves Arg active.
 
 Two SKPlus insertion commands are unassigned in the outline. The replay
 checks the resulting differences in these recordings.

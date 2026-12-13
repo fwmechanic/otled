@@ -361,13 +361,7 @@ impl Note {
         if read_only
             && matches!(
                 command,
-                NewLine
-                    | Tab
-                    | DeletePreviousChar
-                    | DeleteChar
-                    | DeleteWord
-                    | DeleteLine
-                    | DeleteRest
+                NewLine | Tab | DeletePreviousChar | DeleteChar | DeleteWord | DeleteLine
             )
         {
             return Step::ReadOnly;
@@ -377,13 +371,7 @@ impl Note {
         self.change(|note| {
             if matches!(
                 command,
-                PreviousWord
-                    | NextWord
-                    | ScrollUp
-                    | ScrollDown
-                    | DeleteWord
-                    | DeleteLine
-                    | DeleteRest
+                PreviousWord | NextWord | ScrollUp | ScrollDown | DeleteWord | DeleteLine
             ) {
                 note.previous = (note.row, note.col);
             }
@@ -543,11 +531,6 @@ impl Note {
                     self.lines[self.row].clear();
                 }
                 self.col = 0;
-            }
-            Command::DeleteRest => {
-                if self.col < len {
-                    self.delete_from(self.col, len);
-                }
             }
             _ => unreachable!("not a note edit: {command:?}"),
         }

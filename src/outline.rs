@@ -3368,7 +3368,6 @@ impl Editor {
                 DeletePreviousChar
                     | DeleteChar
                     | DeleteWord
-                    | DeleteRest
                     | InsertHeadline
                     | InsertHeadlineDeeper
                     | DeleteHeadline
@@ -3403,7 +3402,6 @@ impl Editor {
             Command::DeletePreviousChar => self.delete_previous_char(),
             Command::DeleteChar => self.delete_char(),
             Command::DeleteWord => self.delete_word(),
-            Command::DeleteRest => self.delete_rest(),
             Command::PreviousHeadline => self.previous_headline(),
             Command::NextHeadline => self.next_headline(),
             Command::PreviousScreen => self.previous_screen(),
@@ -4656,13 +4654,6 @@ impl Editor {
         }
     }
 
-    fn delete_rest(&mut self) {
-        let pos = self.pos();
-        if pos < self.text().len() {
-            self.change(|text| text.truncate(pos));
-        }
-    }
-
     // ---- the outline's shape ----
 
     /// Put the cursor at the start of a headline's text.
@@ -5252,7 +5243,7 @@ mod tests {
         wrong
     }
 
-    /// Replay the action of a retired SKPlus shortcut on its current key.
+    /// Replay the action of a retired SKPlus shortcut on its current keys.
     /// Translate only commands, never text entered into a dialog.
     fn otled_key(ed: &mut Editor, key: Key) -> Key {
         if ed.prompt.is_some() || ed.notice.is_some() || key.alt {
@@ -5267,6 +5258,12 @@ mod tests {
             (Some(Base::Char('q')), 's') => "home",
             (Some(Base::Char('q')), 'd') => "end",
             (Some(Base::Char('q')), 't') => "c-d",
+            (Some(Base::Char('q')), 'y') => {
+                // The replay loop sends the final key and checks its outcome.
+                ed.prefix = None;
+                assert_eq!(keys(ed, "f10 end"), [Outcome::Done, Outcome::Done]);
+                return Key::parse("del").unwrap();
+            }
             (Some(Base::Char('k')), 'b') => "f7",
             (Some(Base::Char('k')), 'k') => "f8",
             (None, _) if !key.ctrl => return key,
@@ -6825,8 +6822,8 @@ mod tests {
             keys(&mut ed, view);
             for name in [
                 "a-c", "c-e", "c-x", "c-r", "c-h", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
-                "c-q e", "c-q x", "c-q r", "c-q c", "c-k b", "c-k k", "as-c", "as-x", "as-d",
-                "as-u",
+                "c-q e", "c-q x", "c-q r", "c-q c", "c-q y", "c-q c-y", "c-k b", "c-k k", "as-c",
+                "as-x", "as-d", "as-u",
             ] {
                 assert!(
                     matches!(keys(&mut ed, name).last(), Some(Outcome::Unknown(_))),
@@ -8556,6 +8553,22 @@ mod tests {
     }
 
     #[test]
+    fn arg_end_delete_in_a_note_removes_only_the_selected_suffix() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "f9");
+        ed.paste("one two\nnext").unwrap();
+        keys(&mut ed, "c-pgup c-f f10 end del");
+        assert_eq!(note_of(&ed).unwrap(), "one \r\nnext");
+        assert_eq!(ed.note().unwrap().place(), (0, 4));
+        assert!(!ed.argument_active());
+        // With no suffix, Delete must not join the next line.
+        assert_eq!(keys(&mut ed, "f10 end del")[2], Outcome::NeedSelection);
+        assert_eq!(note_of(&ed).unwrap(), "one \r\nnext");
+        keys(&mut ed, "esc a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "one two\r\nnext");
+    }
+
+    #[test]
     fn arg_moves_across_note_lines_and_deletes_the_stream_as_one_edit() {
         let mut ed = Editor::new();
         keys(&mut ed, "f9");
@@ -9336,6 +9349,11 @@ mod tests {
         ),
         ("tab-at-end", &["key", "changed", "cursor"]),
         ("previous-kept-tab", &["key", "file", "rows", "changed"]),
+        // Arg End Delete moves back from a virtual column to the actual
+        // end. In notes it keeps spaces before the selection.
+        ("col-past-end-delete-rest", &["cursor"]),
+        ("note-delete-rest-last-word", &["file"]),
+        ("note-trail-delete-rest", &["file"]),
         // Dedicated movement and deletion keys leave the note's previous
         // position alone, unlike the retired SKPlus letter shortcuts.
         (
@@ -9344,6 +9362,10 @@ mod tests {
         ),
         (
             "note-position-set-delete-before",
+            &["line and col", "rows", "cursor"],
+        ),
+        (
+            "note-position-set-delete-rest",
             &["line and col", "rows", "cursor"],
         ),
         (

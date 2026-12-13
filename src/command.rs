@@ -87,7 +87,6 @@ commands! {
     DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
     DeleteChar [NOARG, BOXARG, STREAMARG] "del" "Delete character or selection";
     DeleteWord [NOARG] "c-t" "Delete Word";
-    DeleteRest [NOARG] "c-q y" "Delete rest of line";
     DeleteHeadline [NOARG] "c-y" "Delete Headline";
     Undo [NOARG] "a-bksp" "Undo last change";
     Redo [NOARG] "as-bksp" "Redo it";
@@ -676,13 +675,7 @@ const OUTLINE: &[Group] = &[
     ("Inserting", &[Date, InsertHeadline, InsertHeadlineDeeper]),
     (
         "Deleting",
-        &[
-            DeletePreviousChar,
-            DeleteChar,
-            DeleteWord,
-            DeleteRest,
-            DeleteHeadline,
-        ],
+        &[DeletePreviousChar, DeleteChar, DeleteWord, DeleteHeadline],
     ),
     ("Undo", &[Undo, Redo]),
     ("Hoist", &[Hoist, HoistBlock, Unhoist]),
@@ -764,13 +757,7 @@ const NOTE: &[Group] = &[
     ("Inserting", &[Date, NewLine, Tab]),
     (
         "Deleting",
-        &[
-            DeletePreviousChar,
-            DeleteChar,
-            DeleteWord,
-            DeleteRest,
-            DeleteLine,
-        ],
+        &[DeletePreviousChar, DeleteChar, DeleteWord, DeleteLine],
     ),
     ("Undo", &[Undo, Redo]),
     ARGUMENTS,
