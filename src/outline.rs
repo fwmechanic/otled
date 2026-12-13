@@ -5274,6 +5274,7 @@ mod tests {
             (None, 's') => "left",
             (None, 'r') => "pgup",
             (None, 'h') => "bksp",
+            (None, 't') => "c-bksp",
             (None, 'g') => "del",
             (None, 'm') => "enter",
             _ => return key,
@@ -5727,7 +5728,7 @@ mod tests {
         assert_eq!(note_of(&ed).unwrap(), "x");
         assert_eq!(keys(&mut ed, "up f9 a-bksp esc")[2], Outcome::NothingToUndo);
         // Joined again, the upper part has the note and its changes.
-        keys(&mut ed, "end c-t");
+        keys(&mut ed, "end c-bksp");
         assert_eq!(ed.headlines()[1].text, b"second");
         assert_eq!(note_of(&ed).unwrap(), "x");
         assert_eq!(keys(&mut ed, "f9 a-bksp esc")[1], Outcome::Done);
@@ -6821,7 +6822,7 @@ mod tests {
             let mut ed = editor("block-copy");
             keys(&mut ed, view);
             for name in [
-                "a-c", "c-e", "c-x", "c-r", "c-h", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
+                "a-c", "c-e", "c-x", "c-r", "c-h", "c-t", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
                 "c-q e", "c-q x", "c-q r", "c-q c", "c-q y", "c-q c-y", "c-k b", "c-k k", "as-c",
                 "as-x", "as-d", "as-u",
             ] {
@@ -6939,7 +6940,7 @@ mod tests {
             "bksp",
             "bksp",
             "del",
-            "c-t",
+            "c-bksp",
             "c-q",
             "l",
             "c-a",
@@ -10015,7 +10016,7 @@ mod tests {
             ("", "c-right", Outcome::PartsFirst),
             // `b2` joined to `a1`, from either of the two.
             ("home", "bksp", Outcome::AcrossParts),
-            ("up end", "c-t", Outcome::AcrossParts),
+            ("up end", "c-bksp", Outcome::AcrossParts),
             // `a1` alone the block, and transferred to after `deep`.
             ("c-k h up c-k l down down", "c-k v", Outcome::AcrossParts),
             // The block deleted: all the parts at once.

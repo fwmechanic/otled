@@ -277,6 +277,7 @@ mod tests {
         assert_eq!(name(KeyCode::Enter, alt, pad), "a-enter");
         assert_eq!(name(KeyCode::Char('h'), ctrl, none), "c-h");
         assert_eq!(name(KeyCode::Backspace, plain, none), "bksp");
+        assert_eq!(name(KeyCode::Backspace, ctrl, none), "c-bksp");
         assert_eq!(name(KeyCode::Left, ctrl, none), "c-left");
         assert_eq!(name(KeyCode::Home, plain, pad), "home");
         assert_eq!(name(KeyCode::Char('='), ctrl | alt, none), "ca-=");

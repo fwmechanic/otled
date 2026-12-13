@@ -70,6 +70,7 @@ on a headline without Arg.
 | `c-e`, `c-x`, `c-s`, `c-d` | `up`, `down`, `left`, `right` |
 | `c-r`, `c-c` | `pgup`, `pgdn` |
 | `c-h`, `c-g`, `c-m` | `bksp`, `del`, `enter` |
+| `c-t` | `c-bksp` (*Delete Word*, forward from the cursor) |
 | `c-q s`, `c-q d` | `home`, `end` |
 | `c-q e`, `c-q x` | `c-home`, `c-end` |
 | `c-q r`, `c-q c` | `c-pgup`, `c-pgdn` |
@@ -77,8 +78,9 @@ on a headline without Arg.
 | `c-q y` | Arg then `end del` |
 | `c-k b`, `c-k k` | `f7`, `f8` |
 
-In a note the dedicated keys leave the previous position for `c-q p`
-alone. SKPlus's letter shortcuts set it. The replay checks this difference
+In a note *Delete Word* still sets the previous position for `c-q p`.
+The dedicated keys in the following cases leave it alone where SKPlus's
+letter shortcuts set it. The replay checks this difference
 in the 16 `note-position-set-` cases for delete, delete-before, delete-rest, down, join,
 left, line-end, line-start, note-end, note-start, page-down, page-up, right,
 up, window-end and window-start.
@@ -1126,9 +1128,9 @@ Not what the handbook says:
   open headline the marking commands act on that headline only
   (`block-line`, `block-line-top`, `block-line-over-marked`).
 - `del` at the end of a headline's text does not join the next headline to
-  it. The handbook says it does, as `c-t` there does (`no-join-on-del`,
+  it. The handbook says it does, as *Delete Word* does (`no-join-on-del`,
   `no-join-on-del-type`).
-- `c-t` at the end joins the next headline also when that one has hidden
+- *Delete Word* at the end joins the next headline also when that one has hidden
   headlines, which the handbook says prevent it (`join-next-closed`,
   `join-next-kids`).
 
@@ -1181,7 +1183,7 @@ Looks like a mistake:
   `previous-after-load`). The handbook names that use of `c-q p`.
 - *Go to Previous Position* forgets where the cursor was as soon as a
   headline is opened, closed, promoted, demoted or moved, or `bksp` is
-  pressed at the start of a text or `c-t` at its end: each makes the cursor's
+  pressed at the start of a text or *Delete Word* at its end: each makes the cursor's
   own headline the previous position, also when it changes nothing or SKPlus
   refuses it (`previous-set-close`, `previous-set-promote-refused`,
   `previous-set-join-refused`).
@@ -1223,8 +1225,8 @@ Not what one expects:
 - In a note, typing before the margin never wraps the line, however long it
   gets; only a character typed beyond the margin does
   (`note-wrap-not-before-margin`, `note-wrap-wide-start`).
-- In a note `c-t` takes a word with all the spaces after it, in a headline
-  with one (`note-delete-word-two-spaces`).
+- In a note *Delete Word* removes all the spaces after the word. In a
+  headline it removes just one (`note-delete-word-two-spaces`).
 - In a note the cursor keeps off the window's last row going down, as in the
   outline, and `pgdn` can leave the note's last line alone at the top
   (`note-scroll-down-7`, `note-page-down-thrice`).

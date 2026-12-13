@@ -52,6 +52,10 @@ and make, cut, join, delete, promote, demote or move headlines.
   `enter` inserts a blank sibling after the entire branch, open or closed.
 * `a-enter` opens the headline and inserts a blank first child. Existing
   children keep their parent and follow the new child.
+* `c-bksp` deletes forward from the cursor through the end of the word.
+  It also removes one following space in a headline or all following
+  spaces in a note. On a space it deletes just the run of spaces.
+  At the end of a headline or note line it joins the next one when possible.
 * `c-y` deletes the headline. Its children move up one level if the
   headline is open. If it is closed, deleting it also deletes its hidden
   descendants. When a note or hidden descendants would be lost, otled

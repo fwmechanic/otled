@@ -86,7 +86,7 @@ commands! {
     InsertHeadlineDeeper [NOARG] "a-enter" "Insert Empty Child Headline";
     DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
     DeleteChar [NOARG, BOXARG, STREAMARG] "del" "Delete character or selection";
-    DeleteWord [NOARG] "c-t" "Delete Word";
+    DeleteWord [NOARG] "c-bksp" "Delete Word Forward";
     DeleteHeadline [NOARG] "c-y" "Delete Headline";
     Undo [NOARG] "a-bksp" "Undo last change";
     Redo [NOARG] "as-bksp" "Redo it";

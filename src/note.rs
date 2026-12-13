@@ -967,7 +967,7 @@ impl Note {
         line.extend(next);
     }
 
-    /// `c-t`. On a space: the spaces from the cursor on. On anything else: that
+    /// *Delete Word*. On a space: the spaces from the cursor on. On anything else: that
     /// character, the letters and digits right after it, and the spaces that
     /// follow (in a headline only one of them goes). At the end of a line or
     /// beyond it the next line joins this one.
@@ -1695,7 +1695,7 @@ mod tests {
             "bksp",
             "bksp",
             "del",
-            "c-t",
+            "c-bksp",
             "c-q",
             "y",
             "d",
