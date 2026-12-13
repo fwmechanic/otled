@@ -82,8 +82,8 @@ commands! {
     StartOfLine [NOARG] "home" "Go to Start of Line";
     EndOfLine [NOARG] "end" "Go to End of Line";
     Date [NOARG] "c-d" "Insert Time & Date at Cursor";
-    InsertHeadline [NOARG] "enter" "Insert Headline Current Level";
-    InsertHeadlineDeeper [NOARG] "a-enter" "Insert Headline Deeper Level";
+    InsertHeadline [NOARG] "enter" "Split Headline at Cursor";
+    InsertHeadlineDeeper [NOARG] "a-enter" "Insert Empty Child Headline";
     DeletePreviousChar [NOARG] "bksp" "Delete Previous Character";
     DeleteChar [NOARG] "del" "Delete Character";
     DeleteWord [NOARG] "c-t" "Delete Word";
