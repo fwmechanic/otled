@@ -50,9 +50,10 @@ cargo build --release
 
 Run the editor in a terminal that supports the kitty keyboard protocol.
 For WezTerm, set `enable_kitty_keyboard = true`.
-Press `f1` for the key list, `f9` to open a headline's note, and `c-k d` to
-save from the outline. To save from an open note, press keypad center or
-`f10` three times and then `f2`.
+Press `f1` for the key list and `f9` to open a headline's note.
+To save from either view, press Arg (keypad center or `f10`) once,
+then Ctrl+S. *Ctrl+S by itself swaps two characters.*
+`c-k d` also saves from the outline.
 `otled --keytest` reports how the terminal sends each key. Opening links
 uses `xdg-open`.
 

@@ -9,6 +9,18 @@ use crate::search::{Matcher, RegexTerm};
 use crate::url;
 use std::ops::Range;
 
+/// k_edit reverses the order of two or three words and their separators.
+/// Anything else reverses character by character, one CP437 byte per cell.
+fn reversed(text: &[u8]) -> Vec<u8> {
+    let word = crate::search::in_word;
+    let runs = text.chunk_by(|a, b| word(*a) == word(*b));
+    if text.first().is_some_and(|b| word(*b)) && matches!(runs.clone().count(), 3 | 5) {
+        runs.rev().flatten().copied().collect()
+    } else {
+        text.iter().rev().copied().collect()
+    }
+}
+
 pub(super) struct Argument {
     anchor: Option<Place>,
     literal: Option<Field>,
@@ -87,6 +99,16 @@ impl Editor {
         key.ctrl && !key.alt && !key.shift && key.base == Base::Char('o')
     }
 
+    pub(super) fn ctrl_s(key: Key) -> bool {
+        key.ctrl && !key.alt && !key.shift && key.base == Base::Char('s')
+    }
+
+    fn null_argument(&self) -> bool {
+        self.argument_count() == 1
+            && self.argument_field().is_none()
+            && self.argument_selection().is_none()
+    }
+
     pub(super) fn desktop_key(key: Key) -> bool {
         !key.shift
             && match key.base {
@@ -156,6 +178,7 @@ impl Editor {
             && !recall
             && !Self::desktop_key(key)
             && !Self::opens_outline(key)
+            && !Self::ctrl_s(key)
             && !(plain && matches!(key.base, Base::F(2..=4) | Base::Insert))
         {
             return None;
@@ -180,6 +203,11 @@ impl Editor {
         let ctrl = key.ctrl && !key.alt && !key.shift;
         let alt = key.alt && !key.ctrl && !key.shift;
         let done = match key.base {
+            Base::Char('s') if ctrl && self.null_argument() => {
+                self.finish_argument();
+                Outcome::Save
+            }
+            Base::Char('s') if ctrl => self.reverse(),
             Base::F(3) if plain => self.find_direction(Direction::Forward),
             Base::F(4) if plain => self.find_direction(Direction::Backward),
             Base::Char('o') if ctrl && !self.argument_active() => Outcome::OpenOutline(None),
@@ -299,6 +327,42 @@ impl Editor {
             self.text_clipboard = selected;
             Outcome::CopiedText
         }
+    }
+
+    fn reverse(&mut self) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
+        let (start, end) = if let Some(range) = self.argument_selection() {
+            if range.start.note != range.end.note {
+                return Outcome::MultilineReverse;
+            }
+            (range.start, range.end.at)
+        } else if self.argument_active() {
+            return Outcome::BadArgument;
+        } else {
+            let Some(at) = self.argument_place() else {
+                return Outcome::Done;
+            };
+            (at, at.at + 2)
+        };
+        let Some(text) = self.argument_line(start).get(start.at..end) else {
+            return Outcome::Done;
+        };
+        let replacement = reversed(text);
+        // The original selection may have included a date word. Its old
+        // positions no longer describe the text that is there now.
+        self.argument = None;
+        if let Some(note) = &mut self.note {
+            note.overwrite(start.at, &replacement);
+            if note.edited() {
+                self.lines[self.cur].note = note.bytes();
+                self.changed = true;
+            }
+        } else {
+            self.change(|line| line[start.at..end].copy_from_slice(&replacement));
+        }
+        Outcome::Done
     }
 
     fn export(lines: &[Vec<u8>]) -> Outcome {

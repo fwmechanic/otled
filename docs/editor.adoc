@@ -44,6 +44,17 @@ and make, cut, join, delete, promote, demote or move headlines.
 In WezTerm, keypad center works with the terminal's own keypad mapping.
 With Num Lock on, the key types `5`.
 
+== Swap, reverse or save
+
+* *Ctrl+S by itself* swaps the character at the cursor with the next
+  character on the same line. The cursor stays put. With fewer than two
+  characters left, nothing changes.
+* Press Arg, select text on one line with the arrows, then press Ctrl+S
+  to reverse it. As in k_edit, a selection of exactly two or three words
+  reverses their order (`one two` becomes `two one`). Otherwise the
+  characters reverse (`abc` becomes `cba`). Undo either edit with `a-bksp`.
+* Press *Arg then Ctrl+S* with no typing or selection to save the outline.
+
 == Session and desktop clipboards
 
 [cols="1,3",options="header"]
@@ -106,8 +117,8 @@ start fresh. To open a reference with the desktop, use `f2` or `a-u`.
 
 == Saving and recovery
 
-* `c-k d` saves the whole outline from the headline view. Press Arg three
-  times and then `f2` to save from either the outline or an open note.
+* Arg then Ctrl+S saves the whole outline from either view. Pressing Arg
+  three times and then `f2` does the same. `c-k d` saves from the headline view.
   In the headline view, `esc` saves any unsaved changes and exits.
   In an open note, `esc` closes the note.
   Each save keeps the version it replaces beside the file as

@@ -1491,6 +1491,7 @@ impl App {
             Outcome::NoMatch => self.refuse("Search string not found"),
             Outcome::InvalidRegex(error) => self.refuse(format!("Invalid regex: {error}")),
             Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
+            Outcome::MultilineReverse => self.refuse("Select one line of text to reverse"),
             Outcome::MultilineArgument => self.refuse("Select one line of text to open"),
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::Url => self.url(),
@@ -6073,6 +6074,26 @@ mod tests {
         app.paste(&link);
         keys(&mut app, "a-u");
         assert_eq!(opened.borrow()[7], link);
+    }
+
+    #[test]
+    fn empty_arg_ctrl_s_saves_in_both_views_and_bare_ctrl_s_does_not() {
+        let (mut app, scratch) = app("save-ctrl-s");
+        keys(&mut app, "c-s");
+        assert_eq!(app.ed.current().unwrap().text, b" Atop");
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        keys(&mut app, "kp-center c-s");
+        assert_eq!(app.message, "Saved");
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(scratch.kept(), [OUTLINE]);
+        keys(&mut app, "f9 a b home c-s f10 c-s");
+        assert_eq!(app.message, "Saved");
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"ba"[..]));
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert!(!app.ed.changed() && app.ed.note().is_some());
+        keys(&mut app, "a-bksp");
+        assert!(app.ed.changed());
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"ab"[..]));
     }
 
     #[test]

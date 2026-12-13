@@ -382,6 +382,7 @@ pub enum Outcome {
     NoMatch,
     InvalidRegex(String),
     MultilineSearch,
+    MultilineReverse,
     MultilineArgument,
     MultilineInHeadline,
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
@@ -595,6 +596,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "File",
         commands: &[
             ("F2", "Open target (three Args save)"),
+            ("c-s", "Swap or reverse (empty Arg saves)"),
             ("c-o", "Open outline (list or Arg filename)"),
             ("c-k d", "Save Outline to File"),
             ("a-h", "Bring back what a save took away"),
@@ -2181,6 +2183,7 @@ impl Editor {
             !self.saving_argument()
         } else {
             self.argument.is_some()
+                || Self::ctrl_s(key)
                 || Self::starts_argument(key)
                 || Self::recalls_argument(key)
                 || Self::desktop_key(key)
@@ -2201,6 +2204,13 @@ impl Editor {
             self.date_step(word, None);
         }
         let done = self.one_step(|ed| ed.do_key(key));
+        // Expanding a date can move the cursor and make an empty Arg look
+        // like a selection. Resolve Ctrl+S before making the date for a save.
+        if Self::ctrl_s(key) && done == Outcome::Save {
+            if let Some(word) = self.word_here() {
+                self.date_step(word, None);
+            }
+        }
         if let Some(word) = here.filter(|_| inside) {
             if self.word_here() != Some(word) {
                 self.date_step(word, was);
@@ -7087,7 +7097,7 @@ mod tests {
             let mut ed = editor("block-copy");
             keys(&mut ed, view);
             for name in [
-                "a-c", "c-e", "c-x", "c-s", "c-r", "c-h", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
+                "a-c", "c-e", "c-x", "c-r", "c-h", "c-g", "c-m", "c-q t", "c-q s", "c-q d",
                 "c-q e", "c-q x", "c-q r", "c-q c", "c-k b", "c-k k", "as-c", "as-x", "as-d",
                 "as-u",
             ] {
@@ -7136,6 +7146,7 @@ mod tests {
         const KEYS: &[&str] = &[
             "f10",
             "kp-center",
+            "c-s",
             "f2",
             "ins",
             "c-x",
@@ -8910,6 +8921,58 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_s_swaps_or_reverses_one_line_as_one_edit() {
+        for (input, expected) in [
+            ("café", "éfac"),
+            ("one_1, two", "two, one_1"),
+            ("a-b + cc", "cc + b-a"),
+            ("one two three four", "ruof eerht owt eno"),
+        ] {
+            let mut ed = Editor::new();
+            ed.paste(input).unwrap();
+            ed.import_clipboard("saved").unwrap();
+            let before = ed.text().to_vec();
+            keys(&mut ed, "f10");
+            keys(&mut ed, &"left ".repeat(before.len()));
+            assert_eq!(keys(&mut ed, "c-s"), [Outcome::Done]);
+            assert_eq!(ed.text(), line_bytes(expected, 0).unwrap());
+            assert!(!ed.argument_active());
+            assert_eq!(ed.text_clipboard, [b"saved"]);
+            keys(&mut ed, "a-bksp");
+            assert_eq!(ed.text(), before);
+        }
+
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abcd home right c-s");
+        assert_eq!(ed.text(), b"acbd");
+        assert_eq!(ed.pos(), 1);
+        keys(&mut ed, "a-bksp end left c-s");
+        assert_eq!(ed.text(), b"abcd");
+        keys(&mut ed, "f9 text:abcd home c-s");
+        assert_eq!(ed.note().unwrap().lines()[0], b"bacd");
+        assert_eq!(ed.note().unwrap().place(), (0, 0));
+        keys(&mut ed, "a-bksp home kp-center right right right c-s");
+        assert_eq!(ed.note().unwrap().lines()[0], b"cbad");
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.note().unwrap().lines()[0], b"abcd");
+    }
+
+    #[test]
+    fn reversing_beyond_the_normal_note_margin_keeps_the_cursor() {
+        let mut ed = Editor::new();
+        let mut long = vec![b'x'; MAX_LINE_CHARS + 2];
+        long.extend(b"ab");
+        ed.lines[0].note = Some(long.clone());
+        keys(&mut ed, "f9 f10 text:ab f3 c-s");
+        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 2));
+        assert!(ed.note().unwrap().lines()[0].ends_with(b"ba"));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.note().unwrap().lines()[0], long);
+        keys(&mut ed, "as-bksp");
+        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 2));
+    }
+
+    #[test]
     fn insert_url_leaves_a_date_word_alone_even_when_the_note_is_full() {
         let mut ed = Editor::new();
         ed.set_clock(monday_noon());
@@ -8927,6 +8990,33 @@ mod tests {
         assert!(ed.insert_url(url).is_err());
         assert_eq!(ed.to_otl(), before);
         assert_eq!(ed.text(), b"@wed");
+    }
+
+    #[test]
+    fn ctrl_s_rejects_bad_arguments_and_keeps_edits_out_of_a_viewer() {
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        keys(&mut ed, "text:@wed");
+        assert_eq!(keys(&mut ed, "kp-center c-s")[1], Outcome::Save);
+        assert_eq!(ed.text(), b"@261209");
+        for prefix in ["f10 x", "f10 x bksp", "f10 f10", "f10 f10 f10"] {
+            keys(&mut ed, prefix);
+            assert_eq!(keys(&mut ed, "c-s"), [Outcome::BadArgument]);
+            keys(&mut ed, "esc");
+        }
+        keys(&mut ed, "f9 text:ab enter text:cd f10 left left left");
+        assert_eq!(keys(&mut ed, "c-s"), [Outcome::MultilineReverse]);
+        assert!(ed.argument_active());
+        keys(&mut ed, "esc");
+        ed.read_only = true;
+        for view in ["home", "esc home"] {
+            keys(&mut ed, view);
+            assert_eq!(keys(&mut ed, "c-s"), [Outcome::ReadOnly]);
+            assert_eq!(keys(&mut ed, "f10 right right c-s")[3], Outcome::ReadOnly);
+            keys(&mut ed, "esc");
+        }
+        assert_eq!(ed.text(), b"@261209");
+        assert_eq!(ed.lines[0].note.as_deref(), Some(&b"ab\r\ncd"[..]));
     }
 
     #[test]

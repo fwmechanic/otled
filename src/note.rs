@@ -148,6 +148,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("ins", "Paste session text or fill Arg"),
             ("a-u", "Open URL or WikiWord (Arg)"),
             ("F2", "Open target (three Args save)"),
+            ("c-s", "Swap or reverse (empty Arg saves)"),
             ("c-o", "Open outline (list or Arg filename)"),
             ("a-left", "Go back to where a-u came from"),
             ("a-right", "Go forward again"),
@@ -258,6 +259,16 @@ impl Note {
         // the normal editing limit in imported notes.
         self.col = col.min(self.lines[self.row].len().max(MAX_LINE_CHARS));
         self.follow();
+    }
+
+    /// Reverse replaces a span of the current line without moving the cursor.
+    pub(crate) fn overwrite(&mut self, start: usize, with: &[u8]) {
+        self.edited = false;
+        self.history.key();
+        // A search may have reached beyond the usual limit in an imported line.
+        self.change_with_limit(self.col, |note| {
+            note.lines[note.row][start..start + with.len()].copy_from_slice(with);
+        });
     }
 
     /// *Search Replace* in a note: `with` takes the place of the `len`
@@ -548,6 +559,10 @@ impl Note {
     /// changed; if a line or the note comes out longer than it can be, the key
     /// is refused and nothing has happened.
     fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
+        self.change_with_limit(MAX_LINE_CHARS, change)
+    }
+
+    fn change_with_limit(&mut self, limit: usize, change: impl FnOnce(&mut Note)) -> Step {
         // The copy to go back to has no need of the changes made so far.
         let history = std::mem::take(&mut self.history);
         let before = self.clone();
@@ -574,7 +589,7 @@ impl Note {
             self.edited = true;
         }
         // The cursor's farthest place, also behind a longer line from a file.
-        self.col = self.col.min(MAX_LINE_CHARS);
+        self.col = self.col.min(limit);
         self.follow();
         let beyond = before.size() <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES;
         if changed {
