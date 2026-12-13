@@ -82,7 +82,8 @@ up, window-end and window-start.
 
 - `c-o` opens another outline in the same session. SKPlus uses numbered
   Outlook windows with default filenames. Here the list shows other
-  `.OTL` files in the current directory. With Arg, use a typed or
+  `.OTL` files beside the open outline, most recently modified first.
+  `tab` switches between that order and alphabetical order. With Arg, use a typed or
   selected filename or the filename starting at the cursor. An omitted
   extension defaults to `.OTL`. The destination must exist. The editor
   checks it before saving changes and keeps the current outline open on

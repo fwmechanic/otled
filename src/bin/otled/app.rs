@@ -20,6 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -56,14 +57,26 @@ enum Asking {
 enum Listed {
     Url(String),
     Headline(usize, String),
-    Outline(PathBuf, String),
+    Outline(PathBuf, String, Option<SystemTime>),
 }
 
 impl Listed {
     fn text(&self) -> &str {
         match self {
-            Listed::Url(text) | Listed::Headline(_, text) | Listed::Outline(_, text) => text,
+            Listed::Url(text) | Listed::Headline(_, text) | Listed::Outline(_, text, _) => text,
         }
+    }
+
+    // Capture metadata once per picker. Equal or unknown times sort by name.
+    fn sort_outlines(items: &mut [Self], by_name: bool) {
+        items.sort_by_cached_key(|item| {
+            let Self::Outline(path, _, modified) = item else {
+                unreachable!()
+            };
+            let name = path.file_name().unwrap_or_default();
+            let time = if by_name { None } else { *modified };
+            (Reverse(time), name.to_ascii_lowercase(), name.to_owned())
+        });
     }
 }
 
@@ -819,6 +832,7 @@ pub struct App {
     copied: Option<String>,
     /// The list of links, WikiWord targets or outlines and the chosen row.
     choices: Option<(Vec<Listed>, usize)>,
+    outlines_by_name: bool,
     /// The filters, listed in the outline's place for `a-f` to run one of:
     /// the row that is chosen.
     filters: Option<usize>,
@@ -902,6 +916,7 @@ impl App {
             help_pages: 1,
             copied: None,
             choices: None,
+            outlines_by_name: false,
             filters: None,
             lost: None,
             lost_page: 1,
@@ -1273,13 +1288,18 @@ impl App {
         // One picker for outlines, URLs and WikiWord targets.
         if let Some((items, chosen)) = &mut self.choices {
             let ctrl = key.ctrl && !key.alt && !key.shift;
+            let outlines = matches!(items.first(), Some(Listed::Outline(..)));
             self.message.clear();
             match key.base {
                 Base::Up => *chosen = chosen.saturating_sub(1),
                 Base::Down => *chosen = (*chosen + 1).min(items.len() - 1),
-                Base::Home if matches!(items.first(), Some(Listed::Outline(..))) => *chosen = 0,
-                Base::End if matches!(items.first(), Some(Listed::Outline(..))) => {
-                    *chosen = items.len() - 1
+                Base::Home if outlines => *chosen = 0,
+                Base::End if outlines => *chosen = items.len() - 1,
+                Base::Tab if outlines && !(key.ctrl || key.alt || key.shift) => {
+                    let selected = items[*chosen].clone();
+                    self.outlines_by_name = !self.outlines_by_name;
+                    Listed::sort_outlines(items, self.outlines_by_name);
+                    *chosen = items.iter().position(|item| item == &selected).unwrap();
                 }
                 Base::Char('c') if ctrl => {
                     if let Listed::Url(url) = &items[*chosen] {
@@ -1292,7 +1312,7 @@ impl App {
                     self.choices = None;
                     match chosen {
                         Listed::Url(url) => self.open(&url),
-                        Listed::Outline(path, _) => self.save(AfterSave::Switch(path), false),
+                        Listed::Outline(path, ..) => self.save(AfterSave::Switch(path), false),
                         Listed::Headline(at, _) => {
                             self.ed.go_to_headline(at);
                         }
@@ -1696,17 +1716,19 @@ impl App {
             Err(e) => self.refuse(format!("Cannot list outlines: {e}")),
             Ok(paths) if paths.is_empty() => self.refuse("No other .OTL files in this directory"),
             Ok(paths) => {
-                let items = paths
+                let mut items: Vec<_> = paths
                     .into_iter()
-                    .map(|path| {
+                    .map(|(path, modified)| {
                         let name = path
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .replace(char::is_control, "?");
-                        Listed::Outline(path, name)
+                        Listed::Outline(path, name, modified)
                     })
                     .collect();
+                self.outlines_by_name = false;
+                Listed::sort_outlines(&mut items, self.outlines_by_name);
                 self.choices = Some((items, 0));
             }
         }
@@ -2269,7 +2291,12 @@ impl App {
             (None, None, None, None) if self.choices.is_some() && self.message.is_empty() => {
                 let keys = match self.choices.as_ref().and_then(|(items, _)| items.first()) {
                     Some(Listed::Headline(..)) => HEADLINE_LIST_KEYS,
-                    Some(Listed::Outline(..)) => "Outlines: up, down; enter opens, esc cancels",
+                    Some(Listed::Outline(..)) if self.outlines_by_name => {
+                        "Outlines: A-Z  Tab newest first  Up/Down  Enter open  Esc cancel"
+                    }
+                    Some(Listed::Outline(..)) => {
+                        "Outlines: newest first  Tab A-Z  Up/Down  Enter open  Esc cancel"
+                    }
                     _ => URL_LIST_KEYS,
                 };
                 (keys.to_string(), false)
@@ -5608,6 +5635,48 @@ mod tests {
         );
     }
 
+    fn write_outline_at(path: &Path, seconds: u64) {
+        fs::write(path, OUTLINE).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn outline_picker_toggles_order_without_changing_the_selected_file() {
+        let (mut app, scratch) = app("outline-order");
+        for (name, time) in [("Z.OTL", 300), ("middle.OtL", 200), ("alpha.otl", 100)] {
+            write_outline_at(&scratch.dir.join(name), time);
+        }
+        keys(&mut app, "c-o");
+        let recent = draw(&mut app, 80, 5);
+        assert!(recent.rows[0].contains("newest first  Tab A-Z"));
+        assert_eq!(
+            &recent.rows[1..4],
+            ["  Z.OTL", "  middle.OtL", "  alpha.otl"]
+        );
+        assert_eq!(recent.cursor, (2, 1));
+        keys(&mut app, "tab");
+        let names = draw(&mut app, 80, 5);
+        assert!(names.rows[0].contains("A-Z  Tab newest first"));
+        assert_eq!(
+            &names.rows[1..4],
+            ["  alpha.otl", "  middle.OtL", "  Z.OTL"]
+        );
+        assert_eq!(names.cursor, (2, 3));
+        keys(&mut app, "home tab");
+        let recent_again = draw(&mut app, 80, 5);
+        assert_eq!(recent_again.rows, recent.rows);
+        assert_eq!(recent_again.cursor, (2, 3));
+        keys(&mut app, "tab esc c-o");
+        let reopened = draw(&mut app, 80, 5);
+        assert_eq!(reopened.rows, recent.rows);
+        assert_eq!(reopened.cursor, (2, 1));
+        keys(&mut app, "tab enter");
+        assert!(app.name.ends_with("Z.OTL"));
+    }
+
     #[test]
     fn outline_picker_excludes_aliases_and_cancel_keeps_the_open_note() {
         let (mut app, scratch) = app("outline-picker");
@@ -5618,7 +5687,7 @@ mod tests {
         std::os::unix::fs::symlink(&scratch.path, scratch.dir.join("alias.OTL")).unwrap();
         fs::hard_link(&scratch.path, scratch.dir.join("hard.otl")).unwrap();
         for name in ["Z.OTL", "alpha.otl", "middle.OtL"] {
-            fs::write(scratch.dir.join(name), OUTLINE).unwrap();
+            write_outline_at(&scratch.dir.join(name), 100);
         }
         keys(&mut app, "down a-[ f9 x c-o");
         let view = draw(&mut app, 70, 6);
@@ -5799,7 +5868,13 @@ mod tests {
         assert!(draw(&mut app, 100, 6).rows[0].contains("Read-only"));
         keys(&mut app, "z");
         assert!(app.refused && !app.ed.changed());
-        keys(&mut app, "c-o enter");
+        keys(&mut app, "c-o");
+        for key in ["tab", "tab"] {
+            keys(&mut app, key);
+            let view = draw(&mut app, 80, 6);
+            assert!(view.rows[0].contains("Read-only") && view.rows[0].contains("Esc cancel"));
+        }
+        keys(&mut app, "enter");
         assert!(app.file.read_only_reason().is_none());
         assert_eq!(app.ed.current().unwrap().text, b"xA top");
         keys(&mut app, "z");

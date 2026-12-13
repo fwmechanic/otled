@@ -5,7 +5,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::time::SystemTime;
 
 /// Bytes and metadata from the same open file.
@@ -198,7 +197,7 @@ impl OutlineFile {
         Some((meta.dev(), meta.ino()))
     }
 
-    pub fn other_outlines(&self) -> io::Result<Vec<PathBuf>> {
+    pub fn other_outlines(&self) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
         let current = self.current_id();
         let mut paths = Vec::new();
         for entry in fs::read_dir(self.folder())? {
@@ -208,15 +207,9 @@ impl OutlineFile {
             }
             let Ok(meta) = path.metadata() else { continue };
             if meta.is_file() && Some((meta.dev(), meta.ino())) != current {
-                paths.push(path);
+                paths.push((path, meta.modified().ok()));
             }
         }
-        paths.sort_by_cached_key(|p| {
-            (
-                p.file_name().unwrap_or_default().to_ascii_lowercase(),
-                p.clone(),
-            )
-        });
         Ok(paths)
     }
 
@@ -793,7 +786,9 @@ mod tests {
         let (view, _) = OutlineFile::open(&path).unwrap();
         assert!(view.other_outlines().unwrap().is_empty());
         assert_eq!(writer.save(b"second", false).unwrap(), Save::Saved);
-        assert_eq!(view.other_outlines().unwrap(), std::slice::from_ref(&old));
+        let others = view.other_outlines().unwrap();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].0, old);
         assert!(view.open_other(&link).is_err());
         assert_eq!(view.open_other(&old).unwrap().1, b"first");
         fs::remove_dir_all(dir).unwrap();

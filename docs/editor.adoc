@@ -82,8 +82,10 @@ With Num Lock on, the key types `5`.
 
 Press *Ctrl+O* (`c-o`) in a headline or an open note to choose another
 outline. The list shows other `.OTL` files in the current outline's
-directory. Use the arrows, `home` or `end` to choose, `enter` to switch,
-or `esc` to return without saving.
+directory, most recently modified first. Press `tab` to switch between
+alphabetical order and newest first. The same file stays selected.
+Use the arrows, `home` or `end` to choose, `enter` to switch, or `esc` to
+return without saving.
 
 * To open a file by name, press Arg, type or select the filename, then
   press `c-o`. For example, Arg then `errands` then `c-o` opens `errands.OTL`.
