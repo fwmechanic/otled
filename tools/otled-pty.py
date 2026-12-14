@@ -59,7 +59,7 @@ try:
     import pyte
 except ImportError:
     pyte = None
-    if VENV.exists() and "OTLED_PTY_VENV" not in os.environ:
+    if __name__ == "__main__" and VENV.exists() and "OTLED_PTY_VENV" not in os.environ:
         os.execve(VENV, [str(VENV), __file__, *sys.argv[1:]], dict(os.environ, OTLED_PTY_VENV="1"))
 
 # The kitty keyboard protocol with every key reported as an escape code, and the

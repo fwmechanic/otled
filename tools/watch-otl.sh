@@ -60,7 +60,7 @@ esac
 abspath() { cd "$(dirname "$1")" && pwd -P; }
 is_otl() {
   case "$1" in
-    *.OTL|*.otl) return 0 ;;
+    *.[oO][tT][lL]) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -97,6 +97,7 @@ archive_pair() (
   fi
   local name stem ext ts serial=1 suffix="" bin_out canon_out
   name=$(basename "$file"); stem=${name%.*}; ext=${name##*.}
+  is_otl "$file" || { stem=$name; ext=OTL; }
   ts=$(date +%Y%m%d_%H%M%S_%3N)
   while :; do
     bin_out="$arch/${stem}.${ts}${suffix}.${ext}"
@@ -114,7 +115,7 @@ archive_pair() (
 # Read a single completed snapshot for display, archiving and the next baseline.
 handle_file_event() (
   local file=$1 sdir base work arch
-  is_otl "$file" && [ -f "$file" ] || return 0
+  [ -f "$file" ] || return 0
   sdir=$(STATE_DIR "$file")
   mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
   base="$sdir/$(basename "$file").bin"
@@ -165,7 +166,7 @@ if [ -d "$TARGET" ]; then
   fi
   # Baselines for existing *.OTL files
   shopt -s nullglob
-  for f in "$DIR"/*.OTL "$DIR"/*.otl; do ensure_baseline "$f"; done
+  for f in "$DIR"/*.[oO][tT][lL]; do ensure_baseline "$f"; done
   shopt -u nullglob
 
   printf 'Watching directory: %q\n' "$DIR"
@@ -180,7 +181,7 @@ if [ -d "$TARGET" ]; then
     done
 
 elif [ -f "$TARGET" ]; then
-  FILE="$(cd "$(dirname "$TARGET")" && pwd -P)/$(basename "$TARGET")"
+  FILE="$(realpath -e -- "$TARGET")" || die "Cannot resolve $TARGET"
   ensure_baseline "$FILE"
   printf 'Watching file: %q\n' "$FILE"
   printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'

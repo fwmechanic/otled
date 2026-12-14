@@ -15,16 +15,20 @@ fn outline(last_line: &str) -> Vec<u8> {
 
 #[test]
 fn archives_new_files_and_equal_length_note_edits_once() {
-    let temp = std::env::temp_dir().join(format!("otl-watch-test-{}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!("otl-watch-test-{}-{stamp}", std::process::id()));
     fs::create_dir(&temp).unwrap();
-    let dir = temp.join("outlines");
+    let dir = temp.join("my outlines");
     let bin = temp.join("bin");
     fs::create_dir(&dir).unwrap();
     fs::create_dir(&bin).unwrap();
     symlink(env!("CARGO_BIN_EXE_otl"), bin.join("otl")).unwrap();
     let old = outline("private A");
     let new = outline("private B");
-    fs::write(dir.join("existing.OTL"), &old).unwrap();
+    fs::write(dir.join("existing.OtL"), &old).unwrap();
     let changed = temp.join("changed.OTL");
     fs::write(&changed, &new).unwrap();
 
@@ -36,13 +40,13 @@ fn archives_new_files_and_equal_length_note_edits_once() {
         r#"#!/bin/bash
 set -eu
 dir=${!#}
-cp -- "$changed" "$dir/new.OTL"
-cp -- "$changed" "$dir/existing.OTL"
-printf 'MOVED_TO %s/new.OTL\nCLOSE_WRITE %s/existing.OTL\nCLOSE_WRITE %s/existing.OTL\n' "$dir" "$dir" "$dir"
+cp -- "$changed" "$dir/new.otL"
+cp -- "$changed" "$dir/existing.OtL"
+printf 'MOVED_TO %s/new.otL\nCLOSE_WRITE %s/existing.OtL\nCLOSE_WRITE %s/existing.OtL\n' "$dir" "$dir" "$dir"
 "#,
     )
     .unwrap();
-    fs::set_permissions(events, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&events, fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
@@ -75,7 +79,7 @@ printf 'MOVED_TO %s/new.OTL\nCLOSE_WRITE %s/existing.OTL\nCLOSE_WRITE %s/existin
             .collect();
         let binary = own
             .iter()
-            .find(|p| p.extension().unwrap() == "OTL")
+            .find(|p| p.extension().unwrap().eq_ignore_ascii_case("OTL"))
             .unwrap();
         assert_eq!(fs::read(binary).unwrap(), new);
         let canon = own
@@ -84,6 +88,44 @@ printf 'MOVED_TO %s/new.OTL\nCLOSE_WRITE %s/existing.OTL\nCLOSE_WRITE %s/existin
             .unwrap();
         assert!(fs::read_to_string(canon).unwrap().contains("private B"));
     }
+    // Follow the target through an atomic replacement in a different folder.
+    fs::rename(dir.join("existing.OtL"), dir.join("extensionless")).unwrap();
+    let explicit = temp.join("alias.OTL");
+    symlink(dir.join("extensionless"), &explicit).unwrap();
+    fs::write(
+        &events,
+        r#"#!/bin/bash
+set -eu
+dir=${!#}
+printf '%s' "$dir" > "$watched"
+cp -- "$original" "$dir/tmp"
+mv -- "$dir/tmp" "$dir/extensionless"
+printf '%s/extensionless\n' "$dir"
+"#,
+    )
+    .unwrap();
+    let original = temp.join("original");
+    fs::write(&original, &old).unwrap();
+    let run = Command::new("bash")
+        .arg("tools/watch-otl.sh")
+        .arg(&explicit)
+        .env("PATH", &path)
+        .env("original", original)
+        .env("watched", temp.join("watched"))
+        .env_remove("OTL_ARCHDIR")
+        .env_remove("ALWAYS_ARCHIVE")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(temp.join("watched")).unwrap(),
+        dir.canonicalize().unwrap().to_string_lossy()
+    );
+    assert_eq!(fs::read_dir(dir.join(".otl-archive")).unwrap().count(), 6);
     let alias = temp.join("alias");
     symlink(&dir, &alias).unwrap();
     let run = Command::new("bash")

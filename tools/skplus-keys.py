@@ -21,14 +21,12 @@ import subprocess
 import sys
 import time
 
-from Xlib import X, XK, display
-from Xlib.ext import xtest
 
 MODS = {"c": "Control_L", "a": "Alt_L", "s": "Shift_L"}
 NAMED = {"enter": "Return", "tab": "Tab", "bksp": "BackSpace", "esc": "Escape", "ins": "Insert",
          "del": "Delete", "home": "Home", "end": "End", "pgup": "Prior", "pgdn": "Next",
          "up": "Up", "down": "Down", "left": "Left", "right": "Right", "space": "space",
-         "kpenter": "KP_Enter", "kp+": "KP_Add", "kp-": "KP_Subtract", "kp*": "KP_Multiply",
+         "kp-center": "KP_Begin", "kpenter": "KP_Enter", "kp+": "KP_Add", "kp-": "KP_Subtract", "kp*": "KP_Multiply",
          "kp/": "KP_Divide", "kp.": "KP_Decimal"}
 # Characters of a US keyboard: the key's X name, and whether Shift is held.
 PLAIN = {" ": "space", "-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
@@ -48,7 +46,7 @@ def x_key(name):
         mods, rest = m.groups()
     if rest in NAMED:
         return NAMED[rest], mods
-    if re.fullmatch(r"f([1-9]|1[0-2])", rest):
+    if re.fullmatch(r"[fF]([1-9]|1[0-2])", rest):
         return rest.upper(), mods
     if re.fullmatch(r"kp[0-9]", rest):
         return "KP_" + rest[2], mods
@@ -61,9 +59,6 @@ def x_key(name):
     if rest.isascii() and rest.isalnum():
         return rest.lower(), mods + ("s" if rest.isupper() else "")
     return None
-
-
-d = display.Display()
 
 
 def keycode(name):
@@ -125,16 +120,21 @@ def blink(name, part):
     os.remove(second)
 
 
-for tok in sys.argv[1:]:
-    if tok.startswith("sleep:"):
-        time.sleep(float(tok[6:]))
-    elif tok.startswith("shot:"):
-        shot(tok[5:])
-    elif tok.startswith("blink:"):
-        name, _, part = tok[6:].partition(":")
-        blink(name, part)
-    elif tok.startswith("text:"):
-        for ch in tok[5:]:
-            tap("space" if ch == " " else ch)
-    else:
-        tap(tok)
+if __name__ == "__main__":
+    from Xlib import X, XK, display
+    from Xlib.ext import xtest
+
+    d = display.Display()
+    for tok in sys.argv[1:]:
+        if tok.startswith("sleep:"):
+            time.sleep(float(tok[6:]))
+        elif tok.startswith("shot:"):
+            shot(tok[5:])
+        elif tok.startswith("blink:"):
+            name, _, part = tok[6:].partition(":")
+            blink(name, part)
+        elif tok.startswith("text:"):
+            for ch in tok[5:]:
+                tap("space" if ch == " " else ch)
+        else:
+            tap(tok)

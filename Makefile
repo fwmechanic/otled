@@ -56,7 +56,7 @@ skpdoc:
 	@command -v xdg-open >/dev/null 2>&1 && xdg-open about_skplus/cmds_key_mappings.pdf >/dev/null 2>&1 || true
 
 openpdf:
-	@command -v xdg-open >/dev/null 2>&1 && xdg-open $(FILE) >/dev/null 2>&1 || echo "Use: make openpdf FILE=path/to/file.pdf"
+	@command -v xdg-open >/dev/null 2>&1 && xdg-open "$(FILE)" >/dev/null 2>&1 || echo "Use: make openpdf FILE=path/to/file.pdf"
 
 build:
 	$(CARGO) build $(BUILD_MODE)
@@ -83,24 +83,24 @@ check: fmt clippy test
 
 canon:
 	@test -n "$(FILE)" || (echo "Usage: make canon FILE=path/to/file.OTL" && exit 2)
-	$(CARGO) run $(BUILD_MODE) -- --canon $(FILE)
+	$(CARGO) run $(BUILD_MODE) -- --canon "$(FILE)"
 
 json:
 	@test -n "$(FILE)" || (echo "Usage: make json FILE=path/to/file.OTL" && exit 2)
-	$(CARGO) run $(BUILD_MODE) -- --json $(FILE)
+	$(CARGO) run $(BUILD_MODE) -- --json "$(FILE)"
 
 watch:
 	@test -n "$(OTLDIR)" || (echo "Usage: make watch OTLDIR=<file|dir> [ARGS='--validate']" && exit 2)
 	@echo "Watching: $(OTLDIR)"
-	./tools/watch-otl.sh $(OTLDIR) -- $(ARGS)
+	./tools/watch-otl.sh "$(OTLDIR)" -- $(ARGS)
 
 diff:
 	@test -n "$(PREV)" -a -n "$(CURR)" || (echo "Usage: make diff PREV=prev.OTL CURR=curr.OTL" && exit 2)
-	$(CARGO) run $(BUILD_MODE) -- --diff $(PREV) $(CURR)
+	$(CARGO) run $(BUILD_MODE) -- --diff "$(PREV)" "$(CURR)"
 
 history:
 	@test -n "$(FILE)" || (echo "Usage: make history FILE=path/to/file.OTL [FIND=text]" && exit 2)
-	$(CARGO) run $(BUILD_MODE) -- --history $(FILE) $(if $(FIND),--find '$(FIND)',)
+	$(CARGO) run $(BUILD_MODE) -- --history "$(FILE)" $(if $(FIND),--find '$(FIND)',)
 
 binpath:
 	@echo $(TARGET_DIR)/$(BIN)
