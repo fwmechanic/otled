@@ -7,6 +7,9 @@ started. Press `f1` in `otled` for the key list. The
 link:../about_skplus/otled_differences.md[behavior reference] documents how
 the editor departs from Sidekick Plus.
 
+The editor needs at least 20 columns and 3 rows. If you shrink the window
+further, it pauses input until you resize it.
+
 == Inspecting a key
 
 Press *Alt+T* (`a-t`, _Tell_) in the outline or a note, then press the
@@ -55,7 +58,10 @@ and make, cut, join, delete, promote, demote or move headlines.
   `enter` inserts a blank sibling after the entire branch, open or closed.
 * `a-enter` opens the headline and inserts a blank first child. Existing
   children keep their parent and follow the new child.
-* `c-bksp` deletes forward from the cursor through the end of the word.
+* `c-bksp` deletes back to the previous `c-left` word boundary on the
+  same line. At the start of a line it does nothing. Plain `bksp` can
+  join lines. A join cannot cross between parts of a hoist.
+* `c-del` deletes forward from the cursor through the end of the word.
   It also removes one following space in a headline or all following
   spaces in a note. On a space it deletes just the run of spaces.
   At the end of a headline or note line it joins the next one when possible.
@@ -65,7 +71,9 @@ and make, cut, join, delete, promote, demote or move headlines.
   asks once. Press `y` to confirm or `n` or `esc` to cancel.
 * `f9` or `kp*` opens the current headline's note or starts a new one.
   `esc` closes it. Closing a new note while it is still empty leaves
-  the headline unchanged.
+  the headline unchanged. New note lines hold up to 248 characters.
+  If an imported line is longer, you can navigate and select all of it,
+  edit it in place or shorten it. It cannot grow any longer.
 * Use `pgup` and `pgdn` to move by screen. Typing always inserts.
 
 == Text arguments and selection
@@ -150,21 +158,28 @@ Neither command pastes into a headline or note. Both work in a read-only session
 
 * `a-y` starts an Arg with the first line of the desktop clipboard.
 * To paste directly, use your terminal's paste shortcut. For ordinary text,
-  a single line goes into the headline and multiple lines go into its note.
+  a single line goes into the headline if it fits and into its note
+  otherwise. Multiple lines go into the note. On an empty headline the
+  first nonblank line becomes the headline if it fits, and the remaining
+  lines go into the note. On a headline, link-only pastes go to the note.
   In an open note, the text goes at the cursor. In an Arg field, a terminal
   paste inserts the first nonblank line. Terminal paste leaves the session
   clipboard intact.
-* In the Search Replace and export filename prompts, `c-v` pastes into the field.
+* In the Search Replace and export filename prompts, `c-v` and terminal
+  paste insert the first nonblank line into the field. If it is too long,
+  otled shows how many characters fit. Press `t` to insert just that many.
+  Press `esc` or `enter` to cancel the paste. The field stays open for
+  review. Use `left`, `right`, `home` and `end` to scroll through it.
 * For characters outside code page 437, `otled` uses `iconv` and its own
   substitutions to find a plain equivalent, such as `"` for a curly quote
   or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
 
-== Infinite Undo/Redo
+== Undo and redo
 
 * `a-bksp` undoes the last change, including deleting a headline and its
   descendants, joining, moving, pasting or replacing text.  Press it again
-  to undo an earlier change. `as-bksp` redoes the most recently undo'ne
-  change.  Inside a note these keys act on the note.
+  to undo an earlier change. `as-bksp` redoes the last change you undid.
+  Inside a note these keys act on the note.
 
 == Switching outlines
 
@@ -201,6 +216,12 @@ start fresh. To open a reference with the desktop, use `f2`.
 * Ctrl+4 (`c-4`) saves changes and exits from either a headline or an
   open note. If the outline is unchanged, otled exits without writing.
   If saving fails, otled stays open.
+* Saving, saving on exit and switching outlines all check whether the
+  date word under the cursor can expand. If the date needs more room,
+  shorten the headline before trying again.
+* If permissions change on disk, saving keeps the more restrictive
+  permission bits. This also applies if the file disappears and you
+  confirm that otled should recreate it.
 * `esc` cancels a prompt or Arg, closes a note, or shows the exit key
   on the status line when you're back in the outline.
 * `c-k q` in the outline exits without saving. If you have unsaved
@@ -208,10 +229,12 @@ start fresh. To open a reference with the desktop, use `f2`.
 * `a-h` lists what saves removed, newest first. Use Arg to type a literal
   search, then `f3` or `f4` to find entries in either direction. `enter`
   brings the selected headline back with its descendants and their notes.
+  If some versions are unreadable, otled reports the gap and compares the
+  readable versions on either side. Intermediate changes may be missing.
 
 *Opening the same outline twice.* The first `otled` session can edit.
 A second opens the last saved outline with *Read-only* on the status line.
-You can browse, search, copy text, and export to a new file. To edit the
+You can browse, search, copy text, and export to another file. To edit the
 latest version, close the writer and reopen the outline. An empty file such
 as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The writer
 releases the lock when it switches outlines or exits. If it crashes,
@@ -230,7 +253,13 @@ the operating system releases the lock.
   descendants. Structural edits such as joins and moves stay within
   one part. Replace All can edit text in several parts at once.
 * `c-k w` exports the marked block, the hoisted headlines, or the whole
-  outline to a new `.OTL` file. The destination name must be free.
+  outline. A name without an extension gets `.OTL`. For an existing
+  outline, check the destination and press `y` to overwrite. Press `n`
+  or `esc` to edit the name. Widen the window if the name cannot fit.
+  otled reserves the destination, checks it again before writing and
+  keeps the old version in its `.kbackup`. If it changed, otled asks
+  again. You cannot export over the active outline, a kept version or
+  an outline locked by another writer.
 
 == Find and replace
 
@@ -251,10 +280,13 @@ Each match stays within a single headline or a single line of a note.
   forward and a `-` means backward. For example, `+Found "mid"` shows a
   literal match and `-Not found /m.d/` shows a failed regex search.
   The recovery list (`a-h`) reports its own literal search term.
-  If you enable `OTLED_KEYLOG` for debugging, the log includes the full
-  search term, even when the status line shows only part of it.
+  Treat the optional `OTLED_KEYLOG` debug log as private. It records
+  keys, headline text and status messages, including full search terms.
+  A paste event logs its size, but the resulting headline can reveal
+  the pasted text.
 * A match in a note opens its window. Press `esc` to close it, then `f3`
-  or `f4` to continue from the note's last cursor position.
+  or `f4` to continue from the note's last cursor position. Editing the
+  outline clears that position.
 * `c-q a` asks about each replacement through the end of the search scope.
   It offers the last search and replacement texts you entered with `c-q a`.
   Search Replace matches literally, including when the text contains `?`.
@@ -298,6 +330,10 @@ outlines inside otled.
   headline's note. A list of links separated by spaces or line breaks
   goes there too, one per line. The headline stays intact. In an open
   note the paste goes at the cursor. Links in prose stay with the text.
+  otled percent-encodes characters outside CP437 in web and file URLs. It wraps
+  long links at 248 characters and inserts a blank line when needed to
+  separate the end of a full line from the text that follows. Copying
+  or cutting a wrapped link from a note keeps it as one address.
 * This works with `ins` and direct terminal paste. After importing with
   `c-v`, press `ins` to paste. The session clipboard keeps the original.
 * When a paste into a headline or note includes a web URL with a query,
@@ -309,7 +345,10 @@ outlines inside otled.
 
 == WikiWords
 
- * A WikiWord is one containing two or more capital letters, as in `WikiWord` or `OTL`.
+ * A WikiWord is a run of ASCII letters and digits containing at least two
+   uppercase letters and one lowercase letter. `WikiWord` and `iOS` qualify.
+   `OTL` and `PDF` are plain text. Matching is case-sensitive. Words inside
+   URLs and local paths do not count.
  * A headline beginning with a WikiWord is said to define it (it is expected that the user will provide the definition after the WikiWord, and/or in child notes & headlines).
  * Non-defining (non-headline-leading) occurrences of a WikiWord are said to be *references* to it.
  ** References to *defined* WikiWords are shown in amber (`OTLED_WIKI_COLOR` overrides the color).

@@ -118,7 +118,7 @@ commands! {
     BlockCopy [NOARG] "c-k c" "Block Copy";
     BlockTransfer [NOARG] "c-k v" "Block Transfer";
     BlockDelete [NOARG] "c-k y" "Block Delete";
-    WriteBlock [NOARG] "c-k w" "Block Write to a new .OTL file";
+    WriteBlock [NOARG] "c-k w" "Export block, hoist or outline to .OTL";
     Arg [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "kp-center, F10" "Arg (twice for regex find)";
     LastText [NOARG, NULLARG, BOXARG] "a-d" "Lasttext: edit last Arg or selection";
     Cut [BOXARG, STREAMARG] "kp-, as-x" "Cut selection to session clipboard";

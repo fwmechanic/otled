@@ -166,3 +166,44 @@ the hoist when it contains all the changes and the restored cursor.
 
 link:editor.adoc[Editor guide] ·
 link:../src/outline.rs[Search and hoist behavior]
+
+== December 14, 2026 | Protect edits and keep recovery usable
+
+A repeated visit to a note used to copy all its earlier undo entries
+into another outline snapshot. The two undo histories now share the
+unchanged entries. This keeps memory growth linear for repeated edits
+to a fixed-size note. Typing and terminal paste share the wrapping rules
+and stop when the result would exceed the note's byte limit.
+
+A block export can replace another outline after explicit confirmation.
+The editor holds its writer lock while asking, rechecks the destination,
+and keeps the displaced version just as it does on a save. A shortened
+filename could identify the wrong destination, so a paste that exceeds
+the field needs a separate decision and the full overwrite target must
+be visible. Saves preserve stricter permissions across retries.
+
+The editor and CLI share the file writer and compare readable versions
+one pair at a time. A gap in the history is reported even if the user
+filters the list. The original recordings still serve as compatibility
+evidence for both writers.
+
+link:../src/history.rs[Undo] ·
+link:../src/bin/otled/file.rs[File operations] ·
+link:../src/versions.rs[History traversal] ·
+link:../src/format.rs[Writer and round-trip tests]
+
+== December 14, 2026 | Clarify editing and link behavior
+
+Ctrl+Backspace now deletes backward to the Ctrl+Left boundary on the
+same line. Ctrl+Delete retains forward word deletion. Structural edits
+must stay in a single part of a hoist, even if the boundary is invisible
+because one headline is empty or two have identical text.
+
+A WikiWord needs two uppercase ASCII letters and one lowercase ASCII
+letter. This keeps abbreviations like `OTL` out of the link list while
+preserving names like `iOS` and `ProjectPlan`. The change affects how
+the editor interprets text and leaves existing files untouched.
+
+link:editor.adoc[Editor guide] ·
+link:../src/command.rs[Key assignments] ·
+link:../src/wiki.rs[WikiWord rules]

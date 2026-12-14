@@ -69,7 +69,8 @@ through the terminal and requires OSC 52 clipboard support.
 On Linux, install `prlimit` from util-linux for `cargo test` and
 `cargo run`. The link:.cargo/config.toml[Cargo runner] uses it to cap
 process address space at 4 GiB to contain runaway memory allocations.
-The built editor runs directly without this runner.
+The built editor runs directly without this runner. The test suite also
+uses Python 3 to check both input drivers against the editor's key list.
 
 == Design and architecture
 

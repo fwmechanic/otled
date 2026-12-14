@@ -472,9 +472,8 @@ pub enum Outcome {
     /// A *Search Replace* has ended, and replaced the text in so many places
     /// (not none).
     Replaced(usize),
-    /// `c-k w`, and the name it asked for: write what `Editor::portion_otl`
-    /// gives to a new file of that name. If that cannot be done,
-    /// `Editor::ask_write` asks for the name again.
+    /// `c-k w` requests export of `Editor::portion_otl`. The application
+    /// confirms replacement and calls `Editor::ask_write` on refusal or error.
     Write(String),
     /// `c-k w` on an outline without a headline.
     NothingToWrite,

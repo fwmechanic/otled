@@ -56,7 +56,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor* |
 | `a-d` | nothing | edit the last argument or the selected text |
-| `c-k w` | *Block Write to File*: the block as a text file | the block, or else all that is in sight, as a new .OTL file ("A part of the outline as a file of its own") |
+| `c-k w` | *Block Write to File*: the block as a text file | the block, or else all that is in sight, as a separate .OTL file ("A part of the outline as a file of its own") |
 
 ### Retired shortcuts
 
@@ -72,7 +72,7 @@ on a headline without Arg.
 | `c-e`, `c-x`, `c-s`, `c-d` | `up`, `down`, `left`, `right` |
 | `c-r`, `c-c` | `pgup`, `pgdn` |
 | `c-h`, `c-g`, `c-m` | `bksp`, `del`, `enter` |
-| `c-t` | `c-bksp` (*Delete Word*, forward from the cursor) |
+| `c-t` | `c-del` (*Delete Word*, forward from the cursor). `c-bksp` deletes back to the previous word on the same line. |
 | `c-q s`, `c-q d` | `home`, `end` |
 | `c-q e`, `c-q x` | `c-home`, `c-end` |
 | `c-q r`, `c-q c` | `c-pgup`, `c-pgdn` |
@@ -122,7 +122,7 @@ checks the resulting differences in these recordings.
   opens a link in the note ("URLs" and "WikiWords").
 - Only one otled session can edit an outline at a time, including a new
   outline before its first save. Another session opens a read-only snapshot
-  and says why. It can search, copy, and export to a new file. Reopen after
+  and says why. It can search, copy, and export to another file. Reopen after
   the writer exits to edit the latest contents.
 - Otled locks a persistent empty sibling named `.NAME.OTL.lock`. It releases
   the lock when it switches files or exits. The operating system releases
@@ -138,7 +138,9 @@ checks the resulting differences in these recordings.
     already occupied gets a numeric suffix such as `-2`. A retry reuses a
     backup with the same contents and modification time. History uses the
     preserved modification times to order saves across a clock change.
-  - A kept version has the permissions of the file it was.
+  - A save and its backup keep only permission bits common to the
+    original file and the versions observed during the save. Removing the
+    file before confirmation does not relax the saved permissions.
   - A save of what the file already holds writes nothing and keeps nothing;
     the status line says "Saved" all the same. A save after the cursor has
     moved or a headline was closed does write, since the file holds those.
@@ -190,9 +192,14 @@ neither. Its `c-k w` writes an .OTL file.
 - A name without a folder is beside the outline's file, one that starts
   with `~/` is in the home folder, and a name without an extension gets
   `.OTL`. No folder is made.
-- A file that is there already is never written over, where SKPlus asks
-  whether to. The status line says so and the name is asked for again, there
-  to change; so it is when the file cannot be written for another reason.
+- A different existing outline can be replaced after confirmation. Only
+  `y` confirms. `n` or `esc` returns to the name. otled reserves the file,
+  checks it again after confirmation, asks again on a change and backs up
+  the version it replaces. The active file and its aliases, kept versions,
+  files locked by another writer and invalid outlines are refused.
+- A paste too long for the filename or a Search Replace field offers the
+  number of characters that fit. Only `t` inserts the shortened text.
+  `enter` and `esc` cancel the paste and leave the field alone.
 - The outline is not changed: the dot stays as it is, the block stays
   marked, and there is nothing for `a-bksp` to take back. The new file is
   not opened. To move headlines out of the outline, delete the block after
@@ -563,10 +570,10 @@ headline or note line.
   - *Search Replace* asks about a place in a note with the note's window
     open and the text it asks about in reverse video, with the same answers
     as in a headline.
-  - A replacement in a note is not cut at the margin: the line gets longer
-    or shorter. One that would make the line longer than 248 characters, or
-    the note longer than 65,535 bytes, is not made: the command ends there,
-    with the cursor on the place, and the status line says "Not replaced: a
+  - A replacement in a note can change line length without wrapping at
+    the margin. If it would exceed the line limit (see below) or make the
+    note longer than 65,535 bytes, otled stops at that match without
+    replacing it. The status line says "Not replaced: a
     line of a note holds 248 characters" or "Not replaced: a note holds
     65535 bytes".
   - A replacement in a note is a change that the note's undo takes back
@@ -810,8 +817,17 @@ is an ordinary note.
   a URL that fills its line to the last column goes on with the next line,
   up to that line's first space. SKPlus shows the same lines and leaves them
   as they are. A URL ending on a full line can run into the first word on
-  the next line. When appending links to a note, otled leaves a blank
-  line in that case to keep consecutive links separate.
+  the next line. For both appending and inserting a link, otled leaves
+  a blank line when needed to separate it from the text that follows.
+  Address characters without an exact CP437 spelling are percent-encoded.
+
+## Long lines in imported notes
+
+New note lines take up to 248 characters (`note-line-248`). If a file
+already contains a longer line, otled lets the cursor, a selection and
+search reach the whole line. In `note-line-249` the cursor and visible
+text therefore differ from SKPlus. Editing can preserve or shorten such
+a line. Extra space on it never increases the allowance of another line.
 
 ## WikiWords
 
@@ -820,11 +836,10 @@ WikiWord names a page in a wiki, and lead to it from wherever it stands.
 Nothing of it is in the file: a link is a word, and where it leads is found
 by looking.
 
-- A WikiWord is a word, which is a run of letters and digits, with two or
-  more capitals in it: `WikiWord`, `OTL`, `PDF`. Capitals count in telling
-  two apart: `OTL` is not `Otl`. Of code page 437's letters only the plain
-  ones are a word's, so an accented letter ends a word. A word inside a URL
-  or the path of a file belongs to that, and is no WikiWord.
+- A WikiWord is a run of ASCII letters and digits with at least two
+  uppercase letters and one lowercase letter. `WikiWord` and `iOS` count.
+  All-capital abbreviations such as `PDF` and `OTL` stay plain. Matching
+  is case-sensitive. A word in a URL or a local path belongs to the link.
 - A WikiWord's headline is a headline that begins with it: the word is the
   first run of letters and digits in the headline's text. It is looked for
   in the whole outline, also while a headline is hoisted.
@@ -918,7 +933,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   and `>` stand right behind the `@` and before a date: `@<`, `@<bh` and
   `@<<20261209` are text. In a note nothing is a tag.
 - A tag is drawn in cyan, as the marks are, so that a typo shows by staying
-  plain. A WikiWord inside a tag (`@BH`) is the tag's.
+  plain. `@BH` is a tag. `BH` alone is plain text.
 - While the cursor is on a tag, on any of its characters, the status line says
   what the tag is worth at that moment: the day that its digits are, by name,
   and how far off that is. "Wed Dec 9: in 2d"; "deadline Fri Dec 11: 4d away";
@@ -1242,9 +1257,6 @@ Not what one expects:
 - In a note the cursor keeps off the window's last row going down, as in the
   outline, and `pgdn` can leave the note's last line alone at the top
   (`note-scroll-down-7`, `note-page-down-thrice`).
-- A line of a note takes 248 characters, which is SKPlus's limit
-  (`note-line-248`). otled keeps to it so that SKPlus's Notepad shows the
-  line as it was saved.
 - `pgdn` and `pgup` are not each other's opposite. A window that cannot go
   down by a whole page stays and the cursor goes to the last headline; going
   up it moves as far as it can and the cursor keeps its row

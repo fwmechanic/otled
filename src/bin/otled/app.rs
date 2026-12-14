@@ -3017,11 +3017,8 @@ mod tests {
         assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
     }
 
-    /// `c-k w` writes a part of the outline to a new .OTL file, which SKPlus
-    /// does not do: the status line asks for the file's name and says which
-    /// part it is, the file goes beside the outline's, one that is there is
-    /// not written over and the name is asked for again, and the outline and
-    /// its own file stay as they were.
+    /// Export leaves the active outline alone. Declining an overwrite
+    /// restores the destination field so the user can edit the name.
     #[test]
     fn c_k_w_writes_a_part_to_a_new_file() {
         let (mut app, scratch) = app("write-part");
