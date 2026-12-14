@@ -28,14 +28,20 @@ target/release/otl --history work.OTL
   (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
   headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
   matching headline came, went or changed. To compare files you supply,
-  pass them oldest first to `otl --history a.OTL b.OTL`.
+  pass them oldest first to `otl --history a.OTL b.OTL`. Unreadable
+  versions are reported even with `--find`. The comparison spans each gap
+  between readable versions. If the current file is missing, the CLI
+  warns you and shows the kept versions.
 * `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` launches the
   link:../tools/watch-otl.sh[watcher]. It watches `~/SKPLUS` by default and
   needs `inotifywait`, `diff` and `flock`. A new file or changed bytes
   create a binary snapshot and a full canonical dump. The displayed diff
-  omits note bodies.
+  omits note bodies. Extension matching ignores case. When you specify
+  a symlink to a file, the watcher follows the resolved file across saves.
 * `make roundtrip` reads, rewrites and compares every `.OTL` under
-  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
+  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It checks both the decoder and
+  the editor in memory, allowing for the editor's cursor position.
+  Failures identify the file without writing a copy of its contents.
 
 == Reference fixtures and tools
 

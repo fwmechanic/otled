@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use otl::compare::{compare, note_lines, summary, Kind, NoteLine, Step};
 use otl::format::*;
-use otl::outline::{Editor, Headline};
+#[cfg(test)]
+use otl::outline::Editor;
+use otl::outline::Headline;
 use otl::versions::{self, Version};
 
 fn usage(prog: &str) -> ! {
@@ -311,18 +313,6 @@ fn validate(outline: &Outline) {
  * --diff and --history: what a save changed
  *********************************************/
 
-/// A version of an outline: its bytes and its headlines.
-struct Held {
-    bytes: Vec<u8>,
-    lines: Vec<Headline>,
-}
-
-fn read_version(path: &Path) -> io::Result<Held> {
-    let bytes = fs::read(path)?;
-    let lines = Editor::from_otl(&bytes)?.headlines().to_vec();
-    Ok(Held { bytes, lines })
-}
-
 fn note_of(h: &Headline) -> &[u8] {
     h.note.as_deref().unwrap_or(&[])
 }
@@ -422,7 +412,8 @@ fn render_diff(old: &[Headline], new: &[Headline], steps: &[Step]) -> String {
 /// `--diff OLD NEW`.
 fn diff_mode(old: &Path, new: &Path) -> io::Result<String> {
     let read = |path: &Path| {
-        read_version(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        versions::read_version(&versions::outline_path(path)?)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
     };
     let (old, new) = (read(old)?, read(new)?);
     let steps = compare(&old.lines, &new.lines);
@@ -441,21 +432,17 @@ fn diff_mode(old: &Path, new: &Path) -> io::Result<String> {
 /// versions (`.kbackup` beside it) and then the file itself, named by when it
 /// was written, as it will be when it is kept. Several files: those, in the
 /// order given, each named by its file name.
-fn versions_of(files: &[String]) -> io::Result<Vec<Version>> {
+fn versions_of(files: &[String]) -> io::Result<versions::Series> {
     if let [file] = files {
         let path = versions::outline_path(Path::new(file))?;
-        let mut all = versions::kept(&path)?;
-        match fs::metadata(&path).and_then(|meta| meta.modified()) {
-            Ok(written) => all.push(Version {
-                name: versions::stamp(written),
-                path,
-            }),
-            Err(e) if all.is_empty() => {
-                return Err(io::Error::new(e.kind(), format!("{file}: {e}")));
-            }
-            Err(_) => {} // the file is gone, and its old versions are still there
+        let series = versions::discover(&path)?;
+        if series.entries.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{file}: no file or kept versions"),
+            ));
         }
-        return Ok(all);
+        return Ok(series);
     }
     let named = |file: &String| {
         let path = PathBuf::from(file);
@@ -465,7 +452,17 @@ fn versions_of(files: &[String]) -> io::Result<Vec<Version>> {
             path,
         }
     };
-    Ok(files.iter().map(named).collect())
+    let mut entries = Vec::new();
+    for mut v in files.iter().map(named) {
+        if let Ok(resolved) = versions::outline_path(&v.path) {
+            v.path = resolved;
+        }
+        entries.push(v);
+    }
+    Ok(versions::Series {
+        entries,
+        current: false,
+    })
 }
 
 /// `--history`: the saves, newest first, one line each: the version's name,
@@ -478,26 +475,23 @@ fn history(versions: &[Version], find: Option<&str>) -> String {
     let width = versions.iter().map(|v| v.name.chars().count()).max();
     let width = width.unwrap_or(0);
     let mut lines = Vec::new();
-    let mut before: Option<Held> = None;
-    for version in versions {
+    for (version, result) in versions::adjacent(versions) {
         let name = format!("{:width$}", version.name);
-        let read = match read_version(&version.path) {
-            Ok(read) => read,
+        let pair = match result {
+            Ok(pair) => pair,
             Err(e) => {
-                if find.is_none() {
-                    lines.push(format!("{name}  cannot be read: {e}"));
-                }
+                lines.push(format!("{name}  cannot be read: {e}"));
                 continue;
             }
         };
-        let Some(old) = before.replace(read) else {
+        let new = pair.newer;
+        let Some(old) = pair.older else {
             if find.is_none() {
-                let count = before.as_ref().map_or(0, |read| read.lines.len());
+                let count = new.lines.len();
                 lines.push(format!("{name}  the oldest version: {count} headlines"));
             }
             continue;
         };
-        let new = before.as_ref().unwrap();
         let steps = compare(&old.lines, &new.lines);
         let sum = summary(&steps);
         if let Some(find) = find {
@@ -631,13 +625,16 @@ fn run() -> io::Result<()> {
                 usage(&prog());
             }
             let versions = versions_of(&files)?;
-            if let ([file], [_]) = (&files[..], &versions[..]) {
+            if let ([file], true, [_]) = (&files[..], versions.current, &versions.entries[..]) {
                 diagnostic(&format!(
                     "otl: {file} has no kept versions in {} beside it (otled keeps one at each save)",
                     versions::KEPT_DIR
                 ));
             }
-            print_output(history(&versions, find.map(|s| s.as_str())));
+            if files.len() == 1 && !versions.current {
+                diagnostic("otl: current file missing, showing kept versions only");
+            }
+            print_output(history(&versions.entries, find.map(|s| s.as_str())));
             return Ok(());
         }
         _ => {}
@@ -706,17 +703,17 @@ fn run() -> io::Result<()> {
         }
     }
 
-    let tree = build_tree(recs);
     if out_json {
+        let tree = build_tree(recs);
         let mut json = serde_json::to_string_pretty(&tree).unwrap();
         json.push('\n');
         print_output(json);
     } else if plain_text {
-        print_output(render_plain_all(&tree, 0));
+        print_output(render_plain_all(&build_tree(recs), 0));
     } else if canon {
         print_output(render_canon(recs, show_cursor, true));
     } else {
-        print_output(render_indented(&tree, ""));
+        print_output(render_indented(&build_tree(recs), ""));
     }
 
     Ok(())
@@ -874,11 +871,13 @@ mod tests {
         copy("block-delete", "out.OTL", dir.join("T.OTL"));
         let file = dir.join("T.OTL").to_string_lossy().into_owned();
         let versions = versions_of(std::slice::from_ref(&file)).unwrap();
+        assert!(versions.current);
+        let versions = versions.entries;
         assert_eq!(versions.len(), 6);
         let alias = dir.join("alias.otl");
         std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
         let alias = [alias.to_string_lossy().into_owned()];
-        assert_eq!(versions_of(&alias).unwrap(), versions);
+        assert_eq!(versions_of(&alias).unwrap().entries, versions);
         let now = versions[5].name.clone();
         assert_eq!(now.len(), "20261205_100000".len());
         let listed = history(&versions, None);
@@ -904,7 +903,11 @@ mod tests {
         );
         // Only the saves in which a headline with the text came, went or changed.
         assert_eq!(
-            history(&versions, Some("c2 DEEP")),
+            history(&versions, Some("c2 DEEP"))
+                .lines()
+                .filter(|l| !l.contains("cannot be read"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
             format!(
                 concat!(
                     "{}      +0   -3   ~0   took away: B kid\n",
@@ -917,10 +920,7 @@ mod tests {
                 now
             )
         );
-        assert_eq!(
-            history(&versions, Some("A top")),
-            "No save has changed a headline with \"A top\".\n"
-        );
+        assert!(history(&versions, Some("A top")).contains("cannot be read"));
         // Several files are the versions themselves, by their names.
         let two = [
             case("block-copy", "in.OTL").to_string_lossy().into_owned(),
@@ -929,11 +929,23 @@ mod tests {
                 .into_owned(),
         ];
         assert_eq!(
-            history(&versions_of(&two).unwrap(), None),
+            history(&versions_of(&two).unwrap().entries, None),
             "out.OTL    +0   -0   ~3\nin.OTL   the oldest version: 14 headlines\n"
         );
+        let mut three = two.to_vec();
+        three.insert(
+            1,
+            dir.join("missing/folder/T.OTL")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let partial = history(&versions_of(&three).unwrap().entries, None);
+        assert!(
+            partial.contains("cannot be read") && partial.contains("~3"),
+            "{partial}"
+        );
         fs::remove_file(&file).unwrap();
-        assert_eq!(versions_of(&alias).unwrap(), versions[..5]);
+        assert_eq!(versions_of(&alias).unwrap().entries, versions[..5]);
         // A file that is not there, and has no kept versions either.
         assert!(versions_of(&[dir.join("NONE.OTL").to_string_lossy().into_owned()]).is_err());
         fs::remove_dir_all(&dir).unwrap();

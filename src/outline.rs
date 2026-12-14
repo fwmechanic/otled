@@ -8,8 +8,7 @@
 
 use crate::command::{Command, DatePolicy, Form, Input, Keymap, View};
 use crate::format::{
-    depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
-    CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
+    depths, parse_otl, OtlWriter, Record, CP437_HIGH, MAX_TEXT_CHARS, OPEN_BIT, TEXT_END, WORD_OPEN,
 };
 use crate::history::{Edit, History, Kept, Put};
 use crate::key::{Base, Key, KeyGroup};
@@ -975,6 +974,30 @@ const TAB: usize = 8;
 /// The most characters two headlines may have together to be joined.
 const MAX_JOINED: usize = MAX_TEXT_CHARS - 1;
 
+/// Load a snapshot for comparison without initializing an editor.
+pub fn headlines_from_otl(buf: &[u8]) -> io::Result<Vec<Headline>> {
+    decode(buf).map(|(lines, _)| lines)
+}
+
+fn decode(buf: &[u8]) -> io::Result<(Vec<Headline>, Option<usize>)> {
+    let parsed = parse_otl(buf, "cp437")?;
+    let mut lines = Vec::with_capacity(parsed.recs.len());
+    for (r, level) in parsed.recs.iter().zip(depths(&parsed.recs)) {
+        lines.push(Headline {
+            text: r.chars.clone(),
+            note: r.off_note.map(|at| buf[at..at + r.note_len].to_vec()),
+            level,
+            open: r.open_word & OPEN_BIT != 0,
+            open_word: r.open_word,
+            term: r.term,
+            no_indent: r.flags.no_indent,
+            marked: r.flags.marked,
+            note_history: History::default(),
+        });
+    }
+    Ok((lines, parsed.recs.iter().rposition(|r| r.flags.cursor)))
+}
+
 impl Default for Editor {
     fn default() -> Editor {
         Editor::new()
@@ -984,24 +1007,10 @@ impl Default for Editor {
 impl Editor {
     /// Read an outline from the bytes of an .OTL file.
     pub fn from_otl(buf: &[u8]) -> io::Result<Editor> {
-        let parsed = parse_otl(buf, "cp437")?;
-        let mut lines = Vec::with_capacity(parsed.recs.len());
-        for (r, level) in parsed.recs.iter().zip(depths(&parsed.recs)) {
-            lines.push(Headline {
-                text: r.chars.clone(),
-                note: r.off_note.map(|at| buf[at..at + r.note_len].to_vec()),
-                level,
-                open: r.open_word & OPEN_BIT != 0,
-                open_word: r.open_word,
-                term: r.term,
-                no_indent: r.flags.no_indent,
-                marked: r.flags.marked,
-                note_history: History::default(),
-            });
-        }
+        let (lines, previous) = decode(buf)?;
         let mut ed = Editor::with(lines);
         // If more than one headline has the bit, the last of them.
-        ed.previous = parsed.recs.iter().rposition(|r| r.flags.cursor);
+        ed.previous = previous;
         Ok(ed)
     }
 
@@ -4978,51 +4987,26 @@ impl Editor {
 /// Headlines as an .OTL file, as SKPlus would save them: the cursor's bit on
 /// the headline at `cursor`, the note and sibling bits from what they hold.
 fn otl_of(lines: &[Headline], cursor: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&MAGIC);
-    buf.push(SECTION_END);
-    push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
-    let mut prev: i64 = -1;
+    let mut writer = OtlWriter::new();
     let sibling_follows = |i: usize| {
         let next = lines[i + 1..].iter().find(|h| h.level <= lines[i].level);
         next.is_some_and(|h| h.level == lines[i].level)
     };
     for (i, h) in lines.iter().enumerate() {
-        let mut attr = 0u8;
-        if h.note.is_some() {
-            attr |= A_NOTE;
-        }
-        if h.no_indent {
-            attr |= A_NOINDENT;
-        }
-        if i == cursor {
-            attr |= A_CURSOR;
-        }
-        if sibling_follows(i) {
-            attr |= A_SIBFOLLOWS;
-        }
-        if h.marked {
-            attr |= A_MARKED;
-        }
-        let open_word = if h.open {
-            h.open_word | OPEN_BIT
-        } else {
-            h.open_word & !OPEN_BIT
-        };
-        let level = h.level as i64;
-        push_record(
-            &mut buf,
-            &h.text,
-            h.term,
-            attr,
-            open_word,
-            (level - prev) as i16,
-            h.note.as_deref(),
-        );
-        prev = level;
+        writer.record(Record {
+            text: &h.text,
+            note: h.note.as_deref(),
+            term: h.term,
+            open_word: h.open_word,
+            open: h.open,
+            no_indent: h.no_indent,
+            marked: h.marked,
+            cursor: i == cursor,
+            sibling: sibling_follows(i),
+            level: h.level,
+        });
     }
-    buf.push(SECTION_END);
-    buf
+    writer.finish()
 }
 
 /// Whether a character is part of a word, for the commands that go by words:

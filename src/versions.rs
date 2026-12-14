@@ -2,9 +2,12 @@
 //! what they are named, and the list of them. `otled` keeps one at each save
 //! (`src/bin/otled/file.rs`); `otl --history` and the editor read them.
 
+use crate::outline::{headlines_from_otl, Headline};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -78,6 +81,74 @@ pub struct Version {
     pub path: PathBuf,
 }
 
+/// Never follow a replaced file or block on a FIFO with a backup name.
+pub fn regular_file(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular outline file",
+        ));
+    }
+    Ok(file)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Series {
+    pub entries: Vec<Version>,
+    pub current: bool,
+}
+
+pub fn discover(path: &Path) -> io::Result<Series> {
+    let mut entries = kept(path)?;
+    let current = match fs::symlink_metadata(path).and_then(|meta| meta.modified()) {
+        Ok(written) => {
+            entries.push(Version {
+                name: stamp(written),
+                path: path.to_owned(),
+            });
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    Ok(Series { entries, current })
+}
+
+pub struct Snapshot {
+    pub bytes: Vec<u8>,
+    pub lines: Vec<Headline>,
+}
+
+pub fn read_version(path: &Path) -> io::Result<Snapshot> {
+    let mut bytes = Vec::new();
+    regular_file(path)?.read_to_end(&mut bytes)?;
+    let lines = headlines_from_otl(&bytes)?;
+    Ok(Snapshot { bytes, lines })
+}
+
+pub struct Comparison {
+    pub older: Option<Arc<Snapshot>>,
+    pub newer: Arc<Snapshot>,
+}
+
+/// Stream adjacent readable versions. Report every gap even when the
+/// caller filters the results. A bad entry never replaces the last good one.
+pub fn adjacent(versions: &[Version]) -> impl Iterator<Item = (&Version, io::Result<Comparison>)> {
+    let mut previous = None;
+    versions.iter().map(move |version| {
+        let result = read_version(&version.path).map(|snapshot| {
+            let newer = Arc::new(snapshot);
+            let older = previous.replace(Arc::clone(&newer));
+            Comparison { older, newer }
+        });
+        (version, result)
+    })
+}
+
 /// Resolve the outline's name for both saving and finding its backups. A
 /// final symlink may name a file that has yet to be created or was removed.
 pub fn outline_path(path: &Path) -> io::Result<PathBuf> {
@@ -126,7 +197,12 @@ pub fn kept(file: &Path) -> io::Result<Vec<Version>> {
         if let Some((when, key)) = when.and_then(|when| Some((when, written(when)?))) {
             let name = when.to_string();
             let path = entry.path();
-            let modified = entry.metadata()?.modified()?;
+            // A vanished or inaccessible entry is still a discovered
+            // version. Its read error must reach the caller.
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
             versions.push(((modified, key), Version { name, path }));
         }
     }

@@ -225,12 +225,21 @@ file at all.
 
 ### Files
 
-`make roundtrip` reads every `.OTL` under `~/SKPLUS`, writes it again from
-the parsed tree and compares. Of the 166 files there (2026-12-03): 86 come
+`make roundtrip` reads every `.OTL` under `~/SKPLUS` and compares it in
+memory with the bytes written from the parsed tree. It also checks the
+editor's output, allowing for its initial cursor position. In the original
+check of 166 files (2026-12-03), 86 come
 back byte for byte; 66 differ by the single plain space of quirk 1; 14 are
 empty or cut off, snapshots the watcher took in the middle of a save, and
 are rejected. None has an unused bit, a delta above +1, an open word other
 than FFFF or FFFE, a terminator other than FF, or a wrong sibling bit.
+
+The recorded cases have a different purpose. The generator deliberately
+omits sibling flags that SKPlus recomputes. To test both writers against
+these inputs as well as the recorded saves, run
+`cargo test both_writers_agree_on_recorded_outlines`. The case
+`delete-before-at-start/in.OTL` also contains recording output after the
+closing section marker. The reader stops at the marker.
 
 ### Run
 

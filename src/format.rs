@@ -430,56 +430,93 @@ pub fn push_record(
     }
 }
 
+/// Both traversal orders supply the cursor bit and the sibling relation.
+/// The file envelope, shape flags and level deltas have one representation.
+pub(crate) struct OtlWriter {
+    buf: Vec<u8>,
+    previous: i64,
+}
+
+pub(crate) struct Record<'a> {
+    pub text: &'a [u8],
+    pub note: Option<&'a [u8]>,
+    pub term: u8,
+    pub open_word: u16,
+    pub open: bool,
+    pub no_indent: bool,
+    pub marked: bool,
+    pub cursor: bool,
+    pub sibling: bool,
+    pub level: usize,
+}
+
+impl OtlWriter {
+    pub fn new() -> Self {
+        let mut buf = MAGIC.to_vec();
+        buf.push(SECTION_END);
+        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
+        Self { buf, previous: -1 }
+    }
+    pub fn record(&mut self, r: Record<'_>) {
+        let mut attr = 0;
+        for (on, bit) in [
+            (r.note.is_some(), A_NOTE),
+            (r.no_indent, A_NOINDENT),
+            (r.cursor, A_CURSOR),
+            (r.sibling, A_SIBFOLLOWS),
+            (r.marked, A_MARKED),
+        ] {
+            if on {
+                attr |= bit;
+            }
+        }
+        let open = if r.open {
+            r.open_word | OPEN_BIT
+        } else {
+            r.open_word & !OPEN_BIT
+        };
+        let level = r.level as i64;
+        push_record(
+            &mut self.buf,
+            r.text,
+            r.term,
+            attr,
+            open,
+            (level - self.previous) as i16,
+            r.note,
+        );
+        self.previous = level;
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        self.buf.push(SECTION_END);
+        self.buf
+    }
+}
+
 /// Write a tree as SKPlus would save it: magic, the empty first section, the root
 /// record, then the headlines depth first. The note and sibling bits come from the
 /// tree's shape; cursor, mark, no-indent and the open word come from each node.
 pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> Vec<u8> {
-    fn walk(nodes: &[Node], depth: i16, prev_depth: &mut i16, enc: &str, buf: &mut Vec<u8>) {
-        for (idx, n) in nodes.iter().enumerate() {
-            let mut attr: u8 = 0;
-            if n.note.is_some() {
-                attr |= A_NOTE;
-            }
-            if n.flags.no_indent {
-                attr |= A_NOINDENT;
-            }
-            if n.flags.cursor {
-                attr |= A_CURSOR;
-            }
-            if idx + 1 < nodes.len() {
-                attr |= A_SIBFOLLOWS;
-            }
-            if n.flags.marked {
-                attr |= A_MARKED;
-            }
-            let open_word = if n.collapsed {
-                n.open_word & !OPEN_BIT
-            } else {
-                n.open_word | OPEN_BIT
-            };
-            let note = n.note.as_ref().map(|s| encode_str(s, enc));
-            push_record(
-                buf,
-                &encode_str(&n.text, enc),
-                n.term,
-                attr,
-                open_word,
-                depth - *prev_depth,
-                note.as_deref(),
-            );
-            *prev_depth = depth;
-            walk(&n.children, depth + 1, prev_depth, enc, buf);
+    fn walk(nodes: &[Node], level: usize, enc: &str, writer: &mut OtlWriter) {
+        for (index, n) in nodes.iter().enumerate() {
+            writer.record(Record {
+                text: &encode_str(&n.text, enc),
+                note: n.note.as_ref().map(|s| encode_str(s, enc)).as_deref(),
+                term: n.term,
+                open_word: n.open_word,
+                open: !n.collapsed,
+                no_indent: n.flags.no_indent,
+                marked: n.flags.marked,
+                cursor: n.flags.cursor,
+                sibling: index + 1 < nodes.len(),
+                level,
+            });
+            walk(&n.children, level + 1, enc, writer);
         }
     }
-
-    let mut buf = Vec::<u8>::new();
-    buf.extend(MAGIC);
-    buf.push(SECTION_END); // the first section, empty
-    push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None); // the root
-    let mut prev_depth: i16 = -1;
-    walk(nodes, 0, &mut prev_depth, enc, &mut buf);
-    buf.push(SECTION_END);
-    buf
+    let mut writer = OtlWriter::new();
+    walk(nodes, 0, enc, &mut writer);
+    writer.finish()
 }
 
 #[cfg(test)]
@@ -569,6 +606,36 @@ mod tests {
         assert_eq!(tree[0].children.len(), 2);
         assert_eq!(tree[0].children[0].text, "Child1");
         assert_eq!(tree[0].children[1].text, "Child2");
+    }
+
+    #[test]
+    fn both_writers_agree_on_recorded_outlines() {
+        for case in std::fs::read_dir("testdata/cases").unwrap() {
+            for name in ["in.OTL", "out.OTL"] {
+                let path = case.as_ref().unwrap().path().join(name);
+                if !path.exists() {
+                    continue;
+                }
+                let buf = std::fs::read(&path).unwrap();
+                let parsed = parse_otl(&buf, "cp437").unwrap();
+                let tree = serialize_tree_to_otl(&build_tree(&parsed.recs), "cp437");
+                assert!(editor_agrees(&buf, &tree), "{}", path.display());
+            }
+        }
+    }
+
+    // A fresh editor puts its cursor on the first headline. The decoder
+    // preserves all cursor bits exactly as recorded.
+    fn editor_agrees(buf: &[u8], tree: &[u8]) -> bool {
+        let edited = crate::outline::Editor::from_otl(buf).unwrap().to_otl();
+        let mut expected = tree.to_vec();
+        for (i, r) in parse_otl(tree, "cp437").unwrap().recs.iter().enumerate() {
+            expected[r.off_attr] &= !A_CURSOR;
+            if i == 0 {
+                expected[r.off_attr] |= A_CURSOR;
+            }
+        }
+        edited == expected
     }
 
     #[test]
@@ -803,17 +870,22 @@ mod tests {
             }
         }
 
-        fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
-            if let Ok(rd) = std::fs::read_dir(root) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        collect_files(&path, out);
-                    } else if ends_with_otl(&path) {
-                        out.push(path);
+        fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let path = entry.path();
+                if kind.is_dir() {
+                    collect_files(&path, out)?;
+                } else if ends_with_otl(&path) {
+                    // Check aliases of files, without following directory cycles.
+                    let resolved = std::fs::canonicalize(&path)?;
+                    if resolved.metadata()?.is_file() {
+                        out.push(resolved);
                     }
                 }
             }
+            Ok(())
         }
 
         let dir = std::env::var("OTL_SRC_RO_DIR").unwrap_or_else(|_| {
@@ -824,7 +896,7 @@ mod tests {
         assert!(root.is_dir(), "not a directory: {}", root.display());
 
         let mut files = Vec::<PathBuf>::new();
-        collect_files(root, &mut files);
+        collect_files(root, &mut files).expect("read every outline directory");
         files.sort();
         assert!(
             !files.is_empty(),
@@ -832,21 +904,11 @@ mod tests {
             root.display()
         );
 
-        // Output directory for round-tripped files
-        let outdir = PathBuf::from(
-            std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "target/otl-roundtrip".into()),
-        );
-        let _ = std::fs::create_dir_all(&outdir);
-
         let mut failures = Vec::<String>::new();
         let (mut identical, mut refolded, mut unfinished) = (0, 0, 0);
         println!("Found {} .OTL files; round-tripping...", files.len());
 
         for path in files {
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.OTL");
             let pretty = path.display().to_string();
             let buf = match std::fs::read(&path) {
                 Ok(buf) => buf,
@@ -876,10 +938,10 @@ mod tests {
             }
 
             let buf2 = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437");
-            let mut outp = outdir.clone();
-            outp.push(format!("{}.rt.OTL", fname));
-            let _ = std::fs::write(&outp, &buf2);
-
+            if !editor_agrees(&buf, &buf2) {
+                failures.push(format!("{pretty}: editor and decoder disagree"));
+                continue;
+            }
             if buf2 == buf {
                 identical += 1;
                 continue;
@@ -900,7 +962,12 @@ mod tests {
                 refolded += 1;
                 println!("{pretty}: same but for {plain_spaces} space(s) SKPlus left plain");
             } else {
-                failures.push(format!("{pretty}: differs -> {}", outp.display()));
+                let offset = buf
+                    .iter()
+                    .zip(&buf2)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(buf.len().min(buf2.len()));
+                failures.push(format!("{pretty}: differs at byte {offset}"));
             }
         }
 
