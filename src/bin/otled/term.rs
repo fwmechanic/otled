@@ -1,6 +1,7 @@
 //! The terminal: raw mode, the kitty keyboard protocol, keys as the library names
 //! them, the terminal's own two colors, and the host's clipboard through it.
 
+use crossterm::event::{self, Event};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind, KeyEventState,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -8,9 +9,7 @@ use crossterm::event::{
 };
 use crossterm::{execute, terminal};
 use otl::key::{Base, Key};
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 /// The terminal while the program has it. Dropping it gives the terminal back as it
@@ -60,40 +59,122 @@ impl Session {
         Ok(session)
     }
 
-    /// Ask the terminal for the colors of its text and its background. `None` if
-    /// it does not tell both. To be asked before the first key is read: what the
-    /// terminal sends until its answer is complete is taken as part of the answer.
-    pub fn colors(&self) -> Option<Colors> {
-        // crossterm reads no color, and would take the answer for typed keys. So
-        // the answer is read here, from the terminal itself. The last question is
-        // one every terminal answers (is it well?), which says the others have
-        // had their turn. A terminal that says nothing is given up on.
-        let mut tty = File::open("/dev/tty").ok()?;
+    /// Let Crossterm own the input stream throughout startup. An OSC reply
+    /// appears as Alt+] followed by its payload and Alt+\ or Ctrl+G. Keep
+    /// unrelated events in order, including a key sent with the final reply.
+    pub fn colors(&self) -> (Option<Colors>, Vec<Event>) {
         let mut out = io::stdout();
-        out.write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[5n")
-            .ok()?;
-        out.flush().ok()?;
-        let until = Instant::now() + Duration::from_secs(1);
-        let mut answer = Vec::new();
-        while !answer.ends_with(b"\x1b[0n") {
-            let left = until.checked_duration_since(Instant::now())?;
-            let wait = Timespec {
-                tv_sec: left.as_secs() as i64,
-                tv_nsec: left.subsec_nanos().into(),
-            };
-            let mut fds = [PollFd::new(&tty, PollFlags::IN)];
-            if poll(&mut fds, Some(&wait)).ok()? == 0 {
-                return None;
-            }
-            let mut some = [0u8; 256];
-            let n = tty.read(&mut some).ok()?;
-            if n == 0 {
-                return None;
-            }
-            answer.extend_from_slice(&some[..n]);
+        if out
+            .write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\")
+            .and_then(|_| out.flush())
+            .is_err()
+        {
+            return (None, Vec::new());
         }
-        Colors::in_answer(&answer)
+        let until = Instant::now() + Duration::from_secs(1);
+        read_colors(|| {
+            let left = until.checked_duration_since(Instant::now())?;
+            if event::poll(left).ok()? {
+                event::read().ok()
+            } else {
+                None
+            }
+        })
     }
+}
+
+fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<Event>) {
+    // Keep all input in arrival order until we recognize an OSC response.
+    // A user's Alt+] (leave hoist) has exactly the same opening event.
+    let mut input = Vec::new();
+    let mut reply = Vec::new();
+    let mut candidate = Vec::new();
+    let mut payload = String::new();
+    let mut esc = None;
+    let mut colors = None;
+    while let Some(event) = next() {
+        let index = input.len();
+        input.push(Some(event));
+        let Some(Event::Key(key)) = &input[index] else {
+            continue;
+        };
+        let KeyCode::Char(c) = key.code else {
+            esc = (key.code == KeyCode::Esc).then_some(index);
+            continue;
+        };
+        let mods = key.modifiers;
+        let split = esc.take().filter(|_| mods.is_empty());
+        let alt = mods == KeyModifiers::ALT || split.is_some();
+        if alt && c == ']' {
+            candidate.clear();
+            candidate.extend(split);
+            candidate.push(index);
+            payload.clear();
+            continue;
+        }
+        if candidate.is_empty() {
+            continue;
+        }
+        if (alt && c == '\\') || (mods == KeyModifiers::CONTROL && c == 'g') {
+            if payload.starts_with("10;") || payload.starts_with("11;") {
+                candidate.extend(split);
+                candidate.push(index);
+                for i in candidate.drain(..) {
+                    input[i] = None;
+                }
+                reply.extend_from_slice(b"\x1b]");
+                reply.extend_from_slice(payload.as_bytes());
+                reply.push(7);
+                colors = Colors::in_answer(&reply);
+                if colors.is_some() {
+                    break;
+                }
+            }
+            candidate.clear();
+            payload.clear();
+        } else if !alt && (mods - KeyModifiers::SHIFT).is_empty() {
+            payload.push(c);
+            let possible = ["10;rgb:", "11;rgb:"].iter().any(|prefix| {
+                if prefix.starts_with(&payload) {
+                    return true;
+                }
+                let Some(rgb) = payload.strip_prefix(prefix) else {
+                    return false;
+                };
+                let mut fields = rgb.split('/').peekable();
+                for n in 0..3 {
+                    let Some(part) = fields.next() else {
+                        return true;
+                    };
+                    if part.len() > 4
+                        || (part.is_empty() && fields.peek().is_some())
+                        || !part.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return false;
+                    }
+                    if n == 2 {
+                        return fields.peek().is_none();
+                    }
+                }
+                false
+            });
+            if possible && payload.len() < 32 {
+                candidate.push(index);
+            } else if payload.starts_with("10;") || payload.starts_with("11;") {
+                // Unrelated key inside a split OSC. Leave it in the input.
+                payload.pop();
+            } else {
+                candidate.clear();
+            }
+        }
+    }
+    // Do not turn a truncated report into text in the document.
+    if payload.starts_with("10;") || payload.starts_with("11;") {
+        for i in candidate {
+            input[i] = None;
+        }
+    }
+    (colors, input.into_iter().flatten().collect())
 }
 
 /// A color as its red, green and blue.
@@ -310,6 +391,67 @@ mod tests {
     // What WezTerm (nightly 20261204) sent back to `Session::colors`, in its default
     // colors. Before it, the rest of its answer to crossterm's question about the
     // keyboard, which crossterm had not waited for.
+    #[test]
+    fn timing_out_does_not_reorder_user_input() {
+        let key = |c, m| Event::Key(KeyEvent::new(KeyCode::Char(c), m));
+        let plain = |c| key(c, KeyModifiers::NONE);
+        let alt = |c| key(c, KeyModifiers::ALT);
+        let ctrl = |c| key(c, KeyModifiers::CONTROL);
+        let user = vec![
+            alt(']'),
+            plain('x'),
+            ctrl('4'),
+            Event::Paste("xyz".into()),
+            alt(']'),
+            ctrl('g'),
+        ];
+        let mut events = user.clone().into_iter();
+        assert_eq!(read_colors(|| events.next()), (None, user));
+        let mut events = vec![alt(']')];
+        events.extend("10;rgb:ffff/ffff/ffffax".chars().map(plain));
+        let esc = Event::Key(KeyCode::Esc.into());
+        events.extend([ctrl('g'), esc.clone()]);
+        let mut iter = events.into_iter();
+        assert_eq!(
+            read_colors(|| iter.next()),
+            (None, vec![plain('a'), plain('x'), esc])
+        );
+    }
+
+    #[test]
+    fn colors_preserve_joined_split_and_timed_out_input() {
+        let plain = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        let alt = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+        let escape = Event::Key(KeyCode::Esc.into());
+        let mut events = vec![plain('x'), alt(']')];
+        events.extend("10;rgb:f/f/f".chars().map(plain));
+        events.extend([
+            escape.clone(),
+            plain('\\'),
+            Event::Paste("paste".into()),
+            escape,
+            plain(']'),
+        ]);
+        events.extend("11;rgb:0/0/0".chars().map(plain));
+        events.extend([alt('\\'), plain('y')]);
+        let mut iter = events.into_iter();
+        let (colors, early) = read_colors(|| iter.next());
+        assert_eq!(
+            colors,
+            Some(Colors {
+                text: (255, 255, 255),
+                background: (0, 0, 0)
+            })
+        );
+        assert_eq!(early, [plain('x'), Event::Paste("paste".into())]);
+        assert_eq!(iter.next(), Some(plain('y')));
+        let mut events = [plain('x'), alt(']')].into_iter();
+        assert_eq!(
+            read_colors(|| events.next()),
+            (None, vec![plain('x'), alt(']')])
+        );
+    }
+
     #[test]
     fn wezterm_tells_its_colors() {
         let answer = b"\x1b[?65;4;6;18;22;52c\x1b]10;rgb:b2b2/b2b2/b2b2\x1b\\\

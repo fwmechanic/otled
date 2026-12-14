@@ -180,6 +180,13 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
 
 /// The end of an address before adjacent prose punctuation.
 fn address_end(mut text: &[u8]) -> usize {
+    let mut counts = [0usize; 256];
+    if !matches!(text.last(), Some(b'.' | b',' | b')' | b']' | b'}' | b'>')) {
+        return text.len();
+    }
+    for &b in text {
+        counts[b as usize] += 1;
+    }
     while let Some(&end) = text.last() {
         let open = match end {
             b'.' | b',' => None,
@@ -189,23 +196,24 @@ fn address_end(mut text: &[u8]) -> usize {
             b'>' => Some(b'<'),
             _ => break,
         };
-        let count = |byte: u8| text.iter().filter(|&&b| b == byte).count();
-        if open.is_some_and(|open| count(open) >= count(end)) {
+        if open.is_some_and(|open| counts[open as usize] >= counts[end as usize]) {
             break;
         }
+        counts[end as usize] -= 1;
         text = &text[..text.len() - 1];
     }
     text.len()
 }
 
-/// Appending reuses a trailing empty line. If the preceding line ends
-/// in a full-width URL, keep a blank line so the next address stays separate.
-pub(crate) fn needs_separator(note: &[u8]) -> bool {
-    let lines = crate::note::lines_of(note.strip_suffix(b"\r\n").unwrap_or(note));
+pub(crate) fn address_bytes(bytes: &[u8]) -> bool {
+    start_at(bytes, 0).is_some_and(|start| bytes.len() > start) && word_end(bytes, 0) == bytes.len()
+}
+
+pub(crate) fn full_link(lines: &[&[u8]]) -> bool {
     let Some(last) = lines.last().filter(|line| line.len() >= MAX_LINE_CHARS) else {
         return false;
     };
-    urls(&lines)
+    urls(lines)
         .last()
         .and_then(|url| url.parts.last())
         .is_some_and(|(row, cols)| {
@@ -213,13 +221,70 @@ pub(crate) fn needs_separator(note: &[u8]) -> bool {
         })
 }
 
+fn wide_word(word: &[u8]) -> bool {
+    word.len() >= MAX_LINE_CHARS && address_bytes(word)
+}
+
+pub(crate) fn wide_address(bytes: &[u8]) -> bool {
+    bytes.split(u8::is_ascii_whitespace).any(wide_word)
+}
+
+/// Keep an unrelated next line separate from a full address. Chunks of
+/// one long address must stay adjacent to one another.
+pub(crate) fn append_line(lines: &mut Vec<Vec<u8>>, bytes: &[u8], mut full: bool) -> bool {
+    if bytes.len() < MAX_LINE_CHARS {
+        return append_prose(lines, bytes, full);
+    }
+    let words = || {
+        bytes
+            .split(u8::is_ascii_whitespace)
+            .filter(|w| !w.is_empty())
+    };
+    if words().next().is_some() && words().all(address_bytes) {
+        return words().fold(full, |before, address| append_link(lines, address, before));
+    }
+    // A long address embedded in prose needs its own physical rows too.
+    let mut start = 0;
+    let mut at = 0;
+    for word in bytes.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace()) {
+        if wide_word(word) {
+            if at > start {
+                full = append_prose(lines, &bytes[start..at], full);
+            }
+            full = append_link(lines, word, full);
+            start = at + word.len();
+        }
+        at += word.len();
+    }
+    if start < bytes.len() {
+        full = append_prose(lines, &bytes[start..], full);
+    }
+    full
+}
+
+fn append_prose(lines: &mut Vec<Vec<u8>>, bytes: &[u8], separate: bool) -> bool {
+    if separate && bytes.first().is_some_and(|&b| b > b' ') {
+        lines.push(Vec::new());
+    }
+    let full = full_link(&[bytes]);
+    lines.push(bytes.to_vec());
+    full
+}
+
+/// A full last row continues onto the next nonblank row in an OTL file.
+pub(crate) fn append_link(lines: &mut Vec<Vec<u8>>, link: &[u8], separate: bool) -> bool {
+    if separate {
+        lines.push(Vec::new());
+    }
+    lines.extend(cut(link));
+    lines
+        .last()
+        .is_some_and(|line| line.len() == MAX_LINE_CHARS)
+}
+
 /// The URLs in a note as the file holds it, its lines ending in CR LF.
 pub fn urls_in_note(note: &[u8]) -> Vec<Url> {
-    let lines: Vec<&[u8]> = note
-        .split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .collect();
-    urls(&lines)
+    urls(&crate::note::lines_of(note))
 }
 
 /// The addresses in a text that is yet to go into a note (what `SCHEMES`
@@ -398,6 +463,15 @@ mod tests {
         assert_eq!(filename_at(b"~/.", 1), None);
         assert_eq!(filename_at(b"~/", 0), None);
         assert_eq!(filename_at(b"\"/\"", 1).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn stored_notes_split_only_at_crlf() {
+        let note = b"some\nhttps://a.example\r\nhttps://b.example";
+        let links = urls_in_note(note);
+        assert_eq!(links, urls(&crate::note::lines_of(note)));
+        assert_eq!(links.last().unwrap().parts[0].0, 1);
+        assert_eq!(crate::compare::note_lines(note, b"").len(), 2);
     }
 
     #[test]

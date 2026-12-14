@@ -32,7 +32,6 @@ enum Replacement<'a> {
     Delete,
     Clipboard,
     Reviewed(&'a [Vec<u8>]),
-    LongUrl(Vec<u8>),
 }
 
 impl Editor {
@@ -226,21 +225,17 @@ impl Editor {
         if self.argument_field().is_none() && !matches!(key.base, Base::Char(_) | Base::Keypad(_)) {
             return Outcome::BadArgument;
         }
-        let field = self.argument_literal();
         match key.base {
-            Base::Left => field.cursor = field.cursor.saturating_sub(1),
-            Base::Right => field.cursor = (field.cursor + 1).min(field.text.len()),
-            Base::Home => field.cursor = 0,
-            Base::End => field.cursor = field.text.len(),
-            Base::Delete => {
-                if field.cursor < field.text.len() {
-                    field.text.remove(field.cursor);
-                }
-            }
-            Base::Char(_) | Base::Keypad(_) | Base::Backspace => return field.key(key, usize::MAX),
-            _ => return Outcome::BadArgument,
+            Base::Left
+            | Base::Right
+            | Base::Home
+            | Base::End
+            | Base::Delete
+            | Base::Char(_)
+            | Base::Keypad(_)
+            | Base::Backspace => self.argument_literal().key(key, usize::MAX),
+            _ => Outcome::BadArgument,
         }
-        Outcome::Done
     }
 
     pub(super) fn copy_selection(&mut self, desktop: bool) -> Outcome {
@@ -278,10 +273,7 @@ impl Editor {
         self.argument = None;
         if let Some(note) = &mut self.note {
             note.overwrite(start.at, &replacement);
-            if note.edited() {
-                self.lines[self.cur].note = note.bytes();
-                self.changed = true;
-            }
+            self.sync_open_note(false);
         } else {
             self.change(|line| line[start.at..end].copy_from_slice(&replacement));
         }
@@ -415,8 +407,26 @@ impl Editor {
 
     fn selected_text(&self, range: Range<Place>) -> Vec<Vec<u8>> {
         match self.note.as_ref().zip(range.start.note.zip(range.end.note)) {
-            Some((note, (first, last))) => (first..=last)
-                .map(|row| {
+            Some((note, (first, last))) => {
+                // A long URL uses physical breaks in a stored note. Keep it
+                // as one address for query review, copying and reinsertion.
+                // All other selected line breaks are literal.
+                let mut continues = vec![false; last - first + 1];
+                if first != last {
+                    for url in note.urls() {
+                        let (row, cols) = &url.parts[0];
+                        if (*row, cols.start) < (first, range.start.at) {
+                            continue;
+                        }
+                        for (row, _) in url.parts.into_iter().skip(1) {
+                            if row < last || (row == last && range.end.at > 0) {
+                                continues[row - first] = true;
+                            }
+                        }
+                    }
+                }
+                let mut lines = Vec::new();
+                for row in first..=last {
                     let line = &note.lines()[row];
                     let start = if row == first { range.start.at } else { 0 };
                     let end = if row == last {
@@ -424,9 +434,16 @@ impl Editor {
                     } else {
                         line.len()
                     };
-                    line[start..end].to_vec()
-                })
-                .collect(),
+                    if !continues[row - first] {
+                        lines.push(Vec::new());
+                    }
+                    lines
+                        .last_mut()
+                        .unwrap()
+                        .extend_from_slice(&line[start..end]);
+                }
+                lines
+            }
             None => vec![self.text()[range.start.at..range.end.at].to_vec()],
         }
     }
@@ -552,13 +569,7 @@ impl Editor {
 
     /// Complete Insert after query review. Preserve the selection until the
     /// edit succeeds, and leave the original session clipboard untouched.
-    pub fn insert_reviewed(&mut self, text: &str, strip: &[Range<usize>]) -> Outcome {
-        let url = text.trim();
-        if self.note.is_some() && url::is_url(url) && url.chars().count() > super::MAX_LINE_CHARS {
-            if let Ok(bytes) = line_bytes(url, 0) {
-                return self.one_step(|ed| ed.replace_selection(Replacement::LongUrl(bytes)));
-            }
-        }
+    pub fn insert_reviewed(&mut self, strip: &[Range<usize>]) -> Outcome {
         if strip.is_empty() {
             return self.one_step(|ed| ed.replace_selection(Replacement::Clipboard));
         }
@@ -580,6 +591,11 @@ impl Editor {
         self.one_step(|ed| ed.replace_selection(Replacement::Reviewed(&lines)))
     }
 
+    fn note_range(&self) -> Option<Range<(usize, usize)>> {
+        let range = self.argument_selection()?;
+        Some((range.start.note?, range.start.at)..(range.end.note?, range.end.at))
+    }
+
     fn replace_selection(&mut self, replacement: Replacement<'_>) -> Outcome {
         let selection = self.argument_selection();
         if self.read_only {
@@ -595,25 +611,16 @@ impl Editor {
             Replacement::Delete => &empty[..],
             Replacement::Clipboard => &self.text_clipboard,
             Replacement::Reviewed(lines) => *lines,
-            Replacement::LongUrl(line) => std::slice::from_ref(line),
         };
+        let range = self.note_range();
         if let Some(note) = &mut self.note {
-            let range = selection.and_then(|range| {
-                Some((range.start.note?, range.start.at)..(range.end.note?, range.end.at))
-            });
-            let result = match &replacement {
-                Replacement::LongUrl(line) => note.paste_long_url_over(line, range),
-                _ => note.paste_text(pasted, range),
-            };
+            let result = note.paste_text(pasted, range);
             match result {
                 Step::LineFull => return Outcome::NoteLineFull,
                 Step::NoteFull => return Outcome::NoteFull,
                 _ => {}
             }
-            if note.edited() {
-                self.lines[self.cur].note = note.bytes();
-                self.changed = true;
-            }
+            self.sync_open_note(false);
             self.finish_argument();
             if matches!(replacement, Replacement::Delete) {
                 return Outcome::Done;

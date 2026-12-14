@@ -1,0 +1,877 @@
+//! Paste destinations, clipboard conversion and URL query review.
+
+use super::*;
+
+#[derive(PartialEq)]
+pub(super) enum PasteSource {
+    Terminal,
+    // Query ranges to remove from the original clipboard bytes on Insert.
+    Session(Vec<Range<usize>>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Field,
+    AppendLinks,
+    Document,
+}
+
+/// A paste awaiting choices. All ranges refer to the original pasted text.
+pub(super) struct QueryReview {
+    destination: Destination,
+    source: PasteSource,
+    text: String,
+    pub(super) queries: Vec<(Range<usize>, Range<usize>)>,
+    next: usize,
+    strip: Vec<Range<usize>>,
+}
+
+impl QueryReview {
+    pub(super) fn preview(&self, width: usize, query_style: Style) -> Line<'static> {
+        let (url, query) = &self.queries[self.next];
+        let count = format!("{}/{} ", self.next + 1, self.queries.len());
+        let room = width.saturating_sub(count.len());
+        let address = &self.text[url.start..query.start];
+        let address = address.split_once("://").map_or(address, |(_, host)| host);
+        let short = |text: &str, width| {
+            let mut chars = text
+                .chars()
+                .map(|c| if c.is_ascii_graphic() { c } else { '?' });
+            let mut shown: String = chars.by_ref().take(width).collect();
+            if chars.next().is_some() && shown.pop().is_some() {
+                shown.push('…');
+            }
+            shown
+        };
+        // Give a short query's spare columns back to the address. Highlight
+        // the same range that strip removes, leaving any fragment plain.
+        let fragment = &self.text[query.end..url.end];
+        let query = &self.text[query.clone()];
+        let reserved = query.chars().take(room - room * 3 / 5).count();
+        let address = short(address, room - reserved);
+        let remaining = room - address.chars().count();
+        let query = short(query, remaining);
+        let fragment = short(fragment, remaining - query.chars().count());
+        Line::from(vec![
+            Span::raw(count),
+            Span::raw(address),
+            Span::styled(query, query_style),
+            Span::raw(fragment),
+        ])
+    }
+
+    fn finish(mut self) -> (String, usize, PasteSource) {
+        if self.strip.is_empty() {
+            return (self.text, 0, self.source);
+        }
+        let mut kept = String::with_capacity(self.text.len());
+        let mut start = 0;
+        let mut removed = 0;
+        for query in &self.strip {
+            kept.push_str(&self.text[start..query.start]);
+            removed += self.text[query.clone()].chars().count();
+            start = query.end;
+        }
+        kept.push_str(&self.text[start..]);
+        if let PasteSource::Session(ranges) = &mut self.source {
+            *ranges = self.strip;
+        }
+        (kept, removed, self.source)
+    }
+}
+
+/// What a pasted URL is called: a local path is a path.
+pub(super) fn kind(url: &str) -> &'static str {
+    match url.starts_with('/') || url.starts_with("~/") {
+        true => "path",
+        false => "URL",
+    }
+}
+
+impl App {
+    /// Terminal paste, or Ctrl+V in a text prompt. A list or question
+    /// ignores a paste. A link-only paste on a headline goes to its note.
+    pub(super) fn paste(&mut self, text: &str) {
+        self.begin_paste(text, PasteSource::Terminal);
+    }
+
+    pub(super) fn begin_paste(&mut self, text: &str, source: PasteSource) {
+        if self.overlay().is_some()
+            || self.asking.is_some()
+            || self.query_review.is_some()
+            || self.ed.notice().is_some()
+        {
+            return;
+        }
+        let destination = if self.ed.prompt().is_some() {
+            Destination::Field
+        } else if self.ed.note().is_none()
+            && self.ed.current().is_some()
+            && matches!(self.ed.argument_form(), Form::NoArg | Form::BoxArg)
+            && url::only_urls(text)
+        {
+            Destination::AppendLinks
+        } else if source == PasteSource::Terminal && self.ed.argument_active() {
+            Destination::Field
+        } else {
+            Destination::Document
+        };
+        if self.file.read_only_reason().is_some() && destination != Destination::Field {
+            return self.refuse_read_only();
+        }
+        self.message.clear();
+        if destination != Destination::Field {
+            let queries: Vec<_> = url::pasted_queries(text).collect();
+            if !queries.is_empty() {
+                self.query_review = Some(QueryReview {
+                    destination,
+                    source,
+                    text: text.to_owned(),
+                    queries,
+                    next: 0,
+                    strip: Vec::new(),
+                });
+                return;
+            }
+        }
+        self.place_paste(text, 0, source, destination);
+    }
+
+    fn place_paste(
+        &mut self,
+        text: &str,
+        stripped: usize,
+        source: PasteSource,
+        destination: Destination,
+    ) {
+        let converted;
+        let text = if source == PasteSource::Terminal {
+            (converted, self.made_plain) = self.plain(text);
+            converted.as_str()
+        } else {
+            text
+        };
+        self.ed.set_clock(Clock::of((self.now)()));
+        let into_note = destination == Destination::AppendLinks;
+        let went_in = if let (PasteSource::Session(strip), false) = (&source, into_note) {
+            let outcome = self.ed.insert_reviewed(strip);
+            let inserted = matches!(outcome, Outcome::PastedText | Outcome::NoteBeyondSkplus);
+            self.respond(outcome);
+            inserted
+        } else {
+            let pasted = if into_note {
+                self.ed.paste_url(text)
+            } else {
+                self.ed.paste(text)
+            };
+            if let Err(NotPasted::FieldFull(room)) = pasted {
+                self.made_plain = Plain::default();
+                self.asking = Some(Asking::Truncate {
+                    text: text.to_owned(),
+                    room,
+                });
+                return;
+            }
+            let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
+            let single = into_note && is_url(text.trim());
+            self.say_pasted(pasted, single.then(|| text.trim()));
+            if self.ed.date_unfit() {
+                self.refuse(format!("No room for the date. {}", self.message));
+            }
+            inserted
+        };
+        if stripped > 0 && went_in {
+            let removed = if stripped == 1 {
+                "1 character".to_owned()
+            } else {
+                format!("{stripped} characters")
+            };
+            if self.message.is_empty() {
+                self.say(format!("Pasted with {removed} removed from URLs"));
+            } else {
+                self.message += &format!(". Removed {removed} from URLs");
+            }
+        }
+    }
+
+    pub(super) fn query_review_key(&mut self, key: Key) {
+        if key.ctrl || key.alt {
+            return;
+        }
+        let Some(review) = self.query_review.as_mut() else {
+            return;
+        };
+        let multiple = review.queries.len() > 1;
+        let (strip, rest) = match key.base {
+            Base::Char('s' | 'S') => (true, false),
+            Base::Char('k' | 'K') | Base::Enter => (false, false),
+            Base::Char('a' | 'A') if multiple => (true, true),
+            Base::Char('n' | 'N') if multiple => (false, true),
+            Base::Esc => {
+                self.query_review = None;
+                return self.say("Paste canceled");
+            }
+            _ => return,
+        };
+        let end = if rest {
+            review.queries.len()
+        } else {
+            review.next + 1
+        };
+        if strip {
+            review.strip.extend(
+                review.queries[review.next..end]
+                    .iter()
+                    .map(|(_, query)| query.clone()),
+            );
+        }
+        review.next = end;
+        if end == review.queries.len() {
+            let destination = review.destination;
+            let (text, stripped, source) = self
+                .query_review
+                .take()
+                .expect("paste under review")
+                .finish();
+            self.place_paste(&text, stripped, source, destination);
+        }
+    }
+
+    /// A text to paste, with each character that an .OTL file cannot hold in
+    /// its plain form: `"` for a quote of another kind, `EUR` for the euro
+    /// sign, and `?` for one that has no plain form. otled has a few forms
+    /// itself (`own_plain`) and `plainer` knows the others; a character it
+    /// gives no usable form for stays, and the paste is refused for it as
+    /// before. In a web or file address such a character is written as the
+    /// address itself would have it, `%C5%A0` for `Š`, since another
+    /// character there would be another address. SKPlus has no paste at all.
+    pub(super) fn plain(&mut self, text: &str) -> (String, Plain) {
+        // A tab and the ends of lines are the editor's to deal with.
+        let odd = |c: char| {
+            !matches!(c, '\t' | '\r' | '\n') && (own_plain(c).is_some() || cp437_byte(c).is_none())
+        };
+        let addresses = url::addresses(text);
+        let in_address = |at: usize| {
+            addresses
+                .get(addresses.partition_point(|a| a.end <= at))
+                .is_some_and(|a| a.contains(&at))
+        };
+        let mut chars: Vec<char> = text
+            .char_indices()
+            .filter(|&(at, c)| odd(c) && own_plain(c).is_none() && !in_address(at))
+            .map(|(_, c)| c)
+            .collect();
+        chars.sort_unstable();
+        chars.dedup();
+        let forms = match chars.is_empty() {
+            true => Vec::new(),
+            false => (self.plainer)(&chars)
+                .filter(|forms| forms.len() == chars.len())
+                .unwrap_or_default(),
+        };
+        let (mut out, mut plain) = (String::with_capacity(text.len()), Plain::default());
+        for (at, c) in text.char_indices() {
+            if !odd(c)
+                && (!in_address(at)
+                    || otl::outline::cp437_exact(c).is_some_and(|b| b > 32 && b != 127))
+            {
+                out.push(c);
+                continue;
+            }
+            if in_address(at) {
+                let mut bytes = [0; 4];
+                for b in c.encode_utf8(&mut bytes).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+                plain.made += 1;
+                continue;
+            }
+            let asked = || {
+                let form = chars.binary_search(&c).ok().and_then(|at| forms.get(at));
+                form.map(|form| &form[..])
+                    .filter(|form| form.chars().all(|c| cp437_byte(c).is_some()))
+            };
+            match own_plain(c).or_else(asked) {
+                Some(form) => {
+                    out.push_str(form);
+                    match form {
+                        "?" => plain.lost += 1,
+                        form if QUIET.contains(&form) => {}
+                        _ => plain.made += 1,
+                    }
+                }
+                None => out.push(c),
+            }
+        }
+        (out, plain)
+    }
+
+    /// What became of a paste, on the status line, and how many of its
+    /// characters were made plain on the way. `url`: it was a URL sent to the
+    /// note, for reporting its kind and length.
+    pub(super) fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
+        let plain = std::mem::take(&mut self.made_plain);
+        let went_in = !matches!(pasted, Ok(Pasted::Nothing) | Err(_));
+        self.say_what_became(pasted, url);
+        // And what of it is not as it came.
+        let count = |n: usize| match n {
+            1 => "1 character".to_string(),
+            n => format!("{n} characters"),
+        };
+        let changed = match (plain.made, plain.lost) {
+            _ if !went_in => return,
+            (0, 0) => return,
+            (made, 0) => format!("{} made plain", count(made)),
+            (0, lost) => format!("{} became ?", count(lost)),
+            (made, lost) => format!("{} made plain, {lost} became ?", count(made)),
+        };
+        match self.message.is_empty() {
+            true => self.say(changed),
+            false => self.message = format!("{}; {changed}", self.message),
+        }
+    }
+
+    /// Where a paste went when the outline does not show it, or why nothing
+    /// of it was taken.
+    fn say_what_became(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
+        let lines = |n: usize| {
+            if n == 1 {
+                "1 line".to_string()
+            } else {
+                format!("{n} lines")
+            }
+        };
+        let beyond = |beyond: bool| match beyond {
+            true => format!(" (over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut it there)"),
+            false => String::new(),
+        };
+        match pasted {
+            Ok(Pasted::Imported) => self.say("Imported to the session clipboard"),
+            Ok(Pasted::Nothing) => {}
+            Ok(Pasted::AtCursor { beyond_skplus }) => {
+                if beyond_skplus {
+                    self.say(format!(
+                        "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
+                    ));
+                }
+            }
+            Ok(Pasted::InNote {
+                lines: n,
+                headline,
+                too_long,
+                beyond_skplus,
+            }) => {
+                let n = lines(n);
+                let what = match (url, headline, too_long) {
+                    (Some(url), ..) => {
+                        let mut message = format!("Pasted the {} into the note", kind(url));
+                        let count = url.chars().count().div_ceil(MAX_LINE_CHARS);
+                        if count > 1 {
+                            message += &format!(", cut into {count} lines");
+                        }
+                        message
+                    }
+                    (None, true, _) => format!("Pasted: the headline, and {n} into its note"),
+                    (None, false, true) => {
+                        format!("Too long for the headline: pasted {n} into its note")
+                    }
+                    (None, false, false) => format!("Pasted {n} into the note"),
+                };
+                self.say(what + &beyond(beyond_skplus));
+            }
+            Err(NotPasted::NoSuchChar(c)) => {
+                let c = if c.is_control() {
+                    format!("U+{:04X}", u32::from(c))
+                } else {
+                    c.to_string()
+                };
+                self.refuse(format!(
+                    "Not pasted: an .OTL file cannot hold the character {c}"
+                ));
+            }
+            Err(NotPasted::ReadOnly) => self.refuse_read_only(),
+            Err(NotPasted::FieldFull(_)) => self.refuse("Paste too long"),
+            Err(NotPasted::LineFull) => self.refuse(format!(
+                "Not pasted: a word is longer than a note's line, {MAX_LINE_CHARS} characters"
+            )),
+            Err(NotPasted::NoteFull) => {
+                self.refuse(format!("Not pasted: a note holds {MAX_NOTE_BYTES} bytes"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::*;
+    use super::*;
+    use std::fs;
+    #[test]
+    fn full_links_never_absorb_pasted_prose() {
+        for (i, start) in ["", "f9", "ins", "append", "cr"].into_iter().enumerate() {
+            let (mut app, _scratch) = app(&format!("link-tail-{i}"));
+            let full = format!("https://{}", "x".repeat(240));
+            let batch = format!("{full}\ntail");
+            match start {
+                "ins" => {
+                    app.ed.import_clipboard(&batch).unwrap();
+                    keys(&mut app, "f9 ins");
+                }
+                "cr" => {
+                    keys(&mut app, "f9");
+                    app.paste(&format!("{full}\rtail"));
+                }
+                "append" => {
+                    app.paste(&full);
+                    app.paste("tail\nmore");
+                }
+                _ => {
+                    keys(&mut app, start);
+                    app.paste(&batch);
+                }
+            }
+            assert_eq!(app.ed.urls(), [full], "{start}");
+        }
+    }
+
+    #[test]
+    fn a_stored_long_link_survives_copy_cut_and_query_review() {
+        let full = format!("https://{}", "x".repeat(488));
+        for (i, copy) in ["kp+", "kp-"].into_iter().enumerate() {
+            let (mut app, _scratch) = app(&format!("reinsert-link-{i}"));
+            keys(&mut app, "f9");
+            app.paste(&format!("{full}?q=1"));
+            keys(&mut app, "k c-pgup f10 c-pgdn");
+            keys(&mut app, copy);
+            keys(&mut app, "esc down f9 ins");
+            assert!(app.query_review.is_some());
+            keys(&mut app, "s");
+            assert_eq!(app.ed.urls(), [full.as_str()]);
+            keys(&mut app, "c-pgup f10 c-pgdn kp+ esc down f9 ins");
+            assert_eq!(app.ed.urls(), [full.as_str()]);
+        }
+    }
+
+    #[test]
+    fn wrapping_does_not_join_a_link_and_the_next_word() {
+        for width in [248, 496] {
+            let full = format!("https://{}", "x".repeat(width - 8));
+            for (i, keys_before) in ["f9", ""].into_iter().enumerate() {
+                let (mut app, _scratch) = app(&format!("wrapped-link-{width}-{i}"));
+                keys(&mut app, keys_before);
+                app.paste(&format!("{full} tail\nmore"));
+                assert_eq!(app.ed.urls(), [full.as_str()]);
+                assert!(app
+                    .ed
+                    .current()
+                    .unwrap()
+                    .note
+                    .as_ref()
+                    .unwrap()
+                    .windows(4)
+                    .any(|w| w == b"tail"));
+            }
+        }
+    }
+
+    #[test]
+    fn notes_separate_adjacent_links_in_both_paste_paths() {
+        for (i, session) in [true, false].into_iter().enumerate() {
+            let (mut app, _scratch) = app(&format!("separate-links-{i}"));
+            let full = format!("https://{}", "x".repeat(240));
+            let batch = format!("{full}\nhttps://b.example");
+            keys(&mut app, "f9");
+            if session {
+                app.ed.import_clipboard(&batch).unwrap();
+                keys(&mut app, "x home f10 right ins");
+            } else {
+                app.paste(&batch);
+            }
+            assert_eq!(app.ed.urls(), [&full, "https://b.example"]);
+            keys(&mut app, "a-bksp");
+            assert!(app.ed.urls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rejected_or_canceled_insert_keeps_the_find_continuation() {
+        let (mut app, _scratch) = app("continuation");
+        keys(&mut app, "f9 x x esc home f10 x f3 esc");
+        app.ed.import_clipboard("https://a.test/?q=1").unwrap();
+        keys(&mut app, "ins esc f3");
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (1, 2));
+    }
+
+    #[test]
+    fn link_only_pastes_go_straight_to_the_note() {
+        let (mut app, _scratch) = app("url-paste");
+        app.paste("https://a.example/x\n");
+        assert!(app.asking.is_none() && app.query_review.is_none());
+        assert_eq!(app.message, "Pasted the URL into the note");
+        assert_eq!(app.ed.urls(), ["https://a.example/x"]);
+        app.paste("http://b.example");
+        assert_eq!(app.ed.urls(), ["https://a.example/x", "http://b.example"]);
+        let long = format!("https://e.example/{}", "x".repeat(500));
+        app.paste(&long);
+        assert_eq!(
+            app.message,
+            "Pasted the URL into the note, cut into 3 lines"
+        );
+        assert_eq!(app.ed.urls()[2], long);
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        // The next key edits the headline, with no destination question.
+        keys(&mut app, "y");
+        assert_eq!(app.ed.current().unwrap().text, b"yA top");
+        app.paste("see http://f.example");
+        assert_eq!(
+            app.ed.current().unwrap().text,
+            b"ysee http://f.exampleA top"
+        );
+        keys(&mut app, "down f9");
+        app.paste("http://g.example");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), ["http://g.example"]);
+    }
+
+    #[test]
+    fn link_lists_append_as_one_edit_even_on_an_empty_headline() {
+        let (mut app, _scratch) = app("url-list");
+        app.ed = Editor::new();
+        for session in [false, true] {
+            let paste = |app: &mut App, text: &str| {
+                if session {
+                    app.ed.import_clipboard(text).unwrap();
+                    keys(app, "ins");
+                } else {
+                    app.paste(text);
+                }
+            };
+            paste(&mut app, "https://a.example https://b.example\n~/file");
+            assert_eq!(
+                app.ed.urls(),
+                ["https://a.example", "https://b.example", "~/file"]
+            );
+            assert_eq!(app.ed.current().unwrap().text, b"");
+            keys(&mut app, "a-bksp");
+            assert!(app.ed.urls().is_empty());
+            let links = "https://one.example/x?a=1#top\nhttps://two.example/?b=2";
+            paste(&mut app, links);
+            keys(&mut app, "s esc");
+            assert!(app.ed.urls().is_empty());
+            paste(&mut app, links);
+            keys(&mut app, "s k");
+            assert!(app.asking.is_none() && app.query_review.is_none());
+            assert_eq!(
+                app.ed.urls(),
+                ["https://one.example/x#top", "https://two.example/?b=2"]
+            );
+            assert_eq!(app.ed.current().unwrap().text, b"");
+            keys(&mut app, "a-bksp");
+            assert!(app.ed.current().unwrap().note.is_none());
+        }
+    }
+
+    #[test]
+    fn query_preview_colors_only_what_strip_removes() {
+        let (mut app, _scratch) = app("query-preview");
+        app.ed
+            .import_clipboard("https://example.org/clip/1777?view_id=1#top")
+            .unwrap();
+        keys(&mut app, "ins");
+        let prefix = "1/1 example.org/clip/1777";
+        let query = "?view_id=1";
+        let expected = format!("{prefix}{query}#top");
+        for colors in [Some(DARK), Some(LIGHT), None] {
+            app.look = Look::new(colors);
+            let width = expected.len() as u16;
+            let (buffer, _) = cells(&mut app, width, 3);
+            assert_eq!(draw(&mut app, width, 3).rows[1], expected);
+            let amber = app.look.changed.fg.unwrap();
+            let highlighted = where_cells(&buffer, |cell| cell.fg == amber);
+            let start = prefix.len() as u16;
+            assert_eq!(
+                highlighted,
+                (start..start + query.len() as u16)
+                    .map(|x| (x, 1))
+                    .collect::<Vec<_>>()
+            );
+            for at in highlighted {
+                assert!(buffer[at].modifier.contains(Modifier::BOLD));
+            }
+        }
+        let small = draw(&mut app, 20, 3);
+        assert!(small.rows[1].contains("…?view"));
+        keys(&mut app, "s");
+        assert_eq!(app.ed.urls(), ["https://example.org/clip/1777#top"]);
+    }
+
+    #[test]
+    fn a_pasted_url_can_go_in_without_its_query_string() {
+        let (mut app, _scratch) = app("url-query");
+        let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3#details";
+        app.paste(shop);
+        let shown = draw(&mut app, 80, 6);
+        assert!(shown.rows[0].contains("S strip  K/Enter keep"));
+        assert_eq!(
+            shown.rows[1],
+            "1/1 shop.example/item/123?tag=abc-20&ref=sr_1_3#details"
+        );
+        keys(&mut app, "x");
+        assert!(!app.ed.changed());
+        keys(&mut app, "s");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), ["https://shop.example/item/123#details"]);
+        assert!(app.message.contains("Removed 22 characters"));
+
+        app.paste(shop);
+        keys(&mut app, "enter");
+        assert_eq!(app.ed.urls()[1], shop);
+        app.paste("https://a.example/x?");
+        keys(&mut app, "s");
+        assert_eq!(app.ed.urls()[2], "https://a.example/x");
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        assert!(
+            app.message.contains("Removed 1 character")
+                || app.message.contains("1 character removed")
+        );
+
+        let long = format!("https://b.example/{}?utm_source=x", "y".repeat(300));
+        app.paste(&long);
+        let shown = draw(&mut app, 58, 6);
+        assert!(shown.rows[1].contains("b.example/"));
+        assert!(shown.rows[1].contains("?utm_source=x"));
+        keys(&mut app, "s");
+        assert!(app.message.contains("cut into 2 lines"));
+        assert_eq!(app.ed.urls()[3], long.split_once('?').unwrap().0);
+
+        for whole in [
+            "https://c.example/#top?tab=1",
+            "file:///tmp/what?.txt",
+            "~/notes/what?.txt",
+        ] {
+            app.paste(whole);
+            assert!(app.query_review.is_none());
+            assert!(app.asking.is_none());
+            assert_eq!(app.ed.urls().last().unwrap(), whole);
+        }
+        assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
+    }
+
+    #[test]
+    fn pasted_queries_are_reviewed_in_order_and_the_paste_is_one_edit() {
+        let (mut app, _scratch) = app("mixed-queries");
+        keys(&mut app, "f9");
+        let text = "See (https://a.example/x?a=1#top), https://b.example/x?b=2, and https://c.example/x?c=3.";
+        let original = app.ed.to_otl();
+        for (answers, expected) in [
+            ("s n", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
+            ("k a", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
+            ("a", "See (https://a.example/x#top), https://b.example/x, and https://c.example/x."),
+            ("n", text),
+        ] {
+            app.paste(text);
+            let shown = draw(&mut app, 20, 3);
+            assert!(shown.rows[0].contains("S strip  K keep"));
+            assert!(shown.rows[1].contains("A all  N none"));
+            assert!(shown.rows[2].contains("1/3"));
+            assert_eq!(app.ed.to_otl(), original);
+            keys(&mut app, answers);
+            assert!(app.query_review.is_none());
+            let note = app.ed.headlines()[0].note.clone().unwrap();
+            let note = String::from_utf8(note).unwrap();
+            assert_eq!(note.trim_end_matches("\r\n").replace("\r\n", " "), expected);
+            keys(&mut app, "a-bksp");
+            assert_eq!(app.ed.to_otl(), original);
+        }
+        app.paste(text);
+        keys(&mut app, "s");
+        assert!(draw(&mut app, 80, 6).rows[2].contains("2/3 b.example/x"));
+        app.paste("another paste");
+        keys(&mut app, "esc");
+        assert!(app.query_review.is_none());
+        assert_eq!(app.ed.to_otl(), original);
+
+        app.plainer = Box::new(|chars| {
+            assert_eq!(chars, ['“', '”']);
+            Some(vec!["\"".into(), "\"".into()])
+        });
+        app.paste("See “https://a.example/x?a=1#top”.");
+        keys(&mut app, "s");
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"See \"https://a.example/x#top\"."[..])
+        );
+        keys(&mut app, "a-bksp");
+
+        // A paste into a search field leaves the query as part of the search.
+        keys(&mut app, "f10");
+        app.paste("https://a.example/x?a=1");
+        assert!(app.query_review.is_none());
+        assert!(draw(&mut app, 80, 6).rows[0].contains("Arg: https://a.example/x?a=1"));
+    }
+
+    #[test]
+    fn insert_reviews_urls_without_changing_the_session_clipboard() {
+        let (mut app, scratch) = app("insert-url");
+        let url = format!("https://a.example/{}?q=1#top", "x".repeat(300));
+        let original = url.clone();
+        app.clipboard = Box::new(move || Ok(format!("{original}\r\n")));
+        keys(&mut app, "c-v");
+        assert!(app.query_review.is_none() && app.asking.is_none());
+        keys(&mut app, "ins");
+        assert!(app.query_review.is_some() && !app.ed.changed());
+        keys(&mut app, "s");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), [url.replace("?q=1", "")]);
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+        keys(&mut app, "a-bksp c-c");
+        assert_eq!(app.copied.take(), Some(url.clone()));
+        assert!(!app.ed.changed());
+        keys(&mut app, "f9 ins k");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), [url]);
+        keys(&mut app, "a-bksp");
+        assert!(!app.ed.changed());
+        let long = format!("https://b.example/{}", "y".repeat(300));
+        app.ed.import_clipboard(&format!("  {long} ")).unwrap();
+        keys(&mut app, "a b c home right f10 right ins");
+        assert_eq!(app.ed.urls(), [long]);
+        keys(&mut app, "a-bksp");
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn query_review_keeps_original_note_bytes_outside_stripped_queries() {
+        let (mut app, _scratch) = app("insert-note-bytes");
+        // A real note can have tabs that display as spaces. The CP437 é
+        // takes two UTF-8 bytes in the preview but only one in the note.
+        let original = b"\x82\thttps://a.example/?x=1\r\nhttps://b.example/?y=2";
+        keys(&mut app, "f9");
+        app.ed
+            .paste("é https://a.example/?x=1\nhttps://b.example/?y=2")
+            .unwrap();
+        keys(&mut app, "esc");
+        let mut bytes = app.ed.to_otl();
+        let at = bytes.windows(3).position(|w| w == b"\x82 h").unwrap();
+        bytes[at + 1] = b'\t';
+        app.ed = Editor::from_otl(&bytes).unwrap();
+        keys(&mut app, "f9 kp-center");
+        for _ in 0..original.len() - 1 {
+            keys(&mut app, "right");
+        }
+        keys(&mut app, "kp+ esc down f9 ins n");
+        assert_eq!(
+            app.ed.current().unwrap().note.as_deref(),
+            Some(&original[..])
+        );
+        keys(&mut app, "a-bksp ins a");
+        assert_eq!(
+            app.ed.current().unwrap().note.as_deref(),
+            Some(&b"\x82\thttps://a.example/\r\nhttps://b.example/"[..])
+        );
+    }
+
+    #[test]
+    fn terminal_links_respect_arg_forms_and_encode_addresses_exactly() {
+        for (i, (start, review)) in [
+            ("", true),
+            ("f10 right", true),
+            ("f10", false),
+            ("f10 x", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut app, _scratch) = app(&format!("terminal-links-{i}"));
+            keys(&mut app, start);
+            app.paste("https://a.example/—’é?q=1");
+            assert_eq!(app.query_review.is_some(), review);
+            if review {
+                keys(&mut app, "s");
+                assert_eq!(app.ed.urls(), ["https://a.example/%E2%80%94%E2%80%99é"]);
+                assert!(!app.ed.argument_active());
+            } else {
+                assert!(app.ed.argument_field().unwrap().text.ends_with(b"?q=1"));
+            }
+            assert_eq!(app.ed.current().unwrap().text, b"A top");
+        }
+    }
+
+    #[test]
+    fn insert_url_choices_respect_selections_fields_and_cancel() {
+        let (mut app, _scratch) = app("insert-choice");
+        app.ed.import_clipboard("https://a.example").unwrap();
+        keys(&mut app, "kp-center right ins");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        assert_eq!(app.ed.urls(), ["https://a.example"]);
+        assert!(!app.ed.argument_active());
+        keys(&mut app, "a-bksp home");
+        assert!(app.ed.urls().is_empty());
+        let text = "https://b.example/?x=1 and https://c.example/?y=1";
+        app.ed.import_clipboard(text).unwrap();
+        keys(&mut app, "f10 ins");
+        assert_eq!(app.ed.argument_field().unwrap().text, text.as_bytes());
+        assert!(app.query_review.is_none());
+        keys(&mut app, "esc f10 right ins s esc");
+        assert!(app.ed.argument_active());
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+        keys(&mut app, "ins a");
+        assert_eq!(
+            app.ed.current().unwrap().text,
+            b"https://b.example/ and https://c.example/ top"
+        );
+        keys(&mut app, "a-bksp c-c");
+        assert_eq!(app.copied.as_deref(), Some(text));
+        assert_eq!(app.ed.current().unwrap().text, b"A top");
+    }
+    #[test]
+    fn truncating_an_offered_replacement_requires_confirmation() {
+        let (mut app, _scratch) = app("offered-paste");
+        keys(&mut app, "c-q a A enter z enter q c-q a enter");
+        let before = app.ed.prompt().cloned();
+        assert!(matches!(&before,Some(Prompt::Replace{with:Some(f),..}) if f.offered()));
+        app.paste(&format!("{} ", "b".repeat(254)));
+        let screen = draw(&mut app, 20, 3);
+        assert!(screen.rows[0].contains("T truncate"));
+        assert!(screen.rows[2].contains("254 fit"));
+        keys(&mut app, "enter");
+        assert_eq!(app.ed.prompt(), before.as_ref());
+        app.paste(&"b".repeat(255));
+        keys(&mut app, "t");
+        assert!(
+            matches!(app.ed.prompt(),Some(Prompt::Replace{with:Some(f),..}) if f.text==vec![b'b';254])
+        );
+        app.paste("x");
+        assert!(matches!(app.asking, Some(Asking::Truncate { room: 0, .. })));
+    }
+    #[test]
+    fn paste_shortening_requires_an_explicit_t() {
+        let (mut app, _scratch) = app("truncate-field");
+        for prompt in ["c-q a", "c-k w"] {
+            keys(&mut app, prompt);
+            keys(&mut app, "a");
+            let before = app.ed.prompt().cloned();
+            for cancel in ["enter", "esc"] {
+                app.paste(&"b".repeat(254));
+                assert!(matches!(
+                    app.asking,
+                    Some(Asking::Truncate { room: 253, .. })
+                ));
+                keys(&mut app, cancel);
+                assert_eq!(app.ed.prompt(), before.as_ref());
+            }
+            app.paste(&"b".repeat(254));
+            keys(&mut app, "t");
+            let field = match app.ed.prompt().unwrap() {
+                Prompt::Write { name, .. } => name,
+                Prompt::Replace { text, .. } => text,
+                _ => unreachable!(),
+            };
+            assert_eq!(field.text.len(), 254);
+            assert_eq!(field.text[0], b'a');
+            keys(&mut app, "esc");
+        }
+    }
+}

@@ -15,8 +15,8 @@ regex-lite = "0.1"
 # For the local time in an old version's name, which it asks the C library
 # for, so that no code here is unsafe. Cargo.lock had it already, for ratatui.
 time = { version = "0.3", default-features = false, features = ["local-offset"] }
-# For the timed terminal wait and publishing a new file without replacing one; crossterm brings it in anyway.
-rustix = { version = "1", features = ["event", "fs"] }
+# For regular-file checks and atomic file operations. Crossterm also uses it.
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

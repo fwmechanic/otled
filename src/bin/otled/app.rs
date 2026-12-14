@@ -31,6 +31,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
+mod display;
+mod paste;
+use paste::{kind, PasteSource, QueryReview};
+
 /// Resume the original command after a confirmed overwrite.
 #[derive(Debug, PartialEq)]
 enum AfterSave {
@@ -39,11 +43,35 @@ enum AfterSave {
     Switch(PathBuf),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Overlay {
+    Help,
+    Choices(usize),
+    Filters(usize),
+    Options(usize),
+    Lost(usize),
+}
+
+fn usable(width: u16, height: u16) -> bool {
+    width >= 20 && height >= 3
+}
+
 /// A question on the status line.
-#[derive(Debug, PartialEq)]
 enum Asking {
+    Export {
+        name: String,
+        shown: String,
+        file: Box<OutlineFile>,
+    },
+    Truncate {
+        text: String,
+        room: usize,
+    },
     /// Tell reads a key or a two-key sequence. Other questions take Y or N.
-    Tell { first: Option<Key>, prompt: String },
+    Tell {
+        first: Option<Key>,
+        prompt: String,
+    },
     /// `c-k q` with changes not saved.
     Abandon,
     /// The file is no longer what otled read or wrote.
@@ -78,84 +106,6 @@ impl Listed {
             let time = if by_name { None } else { *modified };
             (Reverse(time), name.to_ascii_lowercase(), name.to_owned())
         });
-    }
-}
-
-#[derive(PartialEq)]
-enum PasteSource {
-    Terminal,
-    // Query ranges to remove from the original clipboard bytes on Insert.
-    Session(Vec<Range<usize>>),
-}
-
-/// A paste awaiting choices. All ranges refer to the original pasted text.
-struct QueryReview {
-    source: PasteSource,
-    text: String,
-    queries: Vec<(Range<usize>, Range<usize>)>,
-    next: usize,
-    strip: Vec<Range<usize>>,
-}
-
-impl QueryReview {
-    fn preview(&self, width: usize, query_style: Style) -> Line<'static> {
-        let (url, query) = &self.queries[self.next];
-        let count = format!("{}/{} ", self.next + 1, self.queries.len());
-        let room = width.saturating_sub(count.len());
-        let address = &self.text[url.start..query.start];
-        let address = address.split_once("://").map_or(address, |(_, host)| host);
-        let short = |text: &str, width| {
-            let mut chars = text
-                .chars()
-                .map(|c| if c.is_ascii_graphic() { c } else { '?' });
-            let mut shown: String = chars.by_ref().take(width).collect();
-            if chars.next().is_some() && shown.pop().is_some() {
-                shown.push('…');
-            }
-            shown
-        };
-        // Give a short query's spare columns back to the address. Highlight
-        // the same range that strip removes, leaving any fragment plain.
-        let fragment = &self.text[query.end..url.end];
-        let query = &self.text[query.clone()];
-        let reserved = query.chars().take(room - room * 3 / 5).count();
-        let address = short(address, room - reserved);
-        let remaining = room - address.chars().count();
-        let query = short(query, remaining);
-        let fragment = short(fragment, remaining - query.chars().count());
-        Line::from(vec![
-            Span::raw(count),
-            Span::raw(address),
-            Span::styled(query, query_style),
-            Span::raw(fragment),
-        ])
-    }
-
-    fn finish(mut self) -> (String, usize, PasteSource) {
-        if self.strip.is_empty() {
-            return (self.text, 0, self.source);
-        }
-        let mut kept = String::with_capacity(self.text.len());
-        let mut start = 0;
-        let mut removed = 0;
-        for query in &self.strip {
-            kept.push_str(&self.text[start..query.start]);
-            removed += self.text[query.clone()].chars().count();
-            start = query.end;
-        }
-        kept.push_str(&self.text[start..]);
-        if let PasteSource::Session(ranges) = &mut self.source {
-            *ranges = self.strip;
-        }
-        (kept, removed, self.source)
-    }
-}
-
-/// What a pasted URL is called: a local path is a path.
-fn kind(url: &str) -> &'static str {
-    match url.starts_with('/') || url.starts_with("~/") {
-        true => "path",
-        false => "URL",
     }
 }
 
@@ -194,7 +144,9 @@ fn find_message(direction: Direction, text: &str, regex: bool, found: bool) -> S
 
 /// What the saves took away, listed in the outline's place (`a-h`).
 struct LostList {
+    warning: String,
     rows: Vec<Lost>,
+    widths: LostWidths,
     chosen: usize,
     /// For each row: the outline has a headline with its text again (and, for
     /// a note that lost lines, with that note).
@@ -226,17 +178,25 @@ impl LostList {
 /// was (`20261205_1402`, the date and the time to the minute), the headline's
 /// text, what went with it, and what it was under. The text has the room that
 /// the rest leaves, and at least 10 columns.
-fn lost_rows(rows: &[Lost], width: usize) -> Vec<String> {
-    let text = |text: &[u8]| -> String { text.iter().map(|&b| screen_char(b)).collect() };
-    let when = |row: &Lost| -> String {
+struct LostWidths {
+    when_width: usize,
+    with_width: usize,
+    under_width: usize,
+    text: usize,
+}
+impl LostWidths {
+    fn text(text: &[u8]) -> String {
+        text.iter().map(|&b| screen_char(b)).collect()
+    }
+    fn when(row: &Lost) -> String {
         // Of a kept version's name, the seconds are left out.
         let stamped = row.when.len() >= 15 && row.when.as_bytes()[8] == b'_';
         row.when
             .chars()
             .take(if stamped { 13 } else { 20 })
             .collect()
-    };
-    let with = |row: &Lost| -> String {
+    }
+    fn with(row: &Lost) -> String {
         let notes = match row.notes() {
             1 => "1 note".to_string(),
             notes => format!("{notes} notes"),
@@ -248,31 +208,48 @@ fn lost_rows(rows: &[Lost], width: usize) -> Vec<String> {
             (false, below, 0) => format!("and {below} below"),
             (false, below, _) => format!("and {below} below, {notes}"),
         }
-    };
-    let under = |row: &Lost| match &row.under {
-        Some(parent) => format!("under: {}", text(parent)),
-        None => "top level".to_string(),
-    };
-    let widest = |of: &dyn Fn(&Lost) -> usize| rows.iter().map(of).max().unwrap_or(0);
-    let len = |s: String| s.chars().count();
-    let when_width = widest(&|row| len(when(row)));
-    let with_width = widest(&|row| len(with(row)));
-    let under_width = widest(&|row| len(under(row))).min(24);
-    let rest = 2 + when_width + 3 + 3 + with_width + 3 + under_width;
-    let text_width = widest(&|row| row.lines[0].text.len())
-        .min(width.saturating_sub(rest))
-        .max(10);
-    let row = |row: &Lost| {
-        let said: String = text(&row.lines[0].text).chars().take(text_width).collect();
+    }
+    fn under(row: &Lost) -> String {
+        match &row.under {
+            Some(parent) => format!("under: {}", Self::text(parent)),
+            None => "top level".to_string(),
+        }
+    }
+    fn measure(rows: &[Lost]) -> Self {
+        let widest = |of: &dyn Fn(&Lost) -> usize| rows.iter().map(of).max().unwrap_or(0);
+        let len = |s: String| s.chars().count();
+        let when_width = widest(&|row| len(Self::when(row)));
+        let with_width = widest(&|row| len(Self::with(row)));
+        let under_width = widest(&|row| len(Self::under(row))).min(24);
+        Self {
+            when_width,
+            with_width,
+            under_width,
+            text: widest(&|row| row.lines[0].text.len()),
+        }
+    }
+    fn row(&self, row: &Lost, width: usize) -> String {
+        let Self {
+            when_width,
+            with_width,
+            under_width,
+            ..
+        } = *self;
+        let rest = 2 + when_width + 3 + 3 + with_width + 3 + under_width;
+        let text_width = self.text.min(width.saturating_sub(rest)).max(10);
+
+        let said: String = Self::text(&row.lines[0].text)
+            .chars()
+            .take(text_width)
+            .collect();
         let line = format!(
             "  {:when_width$}   {said:text_width$}   {:with_width$}   {}",
-            when(row),
-            with(row),
-            under(row)
+            Self::when(row),
+            Self::with(row),
+            Self::under(row)
         );
         line.trim_end().to_string()
-    };
-    rows.iter().map(row).collect()
+    }
 }
 
 /// A headline's text for the status line: its start, if it is long.
@@ -435,8 +412,7 @@ fn open_keylog(path: &Path) -> io::Result<std::fs::File> {
 /// sent, as crossterm gives it; the key that otled took it for, or `-` for
 /// what is none (a modifier alone, a release); and what the editor has after
 /// it: the cursor's headline with a `|` at the cursor, the word behind an `@`
-/// that the cursor is at, and what the status line says. Of a paste the log
-/// has the length only.
+/// that the cursor is at, and what the status line says. A paste event gives its length. The resulting headline or message can include pasted text.
 fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: SystemTime) -> String {
     let at = local(time);
     let millis = time
@@ -451,7 +427,7 @@ fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: Syst
         other => format!("{other:?}"),
     };
     let key = key.map_or("-".to_string(), |key| key.to_string());
-    let shown = |text: &[u8]| String::from_utf8_lossy(text).into_owned();
+    let shown = |text: &[u8]| text.iter().map(|&b| screen_char(b)).collect::<String>();
     let has = match ed.typing() {
         Some(typing) => {
             // Beyond the text's end the cursor is behind spaces that are in
@@ -914,7 +890,8 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
     app.ed.set_indent(indent);
 
     let session = Session::start(true)?;
-    app.look = Look::new(session.colors());
+    let (colors, early) = session.colors();
+    app.look = Look::new(colors);
     if crossterm::style::Colored::ansi_color_disabled() {
         app.look.query = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     }
@@ -939,7 +916,7 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
         }
     }
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .and_then(|mut terminal| app.run(&mut terminal))
+        .and_then(|mut terminal| app.run(&mut terminal, early))
         .map_err(|e| format!("the terminal failed: {e}"));
     drop(session);
     result
@@ -1005,14 +982,62 @@ impl App {
         self.refused = true;
     }
 
-    fn run(&mut self, terminal: &mut Terminal<impl Backend<Error = io::Error>>) -> io::Result<()> {
+    fn overlay(&self) -> Option<Overlay> {
+        if self.help.is_some() {
+            return Some(Overlay::Help);
+        }
+        if let Some((_, at)) = &self.choices {
+            return Some(Overlay::Choices(*at));
+        }
+        if let Some(at) = self.filters {
+            return Some(Overlay::Filters(at));
+        }
+        if let Some(Prompt::Options { row }) = self.ed.prompt() {
+            return Some(Overlay::Options(*row));
+        }
+        self.lost.as_ref().map(|l| Overlay::Lost(l.chosen))
+    }
+
+    fn run(
+        &mut self,
+        terminal: &mut Terminal<impl Backend<Error = io::Error>>,
+        early: Vec<Event>,
+    ) -> io::Result<()> {
+        let mut early = early.into_iter();
         while !self.leaving {
-            terminal.draw(|frame| self.draw(frame))?;
-            let event = event::read()?;
+            let drawn = terminal.draw(|frame| self.draw(frame))?.area;
+            let event = match early.next() {
+                Some(event) => event,
+                None => loop {
+                    // Some PTYs report a changed size without delivering a
+                    // resize event. Redraw before the next keystroke so it
+                    // isn't spent dismissing a stale resize prompt.
+                    let paused = !usable(drawn.width, drawn.height)
+                        || self.export_clipped(drawn.width, drawn.height);
+                    let wait = Duration::from_millis(if paused { 50 } else { 500 });
+                    if event::poll(wait)? {
+                        break event::read()?;
+                    }
+                    let size = terminal.size()?;
+                    if (size.width, size.height) != (drawn.width, drawn.height) {
+                        break Event::Resize(size.width, size.height);
+                    }
+                },
+            };
+            let size = terminal.size()?;
+            if !usable(drawn.width, drawn.height) || !usable(size.width, size.height) {
+                continue;
+            }
             let key = match &event {
                 Event::Key(ev) => term::key_of(ev),
                 _ => None,
             };
+            if (self.export_clipped(drawn.width, drawn.height)
+                || self.export_clipped(size.width, size.height))
+                && !matches!(key.map(|k| k.base), Some(Base::Esc | Base::Char('n' | 'N')))
+            {
+                continue;
+            }
             match &event {
                 Event::Key(_) => {
                     if let Some(key) = key {
@@ -1034,296 +1059,19 @@ impl App {
         Ok(())
     }
 
-    /// Terminal paste, or Ctrl+V in a text prompt. A list or question
-    /// ignores a paste. A link-only paste on a headline goes to its note.
-    fn paste(&mut self, text: &str) {
-        self.begin_paste(text, PasteSource::Terminal);
-    }
-
-    fn begin_paste(&mut self, text: &str, source: PasteSource) {
-        let list = self.help.is_some()
-            || self.choices.is_some()
-            || self.lost.is_some()
-            || self.filters.is_some();
-        if list
-            || self.asking.is_some()
-            || self.query_review.is_some()
-            || self.ed.notice().is_some()
-        {
-            return;
-        }
-        let entering_text = self.ed.prompt().is_some()
-            || (source == PasteSource::Terminal && self.ed.argument_active());
-        if self.file.read_only_reason().is_some() && !entering_text {
-            return self.refuse_read_only();
-        }
-        self.message.clear();
-        if !entering_text {
-            let queries: Vec<_> = url::pasted_queries(text).collect();
-            if !queries.is_empty() {
-                self.query_review = Some(QueryReview {
-                    source,
-                    text: text.to_owned(),
-                    queries,
-                    next: 0,
-                    strip: Vec::new(),
-                });
-                return;
-            }
-        }
-        self.place_paste(text, 0, source);
-    }
-
-    fn place_paste(&mut self, text: &str, stripped: usize, source: PasteSource) {
-        let converted;
-        let text = if source == PasteSource::Terminal {
-            (converted, self.made_plain) = self.plain(text);
-            converted.as_str()
-        } else {
-            text
-        };
-        self.ed.set_clock(Clock::of((self.now)()));
-        let into_note = self.ed.note().is_none()
-            && self.ed.current().is_some()
-            && self.ed.prompt().is_none()
-            && (source != PasteSource::Terminal || !self.ed.argument_active())
-            && url::only_urls(text);
-        let went_in = if let (PasteSource::Session(strip), false) = (&source, into_note) {
-            let outcome = self.ed.insert_reviewed(text, strip);
-            let inserted = matches!(outcome, Outcome::PastedText | Outcome::NoteBeyondSkplus);
-            self.respond(outcome);
-            inserted
-        } else {
-            let pasted = if into_note {
-                self.ed.paste_url(text)
-            } else {
-                self.ed.paste(text)
-            };
-            let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
-            let single = into_note && is_url(text.trim());
-            self.say_pasted(pasted, single.then(|| text.trim()));
-            inserted
-        };
-        if stripped > 0 && went_in {
-            let removed = if stripped == 1 {
-                "1 character".to_owned()
-            } else {
-                format!("{stripped} characters")
-            };
-            if self.message.is_empty() {
-                self.say(format!("Pasted with {removed} removed from URLs"));
-            } else {
-                self.message += &format!(". Removed {removed} from URLs");
-            }
-        }
-    }
-
-    fn query_review_key(&mut self, key: Key) {
-        if key.ctrl || key.alt {
-            return;
-        }
-        let Some(review) = self.query_review.as_mut() else {
-            return;
-        };
-        let multiple = review.queries.len() > 1;
-        let (strip, rest) = match key.base {
-            Base::Char('s' | 'S') => (true, false),
-            Base::Char('k' | 'K') | Base::Enter => (false, false),
-            Base::Char('a' | 'A') if multiple => (true, true),
-            Base::Char('n' | 'N') if multiple => (false, true),
-            Base::Esc => {
-                self.query_review = None;
-                return self.say("Paste canceled");
-            }
-            _ => return,
-        };
-        let end = if rest {
-            review.queries.len()
-        } else {
-            review.next + 1
-        };
-        if strip {
-            review.strip.extend(
-                review.queries[review.next..end]
-                    .iter()
-                    .map(|(_, query)| query.clone()),
-            );
-        }
-        review.next = end;
-        if end == review.queries.len() {
-            let (text, stripped, source) = self
-                .query_review
-                .take()
-                .expect("paste under review")
-                .finish();
-            self.place_paste(&text, stripped, source);
-        }
-    }
-
-    /// A text to paste, with each character that an .OTL file cannot hold in
-    /// its plain form: `"` for a quote of another kind, `EUR` for the euro
-    /// sign, and `?` for one that has no plain form. otled has a few forms
-    /// itself (`own_plain`) and `plainer` knows the others; a character it
-    /// gives no usable form for stays, and the paste is refused for it as
-    /// before. In a web or file address such a character is written as the
-    /// address itself would have it, `%C5%A0` for `Š`, since another
-    /// character there would be another address. SKPlus has no paste at all.
-    fn plain(&mut self, text: &str) -> (String, Plain) {
-        // A tab and the ends of lines are the editor's to deal with.
-        let odd = |c: char| {
-            !matches!(c, '\t' | '\r' | '\n') && (own_plain(c).is_some() || cp437_byte(c).is_none())
-        };
-        let addresses = url::addresses(text);
-        let in_address = |at: usize| addresses.iter().any(|address| address.contains(&at));
-        let mut chars: Vec<char> = text
-            .char_indices()
-            .filter(|&(at, c)| odd(c) && own_plain(c).is_none() && !in_address(at))
-            .map(|(_, c)| c)
-            .collect();
-        chars.sort_unstable();
-        chars.dedup();
-        let forms = match chars.is_empty() {
-            true => Vec::new(),
-            false => (self.plainer)(&chars)
-                .filter(|forms| forms.len() == chars.len())
-                .unwrap_or_default(),
-        };
-        let (mut out, mut plain) = (String::with_capacity(text.len()), Plain::default());
-        for (at, c) in text.char_indices() {
-            if !odd(c) {
-                out.push(c);
-                continue;
-            }
-            if in_address(at) {
-                let mut bytes = [0; 4];
-                for b in c.encode_utf8(&mut bytes).bytes() {
-                    out.push_str(&format!("%{b:02X}"));
-                }
-                plain.made += 1;
-                continue;
-            }
-            let asked = || {
-                let form = chars.binary_search(&c).ok().and_then(|at| forms.get(at));
-                form.map(|form| &form[..])
-                    .filter(|form| form.chars().all(|c| cp437_byte(c).is_some()))
-            };
-            match own_plain(c).or_else(asked) {
-                Some(form) => {
-                    out.push_str(form);
-                    match form {
-                        "?" => plain.lost += 1,
-                        form if QUIET.contains(&form) => {}
-                        _ => plain.made += 1,
-                    }
-                }
-                None => out.push(c),
-            }
-        }
-        (out, plain)
-    }
-
     /// What the status line asks while `asking` is open.
     fn question(&self, asking: &Asking) -> String {
         match asking {
+            Asking::Export { shown, .. } => format!("{shown} exists. Overwrite? (Y/N)"),
+            Asking::Truncate { room, .. } => {
+                format!("Paste too long. {room} fit. T truncate, Esc cancel")
+            }
             Asking::Tell { prompt, .. } => prompt.clone(),
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
             Asking::MakeHeadline => {
                 let word = self.wiki_word.as_deref().unwrap_or_default();
                 format!("No headline begins with {word}. Make one? (Y/N)")
-            }
-        }
-    }
-
-    /// What became of a paste, on the status line, and how many of its
-    /// characters were made plain on the way. `url`: it was a URL sent to the
-    /// note, for reporting its kind and length.
-    fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
-        let plain = std::mem::take(&mut self.made_plain);
-        let went_in = !matches!(pasted, Ok(Pasted::Nothing) | Err(_));
-        self.say_what_became(pasted, url);
-        // And what of it is not as it came.
-        let count = |n: usize| match n {
-            1 => "1 character".to_string(),
-            n => format!("{n} characters"),
-        };
-        let changed = match (plain.made, plain.lost) {
-            _ if !went_in => return,
-            (0, 0) => return,
-            (made, 0) => format!("{} made plain", count(made)),
-            (0, lost) => format!("{} became ?", count(lost)),
-            (made, lost) => format!("{} made plain, {lost} became ?", count(made)),
-        };
-        match self.message.is_empty() {
-            true => self.say(changed),
-            false => self.message = format!("{}; {changed}", self.message),
-        }
-    }
-
-    /// Where a paste went when the outline does not show it, or why nothing
-    /// of it was taken.
-    fn say_what_became(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
-        let lines = |n: usize| {
-            if n == 1 {
-                "1 line".to_string()
-            } else {
-                format!("{n} lines")
-            }
-        };
-        let beyond = |beyond: bool| match beyond {
-            true => format!(" (over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut it there)"),
-            false => String::new(),
-        };
-        match pasted {
-            Ok(Pasted::Imported) => self.say("Imported to the session clipboard"),
-            Ok(Pasted::Nothing) => {}
-            Ok(Pasted::AtCursor { beyond_skplus }) => {
-                if beyond_skplus {
-                    self.say(format!(
-                        "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
-                    ));
-                }
-            }
-            Ok(Pasted::InNote {
-                lines: n,
-                headline,
-                too_long,
-                beyond_skplus,
-            }) => {
-                let n = lines(n);
-                let what = match (url, headline, too_long) {
-                    (Some(url), ..) => {
-                        let mut message = format!("Pasted the {} into the note", kind(url));
-                        let count = url.chars().count().div_ceil(MAX_LINE_CHARS);
-                        if count > 1 {
-                            message += &format!(", cut into {count} lines");
-                        }
-                        message
-                    }
-                    (None, true, _) => format!("Pasted: the headline, and {n} into its note"),
-                    (None, false, true) => {
-                        format!("Too long for the headline: pasted {n} into its note")
-                    }
-                    (None, false, false) => format!("Pasted {n} into the note"),
-                };
-                self.say(what + &beyond(beyond_skplus));
-            }
-            Err(NotPasted::NoSuchChar(c)) => {
-                let c = if c.is_control() {
-                    format!("U+{:04X}", u32::from(c))
-                } else {
-                    c.to_string()
-                };
-                self.refuse(format!(
-                    "Not pasted: an .OTL file cannot hold the character {c}"
-                ));
-            }
-            Err(NotPasted::ReadOnly) => self.refuse_read_only(),
-            Err(NotPasted::LineFull) => self.refuse(format!(
-                "Not pasted: a word is longer than a note's line, {MAX_LINE_CHARS} characters"
-            )),
-            Err(NotPasted::NoteFull) => {
-                self.refuse(format!("Not pasted: a note holds {MAX_NOTE_BYTES} bytes"))
             }
         }
     }
@@ -1446,6 +1194,22 @@ impl App {
             if key.ctrl || key.alt {
                 return;
             }
+            if key.ctrl || key.alt {
+                return;
+            }
+            if matches!(self.asking, Some(Asking::Truncate { .. })) {
+                match key.base {
+                    Base::Char('t' | 'T') => {
+                        if let Some(Asking::Truncate { text, .. }) = self.asking.take() {
+                            let inserted = self.ed.paste_field(&text, true);
+                            self.say_pasted(inserted, None);
+                        }
+                    }
+                    Base::Enter | Base::Esc => self.asking = None,
+                    _ => {}
+                }
+                return;
+            }
             let yes = match key.base {
                 Base::Char('y' | 'Y') => true,
                 Base::Char('n' | 'N') | Base::Esc => false,
@@ -1453,7 +1217,9 @@ impl App {
             };
             let asking = self.asking.take().expect("a question is open");
             match (asking, yes) {
-                (Asking::Tell { .. }, _) => unreachable!("handled above"),
+                (Asking::Tell { .. } | Asking::Truncate { .. }, _) => unreachable!("handled above"),
+                (Asking::Export { name, file, .. }, true) => self.export_part(&name, Some(*file)),
+                (Asking::Export { name, .. }, false) => self.ed.ask_write(&name),
                 (Asking::Abandon, true) => self.leaving = true,
                 (Asking::Overwrite(after), true) => self.save(after, true),
                 (Asking::MakeHeadline, true) => {
@@ -1490,8 +1256,7 @@ impl App {
                     .map_or(key.clone(), |c| format!("Ctrl+{c}"));
                 self.say(format!("{label} saves changes and exits"));
             }
-            Outcome::Leave if self.ed.changed() => self.save(AfterSave::Leave, false),
-            Outcome::Leave => self.leaving = true,
+            Outcome::Leave => self.save(AfterSave::Leave, false),
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
             Outcome::Help => self.help = Some(0),
@@ -1619,59 +1384,90 @@ impl App {
         }
     }
 
-    /// `c-k w`, once it has the name: the block, or else all that is in
-    /// sight, goes to a new .OTL file of that name, beside the outline's
-    /// file unless the name says where. The outline stays as it is. A file
-    /// that is there already is not written over: the status line says so,
-    /// and the name is asked for again, as it is when the file cannot be
-    /// written for another reason. SKPlus's *Block Write to File* writes a
-    /// text file, and asks whether to write over one that is there.
     fn write_part(&mut self, name: &str) {
+        self.export_part(name, None);
+    }
+
+    fn export_part(&mut self, name: &str, confirmed: Option<OutlineFile>) {
         let path = self.file.beside(name, &self.home);
-        // A file beside the outline's is named as the outline's is: without
-        // its folder.
         let shown = match path.strip_prefix(self.file.folder()) {
-            Ok(beside) => beside.to_string_lossy().to_string(),
+            Ok(beside) => beside.to_string_lossy().into_owned(),
             Err(_) => shown_name(&path.to_string_lossy(), &self.home),
         };
         let (otl, headlines) = self.ed.portion_otl();
-        match self.file.write_new(&path, &otl) {
-            Ok(()) => {
-                let count = match headlines {
-                    1 => "1 headline".to_string(),
-                    n => format!("{n} headlines"),
-                };
-                self.say(format!("Wrote {count} to {shown}"));
-            }
-            Err(e) => {
-                self.ed.ask_write(name);
-                match e.kind() {
-                    io::ErrorKind::AlreadyExists => {
-                        self.refuse(format!("{shown} is there already: give another name"))
-                    }
-                    _ => self.refuse(format!("Not written: {shown}: {e}")),
+        let result = match confirmed {
+            Some(mut file) => self.file.overwrite_export(&path, &mut file, &otl),
+            None => match self.file.write_new(&path, &otl) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Save::Changed),
+                other => other.map(|()| Save::Saved),
+            },
+        };
+        let error = match result {
+            Ok(Save::Changed) => match self.file.export_target(&path) {
+                Ok(file) => {
+                    self.asking = Some(Asking::Export {
+                        name: name.into(),
+                        shown,
+                        file: Box::new(file),
+                    });
+                    return;
                 }
+                Err(e) => e,
+            },
+            Ok(Save::SavedWithConcurrentVersion(kept)) => {
+                return self.say(format!(
+                    "Wrote {shown}. Concurrent edit kept at {}",
+                    kept.display()
+                ))
             }
-        }
+            Ok(Save::Saved) => {
+                let count = if headlines == 1 {
+                    "1 headline".into()
+                } else {
+                    format!("{headlines} headlines")
+                };
+                return self.say(format!("Wrote {count} to {shown}"));
+            }
+            Err(e) => e,
+        };
+        self.ed.ask_write(name);
+        self.refuse(format!("Not written: {shown}: {error}"));
     }
 
-    /// `a-h`: list what the saves took away, the newest save first: each
-    /// headline that is in one version of the file and not in the next, with
-    /// those below it, and each note that lost lines. The versions are the
-    /// ones the saves kept, and the file as it is on disk.
     fn list_lost(&mut self) {
         let versions = match self.file.versions() {
             Ok(versions) => versions,
             Err(e) => return self.refuse(format!("The kept versions cannot be read: {e}")),
         };
-        let read = |(name, bytes): (String, Vec<u8>)| {
-            let ed = Editor::from_otl(&bytes).ok()?;
-            Some((name, ed.headlines().to_vec()))
-        };
-        let versions: Vec<_> = versions.into_iter().filter_map(read).collect();
-        let rows = lost::all(&versions);
+        let mut saves = Vec::new();
+        let mut skipped = 0;
+        for (version, pair) in otl::versions::adjacent(&versions.entries) {
+            match pair {
+                Err(_) => skipped += 1,
+                Ok(pair) => {
+                    if let Some(old) = pair.older {
+                        saves.push(lost::taken_away(
+                            &old.lines,
+                            &pair.newer.lines,
+                            &version.name,
+                        ));
+                    }
+                }
+            }
+        }
+        let rows: Vec<_> = saves.into_iter().rev().flatten().collect();
+        let mut warning = String::new();
+        if skipped > 0 {
+            warning = format!("{skipped} unreadable of {}. ", versions.entries.len());
+        }
+        if !versions.current && !versions.entries.is_empty() {
+            warning.push_str("Current file missing. ");
+        }
         if rows.is_empty() {
-            return self.refuse(match versions.len() {
+            if !warning.is_empty() {
+                return self.refuse(format!("{warning}No losses to show"));
+            }
+            return self.refuse(match versions.entries.len() {
                 0 | 1 => "No version of this file is kept yet: a save keeps one",
                 _ => "The saves have taken nothing away",
             });
@@ -1688,6 +1484,8 @@ impl App {
             }
         };
         self.lost = Some(LostList {
+            widths: LostWidths::measure(&rows),
+            warning,
             again: rows.iter().map(again).collect(),
             rows,
             chosen: 0,
@@ -1939,7 +1737,7 @@ impl App {
 
     fn open_target(&mut self, url: &str, handed: &str) {
         match (self.opener)(handed) {
-            Ok(()) => self.say(format!("Opened {url}")),
+            Ok(()) => self.say(format!("Sent to opener {url}")),
             Err(e) => self.refuse(format!("Not opened: xdg-open: {e}")),
         }
     }
@@ -1965,10 +1763,6 @@ impl App {
                 Ok(next) => {
                     self.ed.set_clock(Clock::of((self.now)()));
                     self.ed.prepare_switch();
-                    if self.ed.date_unfit() {
-                        return self
-                            .refuse("No room for the date: a headline holds 254 characters");
-                    }
                     Some(next)
                 }
                 Err(e) => {
@@ -1981,9 +1775,12 @@ impl App {
             None
         };
 
+        if self.ed.date_unfit() {
+            return self.refuse("No room for the date: a headline holds 254 characters");
+        }
         // Like Ctrl+4, switching writes only an edited outline. Explicit saves
         // also write cursor and fold changes, even with no changed dot.
-        if next.is_none() || self.ed.changed() {
+        if matches!(after, AfterSave::Stay) || self.ed.changed() {
             if self.file.read_only_reason().is_some() {
                 return self.refuse_read_only();
             }
@@ -2037,603 +1834,6 @@ impl App {
             }
         }
     }
-
-    /// SKPlus's arrangement without its frame and key legend: one line at the top
-    /// with all that otled has to say, and the outline below it. While a note's
-    /// window is open the note is there in the outline's place.
-    fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        let (width, height) = (usize::from(area.width), usize::from(area.height));
-        if height < 3 || width < 20 {
-            return; // too small to show an outline in
-        }
-        if let Some(review) = &self.query_review {
-            let actions = if width >= 36 {
-                "S strip  K/Enter keep  Esc cancel"
-            } else {
-                "S strip  K keep"
-            };
-            let mut lines = vec![Line::styled(actions, self.look.title)];
-            if review.queries.len() > 1 {
-                let bulk = if width >= 29 {
-                    "A strip rest  N keep rest"
-                } else {
-                    "A all  N none"
-                };
-                lines.push(Line::styled(bulk, self.look.title));
-            }
-            lines.push(review.preview(width, self.look.query));
-            frame.render_widget(Paragraph::new(lines), area);
-            return;
-        }
-        self.ed.set_size(height - 1, width);
-
-        let look = self.look;
-        // A tag shows what it is worth at this moment.
-        self.ed.set_clock(Clock::of((self.now)()));
-        // The list of keys takes the place of the outline, or of the note.
-        let mut key_list = Vec::new();
-        if let Some(page) = self.help {
-            let mut pages = key_list_pages(self.ed.key_list(), width, height - 1, look.title);
-            self.help_pages = pages.len().max(1);
-            let page = page.min(self.help_pages - 1);
-            self.help = Some(page);
-            if page < pages.len() {
-                key_list = pages.swap_remove(page);
-            }
-        }
-        let (status, question_end) = self.status_line(width);
-        let mut lines = vec![status];
-        lines.extend(key_list.into_iter().map(line_of));
-        // So does the picker, the chosen one under the bar. It
-        // moves up as far as it must for that one to show.
-        let mut chosen_row = None;
-        if let Some((items, chosen)) = &self.choices {
-            let first = (chosen + 2).saturating_sub(height);
-            chosen_row = Some(1 + chosen - first);
-            for (n, item) in items.iter().enumerate().skip(first).take(height - 1) {
-                let cells = [' ', ' ']
-                    .into_iter()
-                    .chain(item.text().chars())
-                    .take(width);
-                let cells: Vec<char> = cells.collect();
-                let end = if n == *chosen { width } else { cells.len() };
-                lines.push(line_of((0..end).map(|col| {
-                    let style = match n == *chosen && col >= 1 {
-                        true => look.bar,
-                        false => Style::new(),
-                    };
-                    (cells.get(col).copied().unwrap_or(' '), style)
-                })));
-            }
-        }
-        // And so does the list of filters, each behind the letter that runs
-        // it.
-        if let Some(chosen) = self.filters.filter(|_| self.help.is_none()) {
-            let first = (chosen + 2).saturating_sub(height);
-            chosen_row = Some(1 + chosen - first);
-            let rows = Filter::ALL.iter().enumerate();
-            for (n, filter) in rows.skip(first).take(height - 1) {
-                let letter = filter.letter().to_ascii_uppercase();
-                let cells: Vec<char> = format!("  {letter}  {}", filter.name()).chars().collect();
-                let end = if n == chosen { width } else { cells.len() };
-                lines.push(line_of((0..end.min(width)).map(|col| {
-                    let style = match n == chosen && col >= 1 {
-                        true => look.bar,
-                        false => Style::new(),
-                    };
-                    (cells.get(col).copied().unwrap_or(' '), style)
-                })));
-            }
-        }
-        // And so do the Search Options, a menu as SKPlus has one: its rows,
-        // the cursor's under the bar.
-        let options = match self.ed.prompt().filter(|_| self.help.is_none()) {
-            Some(Prompt::Options { row }) => Some(*row),
-            _ => None,
-        };
-        if let Some(at) = options {
-            let first = (at + 2).saturating_sub(height);
-            chosen_row = Some(1 + at - first);
-            let rows = search::ROWS.iter().enumerate();
-            for (row, name) in rows.skip(first).take(height - 1) {
-                let value = self.ed.search_options().shown(row);
-                let cells: Vec<char> = format!("  {name:<22}{value}").chars().collect();
-                let end = if row == at { width } else { cells.len() };
-                lines.push(line_of((0..end.min(width)).map(|col| {
-                    let style = match row == at && col >= 1 {
-                        true => look.bar,
-                        false => Style::new(),
-                    };
-                    (cells.get(col).copied().unwrap_or(' '), style)
-                })));
-            }
-        }
-        // And so does the list of what the saves took away: a row for each
-        // headline, with when it went, how many went with it, and what it was
-        // under. A row whose text the outline has again is paler.
-        if let Some(list) = self.lost.as_ref().filter(|_| self.help.is_none()) {
-            let room = height - 1;
-            self.lost_page = room;
-            let first = (list.chosen + 1).saturating_sub(room);
-            if list.typing.is_none() {
-                chosen_row = Some(1 + list.chosen - first);
-            }
-            let rows = lost_rows(&list.rows, width);
-            for (n, row) in rows.into_iter().enumerate().skip(first).take(room) {
-                let cells: Vec<char> = row.chars().take(width).collect();
-                let end = if n == list.chosen { width } else { cells.len() };
-                lines.push(line_of((0..end).map(|col| {
-                    let pale = match list.again[n] {
-                        true => look.pale,
-                        false => Style::new(),
-                    };
-                    let style = match n == list.chosen && col >= 1 {
-                        true => look.bar.patch(pale),
-                        false => pale,
-                    };
-                    (cells.get(col).copied().unwrap_or(' '), style)
-                })));
-            }
-        }
-        let listed = self.help.is_some()
-            || self.choices.is_some()
-            || self.filters.is_some()
-            || options.is_some()
-            || self.lost.is_some();
-        let note = self.ed.note().filter(|_| !listed);
-        if let Some(note) = note {
-            // A URL in the note is set off, and so is the text that a Search
-            // Replace asks about.
-            let links = note.window_links();
-            // And so is a WikiWord: one that a headline begins with, and one
-            // that none begins with.
-            let wiki = self.ed.note_wiki_links();
-            let unmade = self.ed.note_wiki_unmade();
-            let asked = self.ed.note_asked();
-            let selected = self.ed.note_selection();
-            let rows = note.window().into_iter().zip(links).enumerate();
-            for (at, (row, links)) in rows {
-                let asked = asked.as_ref().filter(|asked| asked.0 == at);
-                let selection = selected
-                    .iter()
-                    .find(|(row, _)| *row == at)
-                    .map(|(_, cols)| cols);
-                let within = |words: &[Vec<std::ops::Range<usize>>], col: usize| {
-                    let words = words.get(at).map_or(&[][..], |cols| &cols[..]);
-                    words.iter().any(|word| word.contains(&col))
-                };
-                let cells: Vec<char> = row.chars().collect();
-                let end = asked
-                    .map_or(0, |asked| asked.1.end)
-                    .max(cells.len())
-                    .max(selection.map_or(0, |range| range.end));
-                lines.push(line_of((0..end.min(width)).map(|col| {
-                    let link = links.iter().any(|link| link.contains(&col));
-                    let style = match asked.is_some_and(|asked| asked.1.contains(&col))
-                        || selection.is_some_and(|range| range.contains(&col))
-                    {
-                        true => look.asked_in_note,
-                        false if link => look.link,
-                        false if within(&wiki, col) => look.wiki,
-                        false if within(&unmade, col) => look.unmade,
-                        false => Style::new(),
-                    };
-                    (cells.get(col).copied().unwrap_or(' '), style)
-                })));
-            }
-        }
-        let outline = if note.is_some() || listed {
-            Vec::new()
-        } else {
-            self.ed.window()
-        };
-        for row in outline {
-            // The bar, and the band of the marked block, run from where the
-            // text starts to the window's edge: the marks before the text
-            // are not on them.
-            let band = match (row.current, row.in_block) {
-                (true, true) => Some(look.bar_in_block),
-                (true, false) => Some(look.bar),
-                (false, true) => Some(look.block),
-                (false, false) => None,
-            };
-            let cells: Vec<char> = row.text.chars().collect();
-            let end = if band.is_some() { width } else { cells.len() };
-            lines.push(line_of((0..end).map(|col| {
-                let band = band.filter(|_| col >= row.text_from);
-                let mark = row.marks.contains(&col);
-                let asked = row.asked.as_ref().is_some_and(|asked| asked.contains(&col));
-                let style = match (band, mark) {
-                    _ if asked => look.asked,
-                    (Some(band), _) => band,
-                    (None, true) => look.mark,
-                    (None, false) => Style::new(),
-                };
-                // A WikiWord that a headline begins with is a link, in the
-                // WikiWords' color; one that none begins with has a line of
-                // that color.
-                let within =
-                    |words: &[std::ops::Range<usize>]| words.iter().any(|word| word.contains(&col));
-                let style = match (within(&row.links), within(&row.unmade)) {
-                    (true, _) => style.patch(look.wiki),
-                    (false, true) => style.patch(look.unmade),
-                    (false, false) => style,
-                };
-                // A time tag has its own color, but not on a bar that is
-                // reverse video. In a filter's view it is green if it holds
-                // under the filter and red if it does not, on any bar.
-                let tagged = row.tags.iter().find(|(cols, _)| cols.contains(&col));
-                let style = match tagged.map(|(_, show)| show) {
-                    Some(_) if asked => style,
-                    Some(tag::Show::Known) if band.is_none() || look.tag_on_band => {
-                        style.patch(look.tag)
-                    }
-                    Some(tag::Show::Holds) => style.patch(look.holds),
-                    Some(tag::Show::Fails) => style.patch(look.fails),
-                    _ => style,
-                };
-                // The headline that the WikiWord at the cursor leads to has
-                // its first word, which is that word, in reverse video.
-                let target = row.target.as_ref().is_some_and(|word| word.contains(&col));
-                let style = match target && !asked {
-                    true => style.patch(look.target),
-                    false => style,
-                };
-                let style = if row
-                    .selected
-                    .as_ref()
-                    .is_some_and(|range| range.contains(&col))
-                {
-                    look.asked
-                } else {
-                    style
-                };
-                match cells.get(col).copied().unwrap_or(' ') {
-                    MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
-                    MARK_NOTE if mark && row.link => (LINK_AS_DRAWN, style),
-                    // SKPlus's mark of the cursor's headline is not drawn:
-                    // the bar says which headline that is.
-                    _ if row.cursor_mark == Some(col) => (' ', style),
-                    cell => (cell, style),
-                }
-            })));
-        }
-        frame.render_widget(Paragraph::new(lines), area);
-
-        let at = match (question_end, self.ed.note()) {
-            _ if chosen_row.is_some() => (2, chosen_row.unwrap_or(1)),
-            (Some(col), _) => (col, 0),
-            (None, Some(note)) => (note.cursor_col(), 1 + note.cursor_row()),
-            (None, None) => (self.ed.cursor_col(), 1 + self.ed.cursor_row()),
-        };
-        frame.set_cursor_position(Position::new(at.0.min(width - 1) as u16, at.1 as u16));
-    }
-
-    /// The status line, and where the cursor goes on it while a question or a
-    /// "Cannot" message is up. From the left: the file's name (`shown_name`);
-    /// a dot once the outline has changed, set off as nothing else on the line
-    /// is; what otled says or asks; then a rule to the window's edge. SKPlus
-    /// has these on its frame's two lines and in a box over the window, with
-    /// the cursor's line and level, which otled does not show. While a note's
-    /// window is open, the name gives its place to the note's mark and the
-    /// text of the note's headline.
-    fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
-        let len = |s: &str| s.chars().count();
-        let look = self.look;
-        // A list in the outline's place (the keys, the Search Options, a
-        // note's URLs, what the saves took away) has the line for what it is
-        // and for its keys: the file's name or the note's headline says
-        // nothing about a list, and is left out. The dot stays.
-        let listed = self.help.is_some()
-            || self.choices.is_some()
-            || self.filters.is_some()
-            || self.lost.is_some()
-            || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
-        let (mut state, state_style) = if self.file.read_only_reason().is_some() {
-            ("Read-only", look.read_only)
-        } else if self.ed.changed() {
-            (CHANGED, look.changed)
-        } else {
-            ("", Style::new())
-        };
-        // A question and a "Cannot" message have the cursor, as SKPlus's box has,
-        // until a key answers.
-        let notice = self.ed.notice();
-        // A box that asks for a text is on the status line too: SKPlus's words
-        // for it and the text around the cursor. A refusal takes the box's
-        // place until the next key.
-        let prompt = self.ed.prompt().filter(|_| self.help.is_none());
-        let field = match prompt {
-            Some(Prompt::Replace {
-                text: field,
-                with: None,
-            }) => Some(("Search for:", field)),
-            Some(Prompt::Replace {
-                with: Some(field), ..
-            }) => Some(("Replace with:", field)),
-            Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
-            Some(Prompt::Options { .. }) => None,
-            None if self.help.is_none() => {
-                let asks = match self.ed.argument_count() {
-                    2 => "Arg x2:",
-                    3.. => "Arg x3:",
-                    _ => "Arg:",
-                };
-                self.ed.argument_field().map(|field| (asks, field))
-            }
-            None => None,
-        };
-        // A search in the recovery list uses the same field layout,
-        // with its cursor always at the end of the term.
-        let lost = self.lost.as_ref().filter(|_| self.help.is_none());
-        let field = field
-            .map(|(asks, f)| (asks, f.text.as_slice(), f.cursor, f.offered()))
-            .or_else(|| {
-                let text = lost?.typing.as_deref()?;
-                Some(("Find:", text, text.len(), false))
-            });
-        let boxed = field.is_some();
-        let mut after_cursor = 0;
-        let field =
-            field
-                .filter(|_| self.message.is_empty())
-                .map(|(asks, bytes, cursor, offered)| {
-                    // Before the box's words a rule and a space, and the dot with
-                    // its rule if it shows; behind the text a space, the cursor's
-                    // cell and a space.
-                    // Leave at least four cells of the field in a narrow window.
-                    if state == "Read-only" && width < len(state) + len(asks) + 13 {
-                        state = "RO";
-                    }
-                    let before = match state.is_empty() {
-                        true => 2,
-                        false => len(state) + 5,
-                    };
-                    let asks = if matches!(prompt, Some(Prompt::Write { .. }))
-                        && width < before + len(asks) + 8
-                    {
-                        "File:"
-                    } else {
-                        asks
-                    };
-                    let room = width.saturating_sub(before + len(asks) + 4);
-                    let from = cursor
-                        .saturating_sub(room / 2)
-                        .min(bytes.len().saturating_sub(room));
-                    let end = (from + room).min(bytes.len());
-                    after_cursor = end - cursor;
-                    let text: String = bytes[from..end].iter().map(|&b| screen_char(b)).collect();
-                    (asks, text, offered)
-                });
-        let options = matches!(prompt, Some(Prompt::Options { .. }));
-        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some() || boxed;
-        let keys = self.help.map(|page| {
-            let place = match self.ed.note() {
-                Some(_) => "a note",
-                None => "the outline",
-            };
-            match self.help_pages {
-                1 => format!("Keys in {place}: any key goes back"),
-                pages => format!(
-                    "Keys, page {} of {pages}: pgdn or pgup; any other key goes back",
-                    page + 1
-                ),
-            }
-        });
-        // A text given last time is offered: it is drawn as chosen, since the
-        // first character typed takes its place.
-        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty());
-        let offered = match &field {
-            Some((asks, text, true)) if !text.is_empty() => Some(asks.len() + 1),
-            _ => None,
-        };
-        let (said, refused) = match (keys, self.asking.as_ref(), notice, self.ed.prefix()) {
-            (Some(keys), ..) => (keys, false),
-            (None, None, None, _) if field.is_some() => {
-                let (asks, text, _) = field.unwrap_or_default();
-                match text.is_empty() {
-                    true => (asks.to_string(), false),
-                    false => (format!("{asks} {text}"), false),
-                }
-            }
-            (None, None, None, _) if options && self.message.is_empty() => {
-                (OPTIONS_KEYS.to_string(), false)
-            }
-            (None, Some(asking), _, _) => (self.question(asking), false),
-            (None, None, Some(notice), _) => {
-                let mut text = notice.said();
-                if let Notice::DeleteHeadline { note, hidden } = notice {
-                    // A destructive question must fit even at 20 columns.
-                    // Give it the entire row if the rules and dot won't fit.
-                    let extra = if state.is_empty() { 5 } else { 8 + len(state) };
-                    if len(text) + extra > width {
-                        text = match (note, hidden) {
-                            (true, true) => "Del branch+note? Y/N",
-                            (true, false) => "Del line+note? Y/N",
-                            _ => "Del branch? Y/N",
-                        };
-                        if len(text) + extra > width {
-                            return (Line::from(text), Some(len(text)));
-                        }
-                    }
-                }
-                (text.to_string(), !notice.is_question())
-            }
-            (None, None, None, Some(key)) => (key.to_string(), false),
-            (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
-                let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
-                (
-                    format!("Taken away by a save, {at} of {of}: Arg, {} find, enter restores, esc closes", self.find_keys(Form::TextArg)),
-                    false,
-                )
-            }
-            // Show the picker keys unless a command just reported a result.
-            (None, None, None, None) if self.choices.is_some() && self.message.is_empty() => {
-                let keys = match self.choices.as_ref().and_then(|(items, _)| items.first()) {
-                    Some(Listed::Headline(..)) => HEADLINE_LIST_KEYS,
-                    Some(Listed::Outline(..)) if self.outlines_by_name => {
-                        "Outlines: A-Z  Tab newest first  Up/Down  Enter open  Esc cancel"
-                    }
-                    Some(Listed::Outline(..)) => {
-                        "Outlines: newest first  Tab A-Z  Up/Down  Enter open  Esc cancel"
-                    }
-                    _ => URL_LIST_KEYS,
-                };
-                (keys.to_string(), false)
-            }
-            (None, None, None, None) if self.filters.is_some() && self.message.is_empty() => {
-                (FILTER_KEYS.to_string(), false)
-            }
-            (None, None, None, None) if self.ed.argument_active() && self.message.is_empty() => {
-                let text = match self.ed.argument_count() {
-                    2 if self.ed.argument_form() == Form::StreamArg => {
-                        "Arg x2: select a single line to find".to_owned()
-                    }
-                    2 => format!(
-                        "Arg x2: {} use regex",
-                        self.find_keys(self.ed.argument_form())
-                    ),
-                    3.. => format!(
-                        "Arg x3: {} saves the outline",
-                        self.binding(EditorCommand::Save, Form::NullArg3)
-                    ),
-                    _ => "Arg: type or move to select".to_owned(),
-                };
-                (text, false)
-            }
-            // With nothing else to say, what the time tag at the cursor is
-            // worth at this moment.
-            (None, None, None, None) if self.message.is_empty() && !listed => {
-                (self.ed.tag_at_cursor().unwrap_or_default(), false)
-            }
-            (None, None, None, None) => {
-                // A pasted search term can be much longer than the screen.
-                // Keep it for a resize, but only style what could be visible.
-                let shown: String = self.message.chars().take(width).collect();
-                if state == "Read-only" && len(state) + 5 + len(&shown) > width {
-                    state = "RO";
-                }
-                (shown, self.refused)
-            }
-        };
-        let mut parts: Vec<(Part, String)> = [(Part::State, state.to_owned()), (Part::Said, said)]
-            .into_iter()
-            .filter(|(_, part)| !part.is_empty())
-            .collect();
-        // "═ part ═ part " and, for a question, the cursor's cell and a space.
-        let taken = |parts: &[(Part, String)]| {
-            let between = 3 * parts.len().saturating_sub(1);
-            let text: usize = parts.iter().map(|(_, p)| len(p)).sum();
-            3 + text + between + if asks { 2 } else { 0 }
-        };
-        // In a narrow window the name gives way: of a path its end is kept, as
-        // long as the file's own name shows whole. What is left is cut at the
-        // window's edge. Of a note's headline the start is kept, as much as
-        // there is room for. (The one more is the rule that ends the line.)
-        let others = taken(&parts) + if parts.is_empty() { 0 } else { 3 };
-        let room = width.saturating_sub(others + 1);
-        let noted = self.ed.note().is_some() && !listed;
-        let headline = self.ed.current().filter(|_| noted);
-        if let Some(headline) = headline {
-            let text = headline.text.iter().map(|&b| screen_char(b));
-            // The headline's mark is the one it has in the outline.
-            let mark = match self.ed.urls().is_empty() {
-                true => MARK_NOTE,
-                false => LINK_AS_DRAWN,
-            };
-            let shown: String = [mark, ' '].into_iter().chain(text).take(room).collect();
-            if len(&shown) > 2 || headline.text.is_empty() && room >= 1 {
-                parts.insert(0, (Part::Headline, shown.trim_end().to_string()));
-            }
-        }
-        let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
-        let file = name.iter().rev().take_while(|&&c| c != '/').count();
-        // A hoisted headline is named after the file, its start at least, if
-        // the window has room for both; the hoisted block, and a filter's
-        // view, by the number of its parts, and by the headline that the
-        // cursor's part is under in the outline, if there is room for that
-        // too.
-        let hoisted = self.ed.hoisted().filter(|_| headline.is_none() && !listed);
-        let start = |h: &Headline| -> String {
-            let text = h.text.iter().map(|&b| screen_char(b));
-            text.take(HOIST_CHARS).collect()
-        };
-        let hoisted: Vec<String> = match hoisted {
-            Some(Hoisted::Headline(h)) => vec![start(h)],
-            Some(Hoisted::Parts(parts)) => {
-                let what = self.ed.hoisted_by().map_or("the block", Filter::name);
-                let parts = match parts {
-                    1 => format!("{what}: 1 part"),
-                    parts => format!("{what}: {parts} parts"),
-                };
-                let under = self.ed.part_under().map(start);
-                let under = under.map(|under| format!("{parts}, under {}", under.trim_end()));
-                under.into_iter().chain([parts]).collect()
-            }
-            None => Vec::new(),
-        };
-        let hoisted = hoisted.into_iter().map(|text| {
-            let shown: String = [MARK_HOIST, ' '].into_iter().chain(text.chars()).collect();
-            shown.trim_end().to_string()
-        });
-        let mut room = room;
-        let mut hoisted = hoisted.filter(|shown| room >= file + 3 + len(shown));
-        if let Some(hoisted) = hoisted.next() {
-            room -= 3 + len(&hoisted);
-            parts.insert(0, (Part::Hoist, hoisted));
-        }
-        if headline.is_none() && room >= file && !listed {
-            let name: String = name[name.len().saturating_sub(room)..].iter().collect();
-            parts.insert(0, (Part::Name, name));
-        }
-
-        // The line as cells, each with its style: only the rules between the
-        // parts are rules, whatever a name or a headline holds.
-        let plain = Style::new();
-        let mut line: Vec<(char, Style)> = vec![('═', look.rule)];
-        let put = |line: &mut Vec<(char, Style)>, text: &str, style: Style| {
-            line.extend(text.chars().map(|c| (c, style)));
-        };
-        if parts.is_empty() {
-            put(&mut line, "  ", plain);
-        }
-        for (i, (part, text)) in parts.iter().enumerate() {
-            if i > 0 {
-                put(&mut line, "═", look.rule);
-            }
-            put(&mut line, " ", plain);
-            // The first character of a note's headline is a mark.
-            let first = text.chars().next().map_or(0, char::len_utf8);
-            let (mark, rest) = match part {
-                Part::Headline | Part::Hoist => (look.mark, plain),
-                Part::State => (state_style, state_style),
-                Part::Said if refused => (look.refusal, look.refusal),
-                Part::Name | Part::Said => (plain, plain),
-            };
-            match offered.filter(|_| *part == Part::Said) {
-                Some(from) => {
-                    put(&mut line, &text[..from], plain);
-                    put(&mut line, &text[from..], look.bar);
-                }
-                None => {
-                    put(&mut line, &text[..first], mark);
-                    put(&mut line, &text[first..], rest);
-                }
-            }
-            put(&mut line, " ", plain);
-        }
-        // The cursor: a space behind a question, right behind a text.
-        let question_end =
-            asks.then_some(line.len().saturating_sub(usize::from(typed) + after_cursor));
-        if asks {
-            put(&mut line, "  ", plain);
-        }
-        let fill = width.saturating_sub(line.len());
-        put(&mut line, &"═".repeat(fill), look.rule);
-        line.truncate(width);
-        (line_of(line), question_end)
-    }
 }
 
 #[cfg(test)]
@@ -2645,11 +1845,12 @@ mod tests {
 
     /// A top / B mid / C deep / D deepest / B2 mid leaf / E closed leaf / F open leaf,
     /// all open but E.
-    const OUTLINE: &[u8] = include_bytes!("../../../testdata/cases/view-close-all/in.OTL");
+    pub(super) const OUTLINE: &[u8] =
+        include_bytes!("../../../testdata/cases/view-close-all/in.OTL");
 
-    struct Scratch {
-        dir: PathBuf,
-        path: PathBuf,
+    pub(super) struct Scratch {
+        pub(super) dir: PathBuf,
+        pub(super) path: PathBuf,
     }
 
     impl Drop for Scratch {
@@ -2671,7 +1872,7 @@ mod tests {
     }
 
     /// An app on a copy of the outline in a folder of its own.
-    fn app(test: &str) -> (App, Scratch) {
+    pub(super) fn app(test: &str) -> (App, Scratch) {
         let dir = std::env::temp_dir().join(format!("otled-app-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2684,21 +1885,21 @@ mod tests {
         )
     }
 
-    fn keys(app: &mut App, keys: &str) {
+    pub(super) fn keys(app: &mut App, keys: &str) {
         for name in keys.split_whitespace() {
             app.key(Key::parse(name).unwrap_or_else(|| panic!("{name}: not a key")));
         }
     }
 
     /// The screen as rows of text, the cursor's place, and the cells of the bar.
-    struct Drawn {
-        rows: Vec<String>,
-        cursor: (u16, u16),
-        bar: Vec<(u16, u16)>,
+    pub(super) struct Drawn {
+        pub(super) rows: Vec<String>,
+        pub(super) cursor: (u16, u16),
+        pub(super) bar: Vec<(u16, u16)>,
     }
 
     /// The screen's cells, and the cursor's place.
-    fn cells(app: &mut App, width: u16, height: u16) -> (Buffer, (u16, u16)) {
+    pub(super) fn cells(app: &mut App, width: u16, height: u16) -> (Buffer, (u16, u16)) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let at = terminal.get_cursor_position().unwrap();
@@ -2706,13 +1907,13 @@ mod tests {
     }
 
     /// Where on the screen a cell is as `is` says, row by row.
-    fn where_cells(buffer: &Buffer, is: impl Fn(&Cell) -> bool) -> Vec<(u16, u16)> {
+    pub(super) fn where_cells(buffer: &Buffer, is: impl Fn(&Cell) -> bool) -> Vec<(u16, u16)> {
         let area = buffer.area;
         let all = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
         all.filter(|&at| is(&buffer[at])).collect()
     }
 
-    fn draw(app: &mut App, width: u16, height: u16) -> Drawn {
+    pub(super) fn draw(app: &mut App, width: u16, height: u16) -> Drawn {
         let (buffer, cursor) = cells(app, width, height);
         let mut rows = Vec::new();
         let mut bar = Vec::new();
@@ -2812,17 +2013,6 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_window_can_show_a_replace_prompt_with_an_offered_text() {
-        let (mut app, _scratch) = app("narrow-offer");
-        keys(&mut app, "x c-pgup c-q a x enter enter q c-q a");
-        assert!(matches!(app.ed.prompt(), Some(Prompt::Replace { text, .. }) if text.offered()));
-        for width in 20..45 {
-            draw(&mut app, width, 6);
-        }
-        assert!(draw(&mut app, 60, 6).rows[0].contains("Search for: x"));
-    }
-
-    #[test]
     fn a_paste_while_choosing_a_filter_leaves_the_outline_alone() {
         let (mut app, _scratch) = app("filter-paste");
         let before = app.ed.to_otl();
@@ -2851,11 +2041,11 @@ mod tests {
     }
 
     /// WezTerm's own colors, and Solarized Light's.
-    const DARK: Colors = Colors {
+    pub(super) const DARK: Colors = Colors {
         text: (0xb2, 0xb2, 0xb2),
         background: (0, 0, 0),
     };
-    const LIGHT: Colors = Colors {
+    pub(super) const LIGHT: Colors = Colors {
         text: (0x65, 0x7b, 0x83),
         background: (0xfd, 0xf6, 0xe3),
     };
@@ -3862,16 +3052,10 @@ mod tests {
         let copy = read("copy.OTL");
         assert_eq!(copy, app.ed.to_otl());
 
-        // A file that is there is not written over. The status line says so,
-        // and the name is asked for again, there to change.
+        // Declining leaves the original file intact and restores the field.
         keys(&mut app, "down c-k w c o p y enter");
-        assert_eq!(app.message, "copy.OTL is there already: give another name");
-        assert!(app.refused);
-        let row = status(&mut app);
-        assert!(
-            row.starts_with("═ T.OTL ═ copy.OTL is there already: give another name "),
-            "{row}"
-        );
+        assert!(status(&mut app).contains("copy.OTL exists. Overwrite? (Y/N)"));
+        keys(&mut app, "n");
         assert_eq!(read("copy.OTL"), copy);
         keys(&mut app, "2");
         let row = status(&mut app);
@@ -4120,9 +3304,9 @@ mod tests {
         app.paste("zzz");
         assert_eq!(app.help, Some(0));
         keys(&mut app, "x c-k q");
-        assert_eq!(app.asking, Some(Asking::Abandon));
+        assert!(matches!(app.asking, Some(Asking::Abandon)));
         app.paste("y");
-        assert_eq!(app.asking, Some(Asking::Abandon));
+        assert!(matches!(app.asking, Some(Asking::Abandon)));
         assert!(!app.leaving);
         assert_eq!(app.ed.to_otl(), before);
         // With a note's window open it goes in at the cursor, and shows.
@@ -4133,7 +3317,7 @@ mod tests {
     }
 
     /// The URLs a test's app was asked to open, in place of the desktop.
-    fn opened(app: &mut App) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    pub(super) fn opened(app: &mut App) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let list = opened.clone();
         app.opener = Box::new(move |url| {
@@ -4513,7 +3697,7 @@ mod tests {
         let (mut app, scratch) = app("open-priority");
         let opened = opened(&mut app);
         keys(&mut app, "end space W i k i W o r d left f2");
-        assert_eq!(app.asking, Some(Asking::MakeHeadline));
+        assert!(matches!(app.asking, Some(Asking::MakeHeadline)));
         keys(&mut app, "n");
         app.ed.paste_url("https://note.example").unwrap();
         keys(&mut app, "f2");
@@ -4586,14 +3770,14 @@ mod tests {
         // One URL: it opens, from the note and from the outline.
         app.paste(" https://a.example/x ");
         keys(&mut app, "f2");
-        assert_eq!(app.message, "Opened https://a.example/x");
+        assert_eq!(app.message, "Sent to opener https://a.example/x");
         assert!(!app.refused);
         keys(&mut app, "esc f2");
         assert_eq!(
             *opened.borrow(),
             ["https://a.example/x", "https://a.example/x"]
         );
-        assert!(draw(&mut app, 70, 6).rows[0].contains("═ Opened https://a.example/x ═"));
+        assert!(draw(&mut app, 70, 6).rows[0].contains("═ Sent to opener https://a.example/x ═"));
 
         // Several: with the cursor on one in the note, that one opens.
         keys(&mut app, "f9 end");
@@ -4637,7 +3821,7 @@ mod tests {
         keys(&mut app, "enter");
         assert_eq!(opened.borrow().len(), 4);
         assert_eq!(opened.borrow().last().unwrap(), "http://b.example/y");
-        assert_eq!(app.message, "Opened http://b.example/y");
+        assert_eq!(app.message, "Sent to opener http://b.example/y");
         assert_eq!(draw(&mut app, 70, 6).rows[1], "  ↗A top");
         // esc leaves the list with nothing opened.
         keys(&mut app, "f2 down esc");
@@ -4762,6 +3946,39 @@ mod tests {
 
     /// A headline without room for the date keeps the word, and the status
     /// line says so until the next key.
+    #[test]
+    fn unexpandable_dates_stop_all_save_intents() {
+        for (i, save) in ["c-k d", "f10 f10 f10 f2", "c-4", "c-o enter"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut app, scratch) = app(&format!("save-date-{i}"));
+            fs::write(scratch.dir.join("other.OTL"), OUTLINE).unwrap();
+            keys(&mut app, "end");
+            app.paste(&format!("{} @wed", "x".repeat(242)));
+            keys(&mut app, save);
+            assert!(
+                app.refused && app.message.contains("No room for the date"),
+                "{save} {}",
+                app.message
+            );
+            assert!(app.ed.changed() && !app.leaving && app.name == "T.OTL");
+            assert_eq!(fs::read(scratch.path.clone()).unwrap(), OUTLINE);
+        }
+    }
+
+    #[test]
+    fn a_paste_that_changes_an_unexpandable_word_does_not_block_the_next_save() {
+        let (mut app, _scratch) = app("changed-date");
+        keys(&mut app, "end");
+        app.paste(&format!("{} @wed", "x".repeat(242)));
+        app.paste("q");
+        assert!(app.message.contains("No room for the date"));
+        assert!(app.ed.headlines()[0].text.ends_with(b" @wedq"));
+        keys(&mut app, "c-4");
+        assert!(app.leaving);
+    }
+
     #[test]
     fn a_date_without_room_is_said_on_the_status_line() {
         let (mut app, _scratch) = app("tag-room");
@@ -4913,6 +4130,8 @@ mod tests {
             ),
             "{f6}"
         );
+        app.paste("café");
+        assert!(line(&app, Event::Paste("café".into()), "none").contains("café|"));
         // Of a paste the log has the length, and in a note's window there
         // is no headline's text.
         keys(&mut app, "f9");
@@ -5457,7 +4676,7 @@ mod tests {
         );
         // A path goes to the desktop whole, with the home folder for its ~.
         keys(&mut app, "enter");
-        assert_eq!(app.message, "Opened ~/T.OTL");
+        assert_eq!(app.message, "Sent to opener ~/T.OTL");
         assert_eq!(*opened.borrow(), [format!("{dir}/T.OTL")]);
         // An address goes as it is written.
         keys(&mut app, "f2 down enter");
@@ -5482,305 +4701,6 @@ mod tests {
         // A file on another computer cannot be looked for: it is handed over.
         app.open("file://server/share/x");
         assert_eq!(opened.borrow().last().unwrap(), "file://server/share/x");
-    }
-
-    #[test]
-    fn link_only_pastes_go_straight_to_the_note() {
-        let (mut app, _scratch) = app("url-paste");
-        app.paste("https://a.example/x\n");
-        assert!(app.asking.is_none() && app.query_review.is_none());
-        assert_eq!(app.message, "Pasted the URL into the note");
-        assert_eq!(app.ed.urls(), ["https://a.example/x"]);
-        app.paste("http://b.example");
-        assert_eq!(app.ed.urls(), ["https://a.example/x", "http://b.example"]);
-        let long = format!("https://e.example/{}", "x".repeat(500));
-        app.paste(&long);
-        assert_eq!(
-            app.message,
-            "Pasted the URL into the note, cut into 3 lines"
-        );
-        assert_eq!(app.ed.urls()[2], long);
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
-        // The next key edits the headline, with no destination question.
-        keys(&mut app, "y");
-        assert_eq!(app.ed.current().unwrap().text, b"yA top");
-        app.paste("see http://f.example");
-        assert_eq!(
-            app.ed.current().unwrap().text,
-            b"ysee http://f.exampleA top"
-        );
-        keys(&mut app, "down f9");
-        app.paste("http://g.example");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls(), ["http://g.example"]);
-    }
-
-    #[test]
-    fn link_lists_append_as_one_edit_even_on_an_empty_headline() {
-        let (mut app, _scratch) = app("url-list");
-        app.ed = Editor::new();
-        for session in [false, true] {
-            let paste = |app: &mut App, text: &str| {
-                if session {
-                    app.ed.import_clipboard(text).unwrap();
-                    keys(app, "ins");
-                } else {
-                    app.paste(text);
-                }
-            };
-            paste(&mut app, "https://a.example https://b.example\n~/file");
-            assert_eq!(
-                app.ed.urls(),
-                ["https://a.example", "https://b.example", "~/file"]
-            );
-            assert_eq!(app.ed.current().unwrap().text, b"");
-            keys(&mut app, "a-bksp");
-            assert!(app.ed.urls().is_empty());
-            let links = "https://one.example/x?a=1#top\nhttps://two.example/?b=2";
-            paste(&mut app, links);
-            keys(&mut app, "s esc");
-            assert!(app.ed.urls().is_empty());
-            paste(&mut app, links);
-            keys(&mut app, "s k");
-            assert!(app.asking.is_none() && app.query_review.is_none());
-            assert_eq!(
-                app.ed.urls(),
-                ["https://one.example/x#top", "https://two.example/?b=2"]
-            );
-            assert_eq!(app.ed.current().unwrap().text, b"");
-            keys(&mut app, "a-bksp");
-            assert!(app.ed.current().unwrap().note.is_none());
-        }
-    }
-
-    #[test]
-    fn query_preview_colors_only_what_strip_removes() {
-        let (mut app, _scratch) = app("query-preview");
-        app.ed
-            .import_clipboard("https://example.org/clip/1777?view_id=1#top")
-            .unwrap();
-        keys(&mut app, "ins");
-        let prefix = "1/1 example.org/clip/1777";
-        let query = "?view_id=1";
-        let expected = format!("{prefix}{query}#top");
-        for colors in [Some(DARK), Some(LIGHT), None] {
-            app.look = Look::new(colors);
-            let width = expected.len() as u16;
-            let (buffer, _) = cells(&mut app, width, 3);
-            assert_eq!(draw(&mut app, width, 3).rows[1], expected);
-            let amber = app.look.changed.fg.unwrap();
-            let highlighted = where_cells(&buffer, |cell| cell.fg == amber);
-            let start = prefix.len() as u16;
-            assert_eq!(
-                highlighted,
-                (start..start + query.len() as u16)
-                    .map(|x| (x, 1))
-                    .collect::<Vec<_>>()
-            );
-            for at in highlighted {
-                assert!(buffer[at].modifier.contains(Modifier::BOLD));
-            }
-        }
-        let small = draw(&mut app, 20, 3);
-        assert!(small.rows[1].contains("…?view"));
-        keys(&mut app, "s");
-        assert_eq!(app.ed.urls(), ["https://example.org/clip/1777#top"]);
-    }
-
-    #[test]
-    fn a_pasted_url_can_go_in_without_its_query_string() {
-        let (mut app, _scratch) = app("url-query");
-        let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3#details";
-        app.paste(shop);
-        let shown = draw(&mut app, 80, 6);
-        assert!(shown.rows[0].contains("S strip  K/Enter keep"));
-        assert_eq!(
-            shown.rows[1],
-            "1/1 shop.example/item/123?tag=abc-20&ref=sr_1_3#details"
-        );
-        keys(&mut app, "x");
-        assert!(!app.ed.changed());
-        keys(&mut app, "s");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls(), ["https://shop.example/item/123#details"]);
-        assert!(app.message.contains("Removed 22 characters"));
-
-        app.paste(shop);
-        keys(&mut app, "enter");
-        assert_eq!(app.ed.urls()[1], shop);
-        app.paste("https://a.example/x?");
-        keys(&mut app, "s");
-        assert_eq!(app.ed.urls()[2], "https://a.example/x");
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
-        assert!(
-            app.message.contains("Removed 1 character")
-                || app.message.contains("1 character removed")
-        );
-
-        let long = format!("https://b.example/{}?utm_source=x", "y".repeat(300));
-        app.paste(&long);
-        let shown = draw(&mut app, 58, 6);
-        assert!(shown.rows[1].contains("b.example/"));
-        assert!(shown.rows[1].contains("?utm_source=x"));
-        keys(&mut app, "s");
-        assert!(app.message.contains("cut into 2 lines"));
-        assert_eq!(app.ed.urls()[3], long.split_once('?').unwrap().0);
-
-        for whole in [
-            "https://c.example/#top?tab=1",
-            "file:///tmp/what?.txt",
-            "~/notes/what?.txt",
-        ] {
-            app.paste(whole);
-            assert!(app.query_review.is_none());
-            assert!(app.asking.is_none());
-            assert_eq!(app.ed.urls().last().unwrap(), whole);
-        }
-        assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
-    }
-
-    #[test]
-    fn pasted_queries_are_reviewed_in_order_and_the_paste_is_one_edit() {
-        let (mut app, _scratch) = app("mixed-queries");
-        keys(&mut app, "f9");
-        let text = "See (https://a.example/x?a=1#top), https://b.example/x?b=2, and https://c.example/x?c=3.";
-        let original = app.ed.to_otl();
-        for (answers, expected) in [
-            ("s n", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
-            ("k a", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
-            ("a", "See (https://a.example/x#top), https://b.example/x, and https://c.example/x."),
-            ("n", text),
-        ] {
-            app.paste(text);
-            let shown = draw(&mut app, 20, 3);
-            assert!(shown.rows[0].contains("S strip  K keep"));
-            assert!(shown.rows[1].contains("A all  N none"));
-            assert!(shown.rows[2].contains("1/3"));
-            assert_eq!(app.ed.to_otl(), original);
-            keys(&mut app, answers);
-            assert!(app.query_review.is_none());
-            let note = app.ed.headlines()[0].note.clone().unwrap();
-            let note = String::from_utf8(note).unwrap();
-            assert_eq!(note.trim_end_matches("\r\n").replace("\r\n", " "), expected);
-            keys(&mut app, "a-bksp");
-            assert_eq!(app.ed.to_otl(), original);
-        }
-        app.paste(text);
-        keys(&mut app, "s");
-        assert!(draw(&mut app, 80, 6).rows[2].contains("2/3 b.example/x"));
-        app.paste("another paste");
-        keys(&mut app, "esc");
-        assert!(app.query_review.is_none());
-        assert_eq!(app.ed.to_otl(), original);
-
-        app.plainer = Box::new(|chars| {
-            assert_eq!(chars, ['“', '”']);
-            Some(vec!["\"".into(), "\"".into()])
-        });
-        app.paste("See “https://a.example/x?a=1#top”.");
-        keys(&mut app, "s");
-        assert_eq!(
-            app.ed.headlines()[0].note.as_deref(),
-            Some(&b"See \"https://a.example/x#top\"."[..])
-        );
-        keys(&mut app, "a-bksp");
-
-        // A paste into a search field leaves the query as part of the search.
-        keys(&mut app, "f10");
-        app.paste("https://a.example/x?a=1");
-        assert!(app.query_review.is_none());
-        assert!(draw(&mut app, 80, 6).rows[0].contains("Arg: https://a.example/x?a=1"));
-    }
-
-    #[test]
-    fn insert_reviews_urls_without_changing_the_session_clipboard() {
-        let (mut app, scratch) = app("insert-url");
-        let url = format!("https://a.example/{}?q=1#top", "x".repeat(300));
-        let original = url.clone();
-        app.clipboard = Box::new(move || Ok(format!("{original}\r\n")));
-        keys(&mut app, "c-v");
-        assert!(app.query_review.is_none() && app.asking.is_none());
-        keys(&mut app, "ins");
-        assert!(app.query_review.is_some() && !app.ed.changed());
-        keys(&mut app, "s");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls(), [url.replace("?q=1", "")]);
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
-        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        keys(&mut app, "a-bksp c-c");
-        assert_eq!(app.copied.take(), Some(url.clone()));
-        assert!(!app.ed.changed());
-        keys(&mut app, "f9 ins k");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls(), [url]);
-        keys(&mut app, "a-bksp");
-        assert!(!app.ed.changed());
-        let long = format!("https://b.example/{}", "y".repeat(300));
-        app.ed.import_clipboard(&format!("  {long} ")).unwrap();
-        keys(&mut app, "a b c home right f10 right ins");
-        assert_eq!(app.ed.urls(), [long]);
-        keys(&mut app, "a-bksp");
-        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"abc"[..]));
-    }
-
-    #[test]
-    fn query_review_keeps_original_note_bytes_outside_stripped_queries() {
-        let (mut app, _scratch) = app("insert-note-bytes");
-        // A real note can have tabs that display as spaces. The CP437 é
-        // takes two UTF-8 bytes in the preview but only one in the note.
-        let original = b"\x82\thttps://a.example/?x=1\r\nhttps://b.example/?y=2";
-        keys(&mut app, "f9");
-        app.ed
-            .paste("é https://a.example/?x=1\nhttps://b.example/?y=2")
-            .unwrap();
-        keys(&mut app, "esc");
-        let mut bytes = app.ed.to_otl();
-        let at = bytes.windows(3).position(|w| w == b"\x82 h").unwrap();
-        bytes[at + 1] = b'\t';
-        app.ed = Editor::from_otl(&bytes).unwrap();
-        keys(&mut app, "f9 kp-center");
-        for _ in 0..original.len() - 1 {
-            keys(&mut app, "right");
-        }
-        keys(&mut app, "kp+ esc down f9 ins n");
-        assert_eq!(
-            app.ed.current().unwrap().note.as_deref(),
-            Some(&original[..])
-        );
-        keys(&mut app, "a-bksp ins a");
-        assert_eq!(
-            app.ed.current().unwrap().note.as_deref(),
-            Some(&b"\x82\thttps://a.example/\r\nhttps://b.example/"[..])
-        );
-    }
-
-    #[test]
-    fn insert_url_choices_respect_selections_fields_and_cancel() {
-        let (mut app, _scratch) = app("insert-choice");
-        app.ed.import_clipboard("https://a.example").unwrap();
-        keys(&mut app, "kp-center right ins");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
-        assert_eq!(app.ed.urls(), ["https://a.example"]);
-        assert!(!app.ed.argument_active());
-        keys(&mut app, "a-bksp home");
-        assert!(app.ed.urls().is_empty());
-        let text = "https://b.example/?x=1 and https://c.example/?y=1";
-        app.ed.import_clipboard(text).unwrap();
-        keys(&mut app, "f10 ins");
-        assert_eq!(app.ed.argument_field().unwrap().text, text.as_bytes());
-        assert!(app.query_review.is_none());
-        keys(&mut app, "esc f10 right ins s esc");
-        assert!(app.ed.argument_active());
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
-        keys(&mut app, "ins a");
-        assert_eq!(
-            app.ed.current().unwrap().text,
-            b"https://b.example/ and https://c.example/ top"
-        );
-        keys(&mut app, "a-bksp c-c");
-        assert_eq!(app.copied.as_deref(), Some(text));
-        assert_eq!(app.ed.current().unwrap().text, b"A top");
     }
 
     #[test]
@@ -5840,7 +4760,7 @@ mod tests {
     fn cliptext_cannot_answer_a_confirmation() {
         let (mut app, _scratch) = app("confirm");
         keys(&mut app, "x c-k q a-y");
-        assert_eq!(app.asking, Some(Asking::Abandon));
+        assert!(matches!(app.asking, Some(Asking::Abandon)));
         assert!(!app.leaving && app.ed.changed());
         keys(&mut app, "n");
         assert!(app.asking.is_none());
@@ -5905,9 +4825,9 @@ mod tests {
     fn f2_follows_a_wiki_word() {
         let (mut app, _scratch) = app("wiki");
         let opened = opened(&mut app);
-        keys(&mut app, "O T L space down end space O T L");
-        assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
-        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
+        keys(&mut app, "O t L space down end space O t L");
+        assert_eq!(app.ed.headlines()[0].text, b"OtL A top");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OtL");
         // The word is in the WikiWords' color where it is a link, and so
         // is the first word of the headline it leads to, since the cursor is
         // behind the link (that one is in reverse video, which has a test of
@@ -5935,7 +4855,7 @@ mod tests {
 
         // Several headlines begin with the word: they are listed in the
         // outline's place, and `enter` goes to the chosen one.
-        keys(&mut app, "c-pgdn home O T L space c-pgup down end f2");
+        keys(&mut app, "c-pgdn home O t L space c-pgup down end f2");
         assert!(app.choices.is_some());
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
@@ -5943,30 +4863,31 @@ mod tests {
             "{}",
             rows[0]
         );
-        assert_eq!(rows[1..4], ["  OTL A top", "  OTL F open leaf", ""]);
+        assert_eq!(rows[1..4], ["  OtL A top", "  OtL F open leaf", ""]);
         keys(&mut app, "down enter");
         assert!(app.choices.is_none());
         assert_eq!(app.ed.line_and_level(), Some((7, 1)));
 
         // No headline begins with the word, and the note has no URL: `f2`
         // asks, and Y makes the headline at the outline's end.
-        keys(&mut app, "end space P D F f2");
-        assert_eq!(app.asking, Some(Asking::MakeHeadline));
+        keys(&mut app, "end space P d F f2");
+        assert!(matches!(app.asking, Some(Asking::MakeHeadline)));
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
-            rows[0].contains("No headline begins with PDF. Make one? (Y/N)"),
+            rows[0].contains("No headline begins with PdF. Make one? (Y/N)"),
             "{}",
             rows[0]
         );
         keys(&mut app, "y");
-        assert_eq!(app.asking, None);
+        assert!(app.asking.is_none());
         assert_eq!(app.ed.headlines().len(), 8);
-        assert_eq!(app.ed.headlines()[7].text, b"PDF");
+        assert_eq!(app.ed.headlines()[7].text, b"PdF");
         assert_eq!(app.ed.line_and_level(), Some((8, 1)));
-        assert_eq!(app.message, "Made the headline PDF, at the outline's end");
+        assert_eq!(app.message, "Made the headline PdF, at the outline's end");
         // N makes none.
-        keys(&mut app, "space X Y f2 n");
-        assert_eq!((app.asking, app.ed.headlines().len()), (None, 8));
+        keys(&mut app, "space X y Y f2 n");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.headlines().len(), 8);
         assert_eq!(opened.borrow().len(), 1);
     }
 
@@ -5977,8 +4898,8 @@ mod tests {
     #[test]
     fn a_wiki_word_is_amber_and_one_without_a_headline_has_an_amber_line() {
         let (mut app, _scratch) = app("wiki-amber");
-        keys(&mut app, "O T L space down end space O T L space P D F");
-        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL PDF");
+        keys(&mut app, "O t L space down end space O t L space P d F");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OtL PdF");
         let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
         app.look = Look::new(Some(DARK));
         let amber = app.look.changed.fg.expect("the dot has a color");
@@ -6017,12 +4938,12 @@ mod tests {
 
         // In a note's window too.
         app.look = Look::new(Some(DARK));
-        keys(&mut app, "f9 a space X Y space O T L");
+        keys(&mut app, "f9 a space X y Y space O t L");
         let (buffer, _) = cells(&mut app, 60, 12);
         let lines = where_cells(&buffer, underlined);
-        assert_eq!(lines, (2..4).map(|x| (x, 1)).collect::<Vec<_>>());
+        assert_eq!(lines, (2..5).map(|x| (x, 1)).collect::<Vec<_>>());
         assert_eq!(buffer[(2, 1)].underline_color, amber);
-        let link = &buffer[(5, 1)];
+        let link = &buffer[(6, 1)];
         assert_eq!((link.fg, underlined(link)), (amber, false));
     }
 
@@ -6032,9 +4953,9 @@ mod tests {
     #[test]
     fn the_headline_that_a_wiki_word_leads_to_is_set_off() {
         let (mut app, _scratch) = app("wiki-target");
-        keys(&mut app, "O T L space down end space O T L");
-        assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
-        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
+        keys(&mut app, "O t L space down end space O t L");
+        assert_eq!(app.ed.headlines()[0].text, b"OtL A top");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OtL");
         app.look = Look::new(Some(DARK));
         let amber = app.look.wiki.fg.expect("a WikiWord has a color");
         let set_off = |app: &mut App, color: Color| {
@@ -6085,7 +5006,7 @@ mod tests {
             (&app.message[..], app.refused),
             ("No place to go forward to", true)
         );
-        keys(&mut app, "O T L space down end space O T L f2");
+        keys(&mut app, "O t L space down end space O t L f2");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         keys(&mut app, "a-left");
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
@@ -6094,7 +5015,7 @@ mod tests {
         keys(&mut app, "a-right");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         // From a note's window, which opens again on the way back.
-        keys(&mut app, "f9 a s k space O T L f2");
+        keys(&mut app, "f9 a s k space O t L f2");
         assert!(app.ed.note().is_none());
         keys(&mut app, "a-left");
         let note = app.ed.note().expect("the note's window is open again");
@@ -6338,7 +5259,7 @@ mod tests {
     fn an_overlong_wikiword_cannot_create_a_truncated_target() {
         let (mut app, _scratch) = app("long-word");
         keys(&mut app, "f10");
-        let word = "A".repeat(300);
+        let word = "AbA".repeat(100);
         app.paste(&word);
         keys(&mut app, "f2");
         assert!(app.asking.is_none());
@@ -6872,7 +5793,10 @@ mod tests {
         let (mut app, scratch) = app("cancel-exit");
         fs::write(&scratch.path, b"external change").unwrap();
         keys(&mut app, "f9 a c-4");
-        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Leave)));
+        assert!(matches!(
+            app.asking,
+            Some(Asking::Overwrite(AfterSave::Leave))
+        ));
         keys(&mut app, "esc b a-bksp");
         assert!(app.ed.note().is_some() && !app.ed.changed());
         assert!(app.ed.current().unwrap().note.is_none());
@@ -6884,7 +5808,10 @@ mod tests {
         let (mut app, scratch) = app("overwrite");
         fs::write(&scratch.path, b"someone else wrote this meanwhile").unwrap();
         keys(&mut app, "c-kp- f10 f10 f10 f2");
-        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Stay)));
+        assert!(matches!(
+            app.asking,
+            Some(Asking::Overwrite(AfterSave::Stay))
+        ));
         assert_eq!(
             fs::read(&scratch.path).unwrap(),
             b"someone else wrote this meanwhile"
@@ -6897,7 +5824,10 @@ mod tests {
         // Ctrl+4 asks the same. Esc cancels the exit along with the save.
         app.ed.set_changed(true);
         keys(&mut app, "c-4");
-        assert_eq!(app.asking, Some(Asking::Overwrite(AfterSave::Leave)));
+        assert!(matches!(
+            app.asking,
+            Some(Asking::Overwrite(AfterSave::Leave))
+        ));
         keys(&mut app, "esc esc");
         assert!(!app.leaving && app.asking.is_none() && app.ed.changed());
         keys(&mut app, "c-4 y");
@@ -6908,5 +5838,47 @@ mod tests {
             scratch.kept(),
             [b"someone else wrote this meanwhile".to_vec()]
         );
+    }
+    #[test]
+    fn overwriting_an_export_rechecks_the_version_and_backs_it_up() {
+        let (mut app, scratch) = app("overwrite-export");
+        keys(&mut app, "c-k w b enter");
+        let path = scratch.dir.join("b.OTL");
+        let other = Editor::new().to_otl();
+        keys(&mut app, "x c-k w b enter");
+        assert!(matches!(app.asking, Some(Asking::Export { .. })));
+        assert!(OutlineFile::open(&path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_some());
+        fs::write(&path, &other).unwrap();
+        keys(&mut app, "y");
+        assert!(matches!(app.asking, Some(Asking::Export { .. })));
+        assert_eq!(fs::read(&path).unwrap(), other);
+        keys(&mut app, "y");
+        assert_eq!(fs::read(&path).unwrap(), app.ed.to_otl());
+        assert!(app.ed.changed());
+        assert_eq!(
+            fs::read(otl::versions::kept(&path).unwrap()[0].path.clone()).unwrap(),
+            other
+        );
+        keys(&mut app, "c-k w T enter");
+        assert!(app.refused && app.ed.prompt().is_some());
+    }
+
+    #[test]
+    fn recovery_reports_invalid_nonregular_and_missing_versions() {
+        let (mut app, scratch) = app("recovery-gap");
+        let dir = scratch.dir.join(".kbackup");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("T.OTL.20260101_000000"), b"bad").unwrap();
+        std::os::unix::fs::symlink(&scratch.path, dir.join("T.OTL.20260101_000001")).unwrap();
+        fs::create_dir(dir.join("T.OTL.20260101_000002")).unwrap();
+        keys(&mut app, "a-h");
+        assert!(app.message.contains("3 unreadable of 4"), "{}", app.message);
+        fs::remove_file(&scratch.path).unwrap();
+        keys(&mut app, "a-h");
+        assert!(app.message.contains("Current file missing"));
     }
 }

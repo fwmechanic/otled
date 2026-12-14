@@ -289,10 +289,7 @@ pub fn note_lines<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<NoteLine<'a>> {
         if note.is_empty() {
             return Vec::new();
         }
-        let ends = note.strip_suffix(b"\n").unwrap_or(note);
-        ends.split(|&b| b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .collect()
+        crate::note::lines_of(note.strip_suffix(b"\r\n").unwrap_or(note))
     };
     let (old, new) = (lines(old), lines(new));
     let mut out = Vec::new();

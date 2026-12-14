@@ -1,5 +1,5 @@
-//! otled: an editor for .OTL files that works as the SideKick Plus outliner does.
-//! So far it shows an outline, moves through it, and opens and closes headlines.
+//! Terminal outliner for Sidekick Plus files. Open the outline and its
+//! session lock before handing input, display and saves to the application.
 
 mod app;
 mod file;
