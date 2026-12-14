@@ -49,12 +49,65 @@ pub(crate) struct Put {
     pub cursor: (usize, usize),
 }
 
+// Snapshots of note histories share immutable tails. Copying an entire
+// stack per visit makes even a fixed-size note take quadratic space.
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct Stack<T> {
+    top: Option<Arc<Entry<T>>>,
+    len: usize,
+}
+#[derive(Clone)]
+struct Entry<T> {
+    value: T,
+    next: Option<Arc<Entry<T>>>,
+}
+
+impl<T> std::fmt::Debug for Stack<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stack").field("len", &self.len).finish()
+    }
+}
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        // Release long histories without recursing.
+        while let Some(entry) = self.top.take().and_then(Arc::into_inner) {
+            self.top = entry.next;
+        }
+    }
+}
+impl<T> Stack<T> {
+    fn new() -> Self {
+        Self { top: None, len: 0 }
+    }
+    fn last(&self) -> Option<&T> {
+        self.top.as_ref().map(|v| &v.value)
+    }
+    fn push(&mut self, value: T) {
+        self.top = Some(Arc::new(Entry {
+            value,
+            next: self.top.take(),
+        }));
+        self.len += 1;
+    }
+    fn pop(&mut self) -> Option<T>
+    where
+        T: Clone,
+    {
+        let entry = Arc::unwrap_or_clone(self.top.take()?);
+        self.top = entry.next;
+        self.len -= 1;
+        Some(entry.value)
+    }
+}
+
 /// The changes made to one list of lines, the latest last, and those taken back
 /// since the latest: what `a-bksp` takes back and `as-bksp` puts back.
 #[derive(Debug, Clone)]
 pub(crate) struct History<T> {
-    done: Vec<Change<T>>,
-    undone: Vec<Change<T>>,
+    done: Stack<Change<T>>,
+    undone: Stack<Change<T>>,
     /// Set while one typed character follows another, to how many changes there
     /// were when the first was typed: all of them make one change, the one
     /// after those.
@@ -66,8 +119,8 @@ pub(crate) struct History<T> {
 impl<T> Default for History<T> {
     fn default() -> History<T> {
         History {
-            done: Vec::new(),
-            undone: Vec::new(),
+            done: Stack::new(),
+            undone: Stack::new(),
             typing: None,
             was_typing: None,
         }
@@ -91,7 +144,7 @@ impl<T: Kept> History<T> {
     /// The key types a character: with those typed right before it, it makes
     /// one change.
     pub(crate) fn typed(&mut self) {
-        self.typing = self.was_typing.take().or(Some(self.done.len()));
+        self.typing = self.was_typing.take().or(Some(self.done.len));
     }
 
     /// A change is made: `old` were the lines and `from` the cursor's place
@@ -119,7 +172,7 @@ impl<T: Kept> History<T> {
         to: (usize, usize),
     ) -> bool {
         debug_assert!(edit != Edit::InPlace || old.len() == new.len());
-        if self.typing.is_some_and(|start| self.done.len() > start) {
+        if self.typing.is_some_and(|start| self.done.len > start) {
             // Back to the lines as they were before the first typed character.
             let typed = self.done.pop().expect("there is a change");
             old.splice(typed.at..typed.at + typed.after.len(), typed.before);
@@ -148,7 +201,7 @@ impl<T: Kept> History<T> {
         if again {
             self.undone.pop();
         } else {
-            self.undone.clear();
+            self.undone = Stack::new();
         }
         self.done.push(change);
         again
@@ -157,13 +210,13 @@ impl<T: Kept> History<T> {
     /// How many changes are made and not taken back.
     #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
-        self.done.len()
+        self.done.len
     }
 
     /// Whether a change is taken back that can be put back.
     #[cfg(test)]
     pub(crate) fn has_undone(&self) -> bool {
-        !self.undone.is_empty()
+        self.undone.len != 0
     }
 
     /// Take back the latest change: the lines it left give way to those it
@@ -239,6 +292,23 @@ impl<T: Kept> Change<T> {
             cursor,
         })
     }
+}
+
+#[test]
+fn snapshots_share_tails_and_undo_branches_are_independent() {
+    let mut stack = Stack::new();
+    for n in 0..100_000 {
+        stack.push(n);
+    }
+    let mut branch = stack.clone();
+    assert_eq!(branch.pop(), Some(99_999));
+    branch.push(0);
+    assert_eq!(stack.last(), Some(&99_999));
+    assert_eq!(branch.last(), Some(&0));
+    assert!(Arc::ptr_eq(
+        stack.top.as_ref().unwrap().next.as_ref().unwrap(),
+        branch.top.as_ref().unwrap().next.as_ref().unwrap()
+    ));
 }
 
 #[cfg(test)]
