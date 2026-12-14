@@ -52,6 +52,7 @@
 ## Build, Test, and Development Commands
 - Makefile (preferred):
   - Build: `make build` (use `RELEASE=0` for debug). Binary path: `make binpath`.
+  - Development and test builds omit debug symbols by default. Debug assertions and overflow checks stay enabled. For a build with full debug information, run `CARGO_PROFILE_DEV_DEBUG=2 cargo build`.
   - Run: `make run ARGS='--canon path/to/file.OTL'`
   - JSON: `make json FILE=path/to/file.OTL`
   - Diff: `make diff PREV=prev.OTL CURR=curr.OTL` (what differs between two versions, headline by headline; for the raw fields, `diff` two `--canon` outputs)

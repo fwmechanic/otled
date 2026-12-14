@@ -26,3 +26,7 @@ crossterm = { git = "https://github.com/fwmechanic/crossterm", rev = "8e935c6fd5
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Reduce disk use for development and test builds.
+[profile.dev]
+debug = 0
