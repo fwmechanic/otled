@@ -5284,6 +5284,13 @@ mod tests {
         if ed.prompt.is_some() || ed.notice.is_some() || key.alt {
             return key;
         }
+        if ed.note.is_none() && ed.prefix.is_none() && key.ctrl && !key.shift {
+            match key.base {
+                Base::Left => return Key::parse("s-tab").unwrap(),
+                Base::Right => return Key::parse("tab").unwrap(),
+                _ => {}
+            }
+        }
         let Base::Char(c) = key.base else { return key };
         let name = match (ed.prefix.map(|k| k.base), c.to_ascii_lowercase()) {
             (Some(Base::Char('q')), 'r') => "c-pgup",
@@ -5870,7 +5877,7 @@ mod tests {
         );
         // While SKPlus's box is up, a paste does nothing, and the box stays.
         let mut ed = Editor::new();
-        keys(&mut ed, "c-left");
+        keys(&mut ed, "s-tab");
         assert!(ed.notice().is_some());
         assert_eq!(ed.paste("text"), Ok(Pasted::Nothing));
         assert!(ed.notice().is_some());
@@ -8695,6 +8702,26 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_arrows_move_and_select_words_in_headlines_and_notes() {
+        let mut ed = dotted(&["Parent", ".one two three"]);
+        keys(&mut ed, "down home");
+        for in_note in [false, true] {
+            if in_note {
+                keys(&mut ed, "f9 text:one space text:two space text:three home");
+            }
+            keys(&mut ed, "c-right");
+            assert_eq!(ed.cursor_place().at, 4);
+            keys(&mut ed, "c-left");
+            assert_eq!(ed.cursor_place().at, 0);
+            keys(&mut ed, "f10 c-right c-right c-left");
+            assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("one ".into())]);
+            keys(&mut ed, "end f10 c-left");
+            assert_eq!(keys(&mut ed, "c-c"), [Outcome::Export("three".into())]);
+            assert_eq!(ed.current().unwrap().level, 1);
+        }
+    }
+
+    #[test]
     fn arg_motion_uses_the_original_anchor_in_both_directions() {
         fn line(ed: &Editor) -> &[u8] {
             ed.note().map_or_else(|| ed.text(), |note| &note.lines()[0])
@@ -9873,10 +9900,10 @@ mod tests {
         let mut ed = Editor::new();
         keys(
             &mut ed,
-            "text:A a-enter text:a1 enter text:a2 enter c-left text:B",
+            "text:A a-enter text:a1 enter text:a2 enter s-tab text:B",
         );
         keys(&mut ed, "a-enter text:b1 enter text:b2 a-enter text:deep");
-        keys(&mut ed, "enter c-left c-left text:C");
+        keys(&mut ed, "enter s-tab s-tab text:C");
         assert_eq!(
             shape(&ed),
             ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "C"]
@@ -10180,7 +10207,7 @@ mod tests {
 
         // Promoted, a headline is beside its part's first, and moves above it.
         let mut ed = parts_hoisted();
-        keys(&mut ed, "down c-left");
+        keys(&mut ed, "down s-tab");
         assert_eq!(in_sight(&ed), ["a1", "b2", "deep"]);
         keys(&mut ed, "c-up");
         assert_eq!(in_sight(&ed), ["a1", "deep", "b2"]);
@@ -10231,7 +10258,7 @@ mod tests {
             ("", "c-up", Outcome::AcrossParts),
             ("up", "c-down", Outcome::AcrossParts),
             // `b2` under `a1`.
-            ("", "c-right", Outcome::PartsFirst),
+            ("", "tab", Outcome::PartsFirst),
             // `b2` joined to `a1`, from either of the two.
             ("home", "bksp", Outcome::AcrossParts),
             ("up end", "c-bksp", Outcome::AcrossParts),
@@ -10254,7 +10281,7 @@ mod tests {
         // it, and no further.
         let mut ed = parts_hoisted();
         assert_eq!(
-            keys(&mut ed, "down c-left c-up c-up"),
+            keys(&mut ed, "down s-tab c-up c-up"),
             [
                 Outcome::Done,
                 Outcome::Done,
@@ -10271,8 +10298,8 @@ mod tests {
     fn of_two_headlines_alike_the_cursor_s_goes() {
         let alike = || {
             let mut ed = Editor::new();
-            keys(&mut ed, "text:P a-enter text:x enter c-left text:Q");
-            keys(&mut ed, "a-enter text:x enter c-left text:R");
+            keys(&mut ed, "text:P a-enter text:x enter s-tab text:Q");
+            keys(&mut ed, "a-enter text:x enter s-tab text:R");
             assert_eq!(shape(&ed), ["P", ".x", "Q", ".x", "R"]);
             keys(&mut ed, "c-k l up c-k l up up c-k l c-k [");
             assert_eq!(
@@ -10541,7 +10568,7 @@ mod tests {
             &mut ed,
             "text:OTL enter text:Work a-enter text:read space text:OTL",
         );
-        keys(&mut ed, "a-enter text:now enter c-left c-left text:End");
+        keys(&mut ed, "a-enter text:now enter s-tab s-tab text:End");
         assert_eq!(shape(&ed), ["OTL", "Work", ".read OTL", "..now", "End"]);
         keys(&mut ed, "up up a-[ end");
         assert_eq!(in_sight(&ed), ["read OTL", ".now"]);
@@ -10660,7 +10687,7 @@ mod tests {
             &mut ed,
             "text:OTL enter text:Work a-enter text:read space text:OTL",
         );
-        keys(&mut ed, "a-enter text:now enter c-left c-left text:End");
+        keys(&mut ed, "a-enter text:now enter s-tab s-tab text:End");
         assert_eq!(shape(&ed), ["OTL", "Work", ".read OTL", "..now", "End"]);
         // A hoist inside a hoist, and out of both to the word's headline.
         keys(&mut ed, "up up up a-[ down a-[ end");
@@ -10734,7 +10761,7 @@ mod tests {
 
         // What is typed and made is in the outline, and a headline made
         // beside the hoisted one shows with it.
-        keys(&mut ed, "end text:! enter c-left c-left text:B2");
+        keys(&mut ed, "end text:! enter s-tab s-tab text:B2");
         assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep!", "B2"]);
         assert!(ed.changed());
 

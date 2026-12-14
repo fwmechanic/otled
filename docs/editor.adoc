@@ -46,6 +46,9 @@ and make, cut, join, delete, promote, demote or move headlines.
 |Close all levels |`c-kp-` |`ca--`
 |===
 
+* `c-left` and `c-right` move to the previous or next word in a headline
+  or note. `c-a` and `c-f` do the same.
+* `s-tab` promotes a headline one level. `tab` demotes it one level.
 * At the start of a nonempty headline, `enter` inserts a blank sibling
   above it. Inside the text, `enter` splits at the cursor. The lower
   headline keeps the note and all children. At or beyond the end,
@@ -70,7 +73,7 @@ and make, cut, join, delete, promote, demote or move headlines.
 * Keypad center (`kp-center`, keypad 5 with Num Lock off) or `f10` starts
   Arg. Type an argument on the status line or move the cursor to select
   text. The selection extends from where you started Arg to the cursor.
-* Use `left` and `right` for characters, `c-a` and `c-f` for words,
+* Use `left` and `right` for characters, `c-left` and `c-right` for words,
   or `home` and `end` for the start and end of the line. A headline
   selection stays within that headline.
 * In a note you can also select across lines with `up` and `down`,

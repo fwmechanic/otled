@@ -77,8 +77,8 @@ commands! {
     ScrollDown [NOARG] "c-z" "Scroll Down";
     PreviousChar [NOARG, NULLARG, BOXARG, STREAMARG] "left" "Go to Previous Character";
     NextChar [NOARG, NULLARG, BOXARG, STREAMARG] "right" "Go to Next Character";
-    PreviousWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-a" "Go to Previous Word";
-    NextWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-f" "Go to Next Word";
+    PreviousWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-left, c-a" "Go to Previous Word";
+    NextWord [NOARG, NULLARG, BOXARG, STREAMARG] "c-right, c-f" "Go to Next Word";
     StartOfLine [NOARG, NULLARG, BOXARG, STREAMARG] "home" "Go to Start of Line";
     EndOfLine [NOARG, NULLARG, BOXARG, STREAMARG] "end" "Go to End of Line";
     Date [NOARG] "c-d" "Insert Time & Date at Cursor";
@@ -97,8 +97,8 @@ commands! {
     CloseOneLevel [NOARG] "kp-, a--" "Headline Close One Level";
     OpenAllLevels [NOARG] "c-kp+, ca-=" "Headline Open All Levels";
     CloseAllLevels [NOARG] "c-kp-, ca--" "Headline Close All Levels";
-    Promote [NOARG] "c-left, s-tab" "Headline Promote";
-    Demote [NOARG] "c-right, tab" "Headline Demote";
+    Promote [NOARG] "s-tab" "Headline Promote";
+    Demote [NOARG] "tab" "Headline Demote";
     MoveUp [NOARG] "c-up" "Headline Move Up";
     MoveDown [NOARG] "c-down" "Headline Move Down";
     Note [NOARG] "F9, kp*" "Open/Create Attached Note";

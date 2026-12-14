@@ -6185,7 +6185,7 @@ mod tests {
         keys(&mut app, "c-up");
         assert_eq!(app.message, "That would cross from one part to another");
         assert!(app.refused);
-        keys(&mut app, "c-right");
+        keys(&mut app, "tab");
         assert_eq!(
             app.message,
             "A part's first headline stays on the top level"

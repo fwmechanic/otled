@@ -46,6 +46,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 | Key | In SKPlus | In otled |
 |-----|-----------|----------|
+| `c-left`, `c-right` | promote or demote a headline | previous or next word in a headline or note, as with `c-a` and `c-f` |
 | `c-c` | *Go to Next Screen*, as `pgdn` | export the selection or the session clipboard to the desktop |
 | `c-s` | *Go to Previous Character* | swap the current and next character or reverse a one-line selection |
 | `c-v` | *Options Insert Mode*, as `ins` | import desktop text into the session clipboard |
@@ -67,6 +68,7 @@ on a headline without Arg.
 
 | SKPlus shortcut | Current key |
 |---|---|
+| `c-left`, `c-right` in the outline | `s-tab` to promote, `tab` to demote |
 | `c-e`, `c-x`, `c-s`, `c-d` | `up`, `down`, `left`, `right` |
 | `c-r`, `c-c` | `pgup`, `pgdn` |
 | `c-h`, `c-g`, `c-m` | `bksp`, `del`, `enter` |
