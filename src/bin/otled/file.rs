@@ -96,11 +96,22 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 // The sidecar stays in place across saves and sessions. Only the kernel lock
-// confers ownership. Dropping the file (including on process exit) releases it.
+// confers ownership.
 enum Access {
-    Writer { _lock: File },
+    Writer(File),
     Viewer(String),
     KeptVersion,
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        if let Self::Writer(lock) = self {
+            // A concurrent spawn can hold a duplicate until exec. Unlock
+            // now so reopening the outline needn't wait for that copy to
+            // close. The last close still releases the lock on error or crash.
+            let _ = lock.unlock();
+        }
+    }
 }
 
 impl Access {
@@ -114,7 +125,7 @@ impl Access {
         }
         let sidecar = Self::sidecar(path);
         match Self::lock(&sidecar) {
-            Ok(lock) => Self::Writer { _lock: lock },
+            Ok(lock) => Self::Writer(lock),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 Self::Viewer("Another otled session is editing this outline".into())
             }
@@ -409,7 +420,7 @@ impl OutlineFile {
     /// at every moment either the old one or the new one.
     pub fn save(&mut self, bytes: &[u8], confirmed: bool) -> io::Result<Save> {
         match &self.access {
-            Access::Writer { .. } => {}
+            Access::Writer(_) => {}
             Access::Viewer(reason) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -576,6 +587,27 @@ mod tests {
         assert_eq!(file.save(b"new", true).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(file.versions().unwrap()[0].1, b"six");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_an_outline_releases_its_lock_even_with_an_inherited_descriptor() {
+        let dir = scratch("inherited-lock");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"old").unwrap();
+        let (writer, _) = OutlineFile::open(&path).unwrap();
+        let Access::Writer(lock) = &writer.access else {
+            panic!("first open must acquire the lock");
+        };
+        // Model a child spawned by another thread before exec closes its
+        // copy of the descriptor. Keep the copy alive across the next open.
+        let inherited = lock.try_clone().unwrap();
+        drop(writer);
+        let (next, _) = OutlineFile::open(&path).unwrap();
+        assert_eq!(next.read_only_reason(), None);
+        drop(inherited);
+        let (viewer, _) = OutlineFile::open(&path).unwrap();
+        assert!(viewer.read_only_reason().is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

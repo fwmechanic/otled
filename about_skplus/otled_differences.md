@@ -122,9 +122,10 @@ checks the resulting differences in these recordings.
   outline before its first save. Another session opens a read-only snapshot
   and says why. It can search, copy, and export to a new file. Reopen after
   the writer exits to edit the latest contents.
-- Otled locks a persistent empty sibling named `.NAME.OTL.lock`. The system
-  releases the lock when the editor switches files, exits or crashes. If otled cannot lock
-  the sibling, it shows the reason and opens for browsing.
+- Otled locks a persistent empty sibling named `.NAME.OTL.lock`. It releases
+  the lock when it switches files or exits. The operating system releases
+  the lock after a crash. If otled cannot lock the sibling, it shows the
+  reason and opens for browsing.
 - Every save keeps the version of the file that it replaces, in a folder
   `.kbackup` beside the file, as `NAME.OTL.YYYYMMDD_HHMMSS`: the time (by
   this machine's clock) at which that version was written, which the kept

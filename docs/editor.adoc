@@ -210,8 +210,9 @@ start fresh. To open a reference with the desktop, use `f2`.
 A second opens the last saved outline with *Read-only* on the status line.
 You can browse, search, copy text, and export to a new file. To edit the
 latest version, close the writer and reopen the outline. An empty file such
-as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The system
-releases the lock when the writer switches outlines, exits or crashes.
+as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The writer
+releases the lock when it switches outlines or exits. If it crashes,
+the operating system releases the lock.
 
 == Blocks and hoisting
 
