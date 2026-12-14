@@ -40,9 +40,14 @@ impl Default for Options {
     }
 }
 
-/// The menu's rows: SKPlus's names for its own, and *Notes*. Each is YES or
+/// The menu's rows: SKPlus's names for its own, and *Include Notes*. Each is YES or
 /// NO.
-pub const ROWS: [&str; 4] = ["Ignore Case", "Global Search", "Notes", "Whole Words Only"];
+pub const ROWS: [&str; 4] = [
+    "Ignore Case",
+    "Global Search",
+    "Include Notes",
+    "Whole Words Only",
+];
 
 impl Options {
     /// The options as SKPlus is installed, for the recordings: it asks, works
@@ -319,7 +324,7 @@ mod tests {
             (0..ROWS.len()).map(|row| options.shown(row)).collect()
         };
         assert_eq!(shown(&options), ["YES", "YES", "YES", "NO"]);
-        assert_eq!((ROWS[2], options.shown(ROWS.len())), ("Notes", ""));
+        assert_eq!((ROWS[2], options.shown(ROWS.len())), ("Include Notes", ""));
         for row in 0..=ROWS.len() {
             options.toggle(row);
         }

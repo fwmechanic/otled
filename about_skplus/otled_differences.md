@@ -544,7 +544,7 @@ match through the end of the current hoist or, without a hoist, the
 whole outline. Find uses the same scope. A match stays within a single
 headline or note line.
 
-- Find and *Search Replace* look in the notes too, unless *Notes*
+- Find and *Search Replace* look in the notes too, unless *Include Notes*
   says NO. SKPlus's look in the text of headlines only, and its Notepad has
   search commands of its own inside a note, which are not copied (nor
   recorded): here one search goes through both.
@@ -571,8 +571,8 @@ headline or note line.
     closed while it was made. The outline's undo takes back a replacement
     in a headline.
   - Case and whole-word matching apply to notes and headlines alike.
-- *Search Options* has four rows, *Ignore Case*, *Global Search*, *Notes*
-  and *Whole Words Only*. *Notes* is otled's own and starts at YES.
+- *Search Options* has four rows, *Ignore Case*, *Global Search*, *Include Notes*
+  and *Whole Words Only*. *Include Notes* is otled's own and starts at YES.
   Five rows of SKPlus's menu are left out.
   - *Open Headlines*. Find and Replace always include hidden descendants
     and reveal a match by opening its ancestors. The additional match
@@ -642,7 +642,7 @@ headline or note line.
   its four rows with their YES or NO, the cursor's row under the bar. `up`,
   `down`, `enter` and `esc` do what they do in SKPlus's menu.
 - The options start, at each start of otled, as SKPlus has its own as
-  installed, and *Notes* YES. SKPlus's *Options Save Setup*, which keeps
+  installed, and *Include Notes* YES. SKPlus's *Options Save Setup*, which keeps
   them, is not built.
 - The rows show a replacement at once. In SKPlus, after a *Search Replace*
   that did not ask, the rows under its box "Search string not found" still
@@ -1108,7 +1108,7 @@ that move, type and delete in a headline do the same across the note's lines,
 and goes from note to note. It marks a block of headlines, shows and hides
 it, goes to its ends, copies, transfers and deletes it, and writes it to a
 file of its own. It finds and replaces text in headlines and in notes,
-with three of SKPlus's eight Search Options plus *Notes*, and types
+with three of SKPlus's eight Search Options plus *Include Notes*, and types
 the time and date. And it has what SKPlus does not:
 the sections above.
 

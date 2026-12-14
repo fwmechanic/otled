@@ -4331,7 +4331,7 @@ mod tests {
             [
                 "  Ignore Case           YES",
                 "  Global Search         YES",
-                "  Notes                 YES",
+                "  Include Notes         YES",
                 "  Whole Words Only      NO",
                 ""
             ]
@@ -4349,7 +4349,7 @@ mod tests {
             rows[1..],
             [
                 "  Global Search         YES",
-                "  Notes                 YES",
+                "  Include Notes         YES",
                 "  Whole Words Only      YES",
             ]
         );
@@ -4448,7 +4448,7 @@ mod tests {
         let note = app.ed.current().and_then(|h| h.note.clone());
         assert_eq!(note, Some(url.into_bytes()));
 
-        // With Notes NO the notes are left out.
+        // Turning off Include Notes excludes note text.
         keys(
             &mut app,
             "esc c-q o down down enter esc c-pgup f10 m i d f3",

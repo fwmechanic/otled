@@ -73,7 +73,7 @@ impl Lost {
     }
 
     /// One of its headlines has the text, in what it says or (with the Search
-    /// Option *Notes*) in a line of its note, as a search with these options
+    /// Option *Include Notes*) in a line of its note, as a search with these options
     /// finds it.
     pub fn has(&self, text: &[u8], options: &search::Options) -> bool {
         let found = |all: &[u8]| search::find(all, text, 0, options).is_some();

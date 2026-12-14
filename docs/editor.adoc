@@ -259,7 +259,7 @@ Each match stays within a single headline or a single line of a note.
   Each `a` groups all its replacements into one outline undo step, even
   across branches. If a note is open, close it with `esc` before using `a-bksp`
   to undo the whole batch.
-* `c-q o` offers *Ignore Case*, *Global Search*, *Notes* and *Whole Words
+* `c-q o` offers *Ignore Case*, *Global Search*, *Include Notes* and *Whole Words
   Only*. Global Search starts Replace at the first headline in scope
   when the outline is in view. With it off, or from an open note,
   Replace starts at the cursor. Find always searches from the cursor.

@@ -6323,7 +6323,7 @@ mod tests {
         assert_eq!(outcomes.last(), Some(&forward_find("apple no", false)));
     }
 
-    /// The Search Options hold for notes as for headlines, and *Notes* NO
+    /// The Search Options hold for notes as for headlines, and *Include Notes* NO
     /// leaves the notes out, as SKPlus does.
     #[test]
     fn the_options_of_a_search_in_notes() {
