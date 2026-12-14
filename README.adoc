@@ -127,9 +127,10 @@ outside test modules and 253 tests in the default suite.
 * *Adversarial review.* A separate, read-only AI agent reviews substantial
   diffs. It receives the task context and checks the diff, call sites, and
   failure paths independently. The implementing agent addresses the
-  findings and reruns the checks. One review found that a refused Replace
-  All across hoisted branches could leave the wrong note active. The fix
-  includes a regression test for the active note and its undo history.
+  findings and reruns the checks. One review found that refusing a
+  Replace All across hoisted branches could leave the wrong note active.
+  Replace All now works across those branches. A regression test checks
+  the active note and undo history in both the note and the outline.
   link:src/outline.rs[Editor and regression tests]
 * *Quality gates.* `make check` runs formatting, Clippy across all targets,
   and tests. link:.github/workflows/check.yml[GitHub Actions] runs the same

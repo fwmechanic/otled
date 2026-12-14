@@ -499,9 +499,6 @@ impl Editor {
         };
         if let Some(place) = found {
             self.land(place);
-            // Landing on a headline may have closed a note. The next find
-            // starts at that headline. Esc inside a note sets up a resume.
-            self.search.resume = None;
             self.keep_last_column_clear();
         }
         Outcome::Find {

@@ -4,9 +4,7 @@
 use crate::format::decode_bytes;
 use regex_lite::{Error as RegexError, Regex, RegexBuilder};
 
-/// The Search Options. otled's menu has six: five of SKPlus's eight, and one
-/// of its own, *Notes*. The three that it leaves out are *Sound alike Words*,
-/// which otled does not have, and the two at the end here.
+/// The four menu settings followed by the SKPlus replay settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// "Helen" finds "HELEN" and "helen" too.
@@ -18,11 +16,6 @@ pub struct Options {
     pub notes: bool,
     /// A match inside a longer word does not count.
     pub whole_words: bool,
-    /// Headlines that do not show are searched as well, and opened when the
-    /// cursor goes to one.
-    pub open_headlines: bool,
-    /// Only the headlines of the marked block are searched.
-    pub marked: bool,
     /// SKPlus's *Ask Before Replace*: *Search Replace* asks at each place
     /// before it replaces. otled always asks (the answer A replaces at every
     /// place that is left), and its menu has no such row; only the
@@ -41,8 +34,6 @@ impl Default for Options {
             global: true,
             notes: true,
             whole_words: false,
-            open_headlines: false,
-            marked: false,
             ask: true,
             times: None,
         }
@@ -51,14 +42,7 @@ impl Default for Options {
 
 /// The menu's rows: SKPlus's names for its own, and *Notes*. Each is YES or
 /// NO.
-pub const ROWS: [&str; 6] = [
-    "Ignore Case",
-    "Global Search",
-    "Notes",
-    "Whole Words Only",
-    "Open Headlines",
-    "Marked Headlines",
-];
+pub const ROWS: [&str; 4] = ["Ignore Case", "Global Search", "Notes", "Whole Words Only"];
 
 impl Options {
     /// The options as SKPlus is installed, for the recordings: it asks, works
@@ -78,8 +62,6 @@ impl Options {
             1 => Some(&mut self.global),
             2 => Some(&mut self.notes),
             3 => Some(&mut self.whole_words),
-            4 => Some(&mut self.open_headlines),
-            5 => Some(&mut self.marked),
             _ => None,
         }
     }
@@ -336,12 +318,12 @@ mod tests {
         let shown = |options: &Options| -> Vec<&str> {
             (0..ROWS.len()).map(|row| options.shown(row)).collect()
         };
-        assert_eq!(shown(&options), ["YES", "YES", "YES", "NO", "NO", "NO"]);
+        assert_eq!(shown(&options), ["YES", "YES", "YES", "NO"]);
         assert_eq!((ROWS[2], options.shown(ROWS.len())), ("Notes", ""));
         for row in 0..=ROWS.len() {
             options.toggle(row);
         }
-        assert_eq!(shown(&options), ["NO", "NO", "NO", "YES", "YES", "YES"]);
+        assert_eq!(shown(&options), ["NO", "NO", "NO", "YES"]);
         // What the menu does not have: otled asks, and has no number of places.
         assert!(options.ask && options.times.is_none());
         let skplus = Options::skplus();

@@ -15,10 +15,19 @@ pub(crate) trait Kept: Clone + PartialEq {
 
 impl Kept for Vec<u8> {}
 
+/// An in-place edit preserves the identity and order of all lines. Equal
+/// lengths alone cannot tell us this, since a move can swap two lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edit {
+    Splice,
+    InPlace,
+}
+
 /// One change: the lines it found, the lines it left in their place, and the
 /// cursor's place before and after (a line and a column).
 #[derive(Debug, Clone)]
 struct Change<T> {
+    edit: Edit,
     /// The first line that changed.
     at: usize,
     before: Vec<T>,
@@ -30,6 +39,7 @@ struct Change<T> {
 /// What taking a change back, or putting it back, did to the lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Put {
+    pub edit: Edit,
     /// The first line that gave way.
     pub at: usize,
     /// How many lines gave way, and how many came in their place.
@@ -92,11 +102,23 @@ impl<T: Kept> History<T> {
     /// back, which is what the answer says.
     pub(crate) fn record(
         &mut self,
+        old: Vec<T>,
+        from: (usize, usize),
+        new: &[T],
+        to: (usize, usize),
+    ) -> bool {
+        self.record_edit(Edit::Splice, old, from, new, to)
+    }
+
+    pub(crate) fn record_edit(
+        &mut self,
+        edit: Edit,
         mut old: Vec<T>,
         mut from: (usize, usize),
         new: &[T],
         to: (usize, usize),
     ) -> bool {
+        debug_assert!(edit != Edit::InPlace || old.len() == new.len());
         if self.typing.is_some_and(|start| self.done.len() > start) {
             // Back to the lines as they were before the first typed character.
             let typed = self.done.pop().expect("there is a change");
@@ -112,6 +134,7 @@ impl<T: Kept> History<T> {
             .count();
         old.truncate(old.len() - same_end);
         let change = Change {
+            edit,
             at,
             before: old.split_off(at),
             after: new[at..new.len() - same_end].to_vec(),
@@ -147,7 +170,7 @@ impl<T: Kept> History<T> {
     /// found. `None` if there is no change to take back.
     pub(crate) fn take_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
         let change = self.done.pop()?;
-        let put = put(lines, change.at, &change.after, &change.before, change.from);
+        let put = change.put(lines, &change.after, &change.before, change.from);
         match put {
             Some(_) => self.undone.push(change),
             None => *self = History::default(),
@@ -158,7 +181,7 @@ impl<T: Kept> History<T> {
     /// Make again the change that was taken back last. `None` if there is none.
     pub(crate) fn put_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
         let change = self.undone.pop()?;
-        let put = put(lines, change.at, &change.before, &change.after, change.to);
+        let put = change.put(lines, &change.before, &change.after, change.to);
         match put {
             Some(_) => self.done.push(change),
             None => *self = History::default(),
@@ -183,26 +206,39 @@ fn are_there<T: Kept>(lines: &[T], at: usize, left: &[T]) -> bool {
         .is_some_and(|now| now.iter().zip(left).all(|(now, left)| now.is(left)))
 }
 
-/// The lines `there` from line `at` on give way to the lines `back`. If the
-/// lines there are others, these are not the lines the changes were made to,
-/// and nothing happens: the changes are then all forgotten.
-fn put<T: Kept>(
-    lines: &mut Vec<T>,
-    at: usize,
-    there: &[T],
-    back: &[T],
-    cursor: (usize, usize),
-) -> Option<Put> {
-    if !are_there(lines, at, there) {
-        return None;
+impl<T: Kept> Change<T> {
+    /// Replace the expected lines with their saved values. A mismatch
+    /// invalidates the history and leaves the lines untouched.
+    fn put(
+        &self,
+        lines: &mut Vec<T>,
+        there: &[T],
+        back: &[T],
+        cursor: (usize, usize),
+    ) -> Option<Put> {
+        let (at, edit) = (self.at, self.edit);
+        if !are_there(lines, at, there) {
+            return None;
+        }
+        if edit == Edit::InPlace {
+            // A batch may span unrelated lines between matches. Preserve their
+            // current state, including marks, folds and private undo histories.
+            for (line, saved) in lines[at..].iter_mut().zip(back) {
+                if !line.is(saved) {
+                    line.clone_from(saved);
+                }
+            }
+        } else {
+            lines.splice(at..at + there.len(), back.iter().cloned());
+        }
+        Some(Put {
+            edit,
+            at,
+            gone: there.len(),
+            came: back.len(),
+            cursor,
+        })
     }
-    lines.splice(at..at + there.len(), back.iter().cloned());
-    Some(Put {
-        at,
-        gone: there.len(),
-        came: back.len(),
-        cursor,
-    })
 }
 
 #[cfg(test)]

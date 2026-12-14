@@ -223,11 +223,18 @@ releases the lock when the writer switches outlines, exits or crashes.
   are in view, and commands and searches act within that view. `a-]` leaves
   the hoist.
 * `c-k [` hoists a marked block. Each part shows its headline and
-  descendants. The editor refuses changes that cross between parts.
+  descendants. Structural edits such as joins and moves stay within
+  one part. Replace All can edit text in several parts at once.
 * `c-k w` exports the marked block, the hoisted headlines, or the whole
   outline to a new `.OTL` file. The destination name must be free.
 
 == Find and replace
+
+Find and Replace search the current hoist, or the whole outline when
+nothing is hoisted. This includes descendants hidden by closed headlines.
+Going to a match opens the branches that hide it. To limit a search to a
+marked block, hoist it with `c-k [`. Marks alone have no effect on search.
+Each match stays within a single headline or a single line of a note.
 
 * `f3` finds forward and `f4` finds backward. With Arg, they search for
   typed text or a single-line selection. An empty Arg uses the whole word
@@ -244,15 +251,20 @@ releases the lock when the writer switches outlines, exits or crashes.
   search term, even when the status line shows only part of it.
 * A match in a note opens its window. Press `esc` to close it, then `f3`
   or `f4` to continue from the note's last cursor position.
-* `c-q a` asks about each replacement through the end of the outline.
+* `c-q a` asks about each replacement through the end of the search scope.
   It offers the last search and replacement texts you entered with `c-q a`.
   Search Replace matches literally, including when the text contains `?`.
-  At the prompt, `a` replaces this match and all remaining matches. `q`
-  ends the operation.
-* `c-q o` sets case and whole-word matching and controls whether to search
-  notes, hidden headlines, or only the marked block. Global Search starts
-  Search Replace at the first headline when the outline is in view.
-  Block sorting and sound-alike search are still unimplemented.
+  Press `y` to replace one match, `n` to skip it, `a` to replace this and
+  all remaining matches, or `q` to stop. Each `y` is one outline undo step.
+  Each `a` groups all its replacements into one outline undo step, even
+  across branches. If a note is open, close it with `esc` before using `a-bksp`
+  to undo the whole batch.
+* `c-q o` offers *Ignore Case*, *Global Search*, *Notes* and *Whole Words
+  Only*. Global Search starts Replace at the first headline in scope
+  when the outline is in view. With it off, or from an open note,
+  Replace starts at the cursor. Find always searches from the cursor.
+
+Block sorting and sound-alike search are still unimplemented.
 
 == Opening and pasting links
 

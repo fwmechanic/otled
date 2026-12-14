@@ -11,7 +11,7 @@ use crate::format::{
     depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
-use crate::history::{History, Kept, Put};
+use crate::history::{Edit, History, Kept, Put};
 use crate::key::{Base, Key, KeyGroup};
 use crate::lost::Lost;
 use crate::note::{self, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
@@ -890,9 +890,8 @@ pub struct Editor {
     /// `as-bksp`. A change is what one key did to the headlines: their texts,
     /// their notes, their levels, which there are and in what order.
     history: History<Headline>,
-    /// The headlines as `history` last saw them, and the cursor's headline and
-    /// column then: after the next key it compares them with what is there
-    /// (`keep`).
+    /// The headlines as `history` last saw them and the cursor's place in
+    /// the whole outline. Store a text offset since hoisting changes indent.
     kept: Vec<Headline>,
     kept_cursor: (usize, usize),
     /// What is out of sight while headlines are hoisted (`a-[`, `c-k [`),
@@ -1095,7 +1094,6 @@ impl Editor {
         if !ed.lines.is_empty() {
             ed.col = ed.text_col(0);
         }
-        ed.kept_cursor = (ed.cur, ed.col);
         ed
     }
 
@@ -1267,7 +1265,7 @@ impl Editor {
             note.end_typing();
             // An open note normally enters the outline's history on close.
             // A save in the middle of a visit needs a history position now.
-            self.keep();
+            self.keep(Edit::Splice);
         }
         self.changed = changed;
         self.marks_changed = false;
@@ -1568,7 +1566,7 @@ impl Editor {
     }
 
     fn do_bring_back(&mut self, lost: &Lost) -> Option<Back> {
-        self.on_whole(false, |ed| ed.bring_back_in_whole(lost))
+        self.on_whole(false, |ed| (ed.bring_back_in_whole(lost), Edit::Splice))
     }
 
     fn bring_back_in_whole(&mut self, lost: &Lost) -> Option<Back> {
@@ -2007,7 +2005,14 @@ impl Editor {
             self.prefix = Some(key);
             Outcome::Prefix
         } else {
-            self.one_step(|ed| ed.do_key(key, input, form))
+            // Replace answers can edit text in several parts, but never
+            // move, insert or remove a headline.
+            let edit = if self.notice == Some(Notice::Replace) {
+                Edit::InPlace
+            } else {
+                Edit::Splice
+            };
+            self.edit_step(edit, |ed| ed.do_key(key, input, form))
         };
         if let Some(word) = here.filter(|_| policy == DatePolicy::OnLeaving) {
             if self.word_here() != Some(word) {
@@ -2224,18 +2229,24 @@ impl Editor {
 
     /// One step: what `act` does to the headlines is one change (`step`).
     fn one_step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
+        self.edit_step(Edit::Splice, act)
+    }
+
+    fn edit_step<T>(&mut self, edit: Edit, act: impl FnOnce(&mut Editor) -> T) -> T {
         let in_note = self.note.is_some() && self.notice.is_none() && self.prompt.is_none();
         let visit = self.note_visit;
         if !in_note {
-            self.keep();
+            self.keep(Edit::Splice);
         }
         self.history.key();
         self.refused = None;
-        let (made, before) = (self.made, self.before());
+        let structure = (edit == Edit::Splice).then(|| (self.made, self.before()));
         let done = act(self);
-        self.follow_parts(made, before);
+        if let Some((made, before)) = structure {
+            self.follow_parts(made, before);
+        }
         if !(in_note && self.note.is_some() && self.note_visit == visit) {
-            self.keep();
+            self.keep(edit);
         }
         done
     }
@@ -2264,34 +2275,45 @@ impl Editor {
     /// last, as they were and as they are, with the cursor's place before and
     /// after. Headlines that were only opened, closed or marked have not
     /// changed.
-    fn keep(&mut self) {
+    fn keep(&mut self, edit: Edit) {
         // The whole outline, with the cursor's place in it: a change made
         // while a headline is hoisted is a change to the outline like any.
+        let cursor = self.history_cursor();
+        let from = std::mem::replace(&mut self.kept_cursor, cursor);
         let now = self.headlines();
-        let cursor = (self.whole(self.cur), self.col);
-        let same = now.len() == self.kept.len()
-            && now.iter().zip(&self.kept).all(|(now, was)| now.is(was));
+        if *now == *self.kept {
+            return;
+        }
+        let mut now = now.into_owned();
+        // The open note owns its undo stack until it closes. Keep it even
+        // when opening the branch to reveal a match was the only change.
+        if let Some(note) = &self.note {
+            now[cursor.0].note_history = note.history_snapshot();
+        }
+        let was = std::mem::replace(&mut self.kept, now);
+        let same = was.len() == self.kept.len()
+            && was.iter().zip(&self.kept).all(|(was, now)| was.is(now));
         if !same {
-            let mut now = now.into_owned();
-            // The open note owns its undo stack until it closes. A snapshot
-            // taken during this visit needs the stack at that exact moment.
-            if let Some(note) = &self.note {
-                now[cursor.0].note_history = note.history_snapshot();
+            if edit == Edit::Splice {
+                self.jumps.follow(&was, &self.kept);
             }
-            let was = std::mem::replace(&mut self.kept, now);
-            self.jumps.follow(&was, &self.kept);
             let again = self
                 .history
-                .record(was, self.kept_cursor, &self.kept, cursor);
+                .record_edit(edit, was, from, &self.kept, cursor);
             if again {
                 // The change that was to be put back next, made by hand (a
                 // date made again of its word): as if it had been put back.
                 self.changed = self.differs_from_save();
             }
-        } else if *now != *self.kept {
-            self.kept = now.into_owned();
         }
-        self.kept_cursor = cursor;
+    }
+
+    fn history_cursor(&self) -> (usize, usize) {
+        if self.lines.is_empty() {
+            (0, 0)
+        } else {
+            (self.whole(self.cur), self.pos())
+        }
     }
 
     /// `a-bksp`: take back the latest change to the outline. The cursor goes
@@ -2300,8 +2322,8 @@ impl Editor {
     /// that is not here.
     fn undo(&mut self) -> Outcome {
         self.on_whole(true, |ed| match ed.history.take_back(&mut ed.lines) {
-            Some(put) => ed.after_put(put),
-            None => Outcome::NothingToUndo,
+            Some(put) => (ed.after_put(put), put.edit),
+            None => (Outcome::NothingToUndo, Edit::Splice),
         })
     }
 
@@ -2309,8 +2331,8 @@ impl Editor {
     /// cursor goes where it was after that change.
     fn redo(&mut self) -> Outcome {
         self.on_whole(true, |ed| match ed.history.put_back(&mut ed.lines) {
-            Some(put) => ed.after_put(put),
-            None => Outcome::NothingToRedo,
+            Some(put) => (ed.after_put(put), put.edit),
+            None => (Outcome::NothingToRedo, Edit::Splice),
         })
     }
 
@@ -2676,8 +2698,9 @@ impl Editor {
     /// outline's own headlines, so what is changed here is changed there.
     ///
     /// Inside one part every command works as it does anywhere, and what it
-    /// makes is at that part's place in the outline afterwards. A command
-    /// that would reach from one part into another, or take a part's first
+    /// makes is at that part's place in the outline afterwards. Replace All
+    /// can edit text in several parts. A structural edit that would reach
+    /// from one part into another, or take a part's first
     /// headline off the top level, is taken back (`follow_parts`), since the
     /// outline has no one place for what it made. `a-]` leaves, and `a-[`
     /// hoists one headline further. SKPlus has no such command.
@@ -2916,8 +2939,10 @@ impl Editor {
         self.keep_last_column_clear();
     }
 
-    /// A command is done: the parts of the hoists are as long as it left
-    /// them. `before` is what was in sight before it, if the innermost hoist
+    /// After a command that can change the structure, adjust the lengths
+    /// of the hoisted parts. Replace answers skip this check because they
+    /// preserve the order, number and levels of all headlines.
+    /// `before` is what was in sight before the command, if the innermost hoist
     /// has several parts: then what the command changed has to be in one of
     /// them, and that part's first headline on the top level still. If not,
     /// the command is taken back, and `key` says why (`Refused`).
@@ -3043,10 +3068,9 @@ impl Editor {
     /// What needs the whole outline is done with it: taking a change back,
     /// putting one back, bringing back a headline that a save took away. The
     /// hoists are left for it, and entered again as far as it left them
-    /// standing: each that has a part whose headlines hold all that changed,
-    /// and the cursor in one of its parts, each part still a headline with
-    /// what is under or beside it. So a change inside the hoist is taken back
-    /// inside it, and one outside it shows in the outline it was made in.
+    /// standing. Each must contain the cursor and every changed headline.
+    /// A structural change must fit in a single part. Text replacements
+    /// can belong to several parts.
     ///
     /// Headlines that came right after a part's last, with nothing going,
     /// are in the part if they are under its first headline. On its level
@@ -3055,9 +3079,9 @@ impl Editor {
     /// In a hoist of several parts, headlines that came where a part was
     /// that has none left are that part's, and with `beside` those that came
     /// right before a part's first, on its level.
-    fn on_whole<T>(&mut self, beside: bool, act: impl FnOnce(&mut Editor) -> T) -> T {
+    fn on_whole<T>(&mut self, beside: bool, act: impl FnOnce(&mut Editor) -> (T, Edit)) -> T {
         if self.hoists.is_empty() {
-            return act(self);
+            return act(self).0;
         }
         // Where each hoist's parts are in the whole outline.
         let mut hoists = Vec::new();
@@ -3073,7 +3097,7 @@ impl Editor {
             self.leave();
         }
         let was = self.lines.clone();
-        let done = act(self);
+        let (done, edit) = act(self);
 
         // What changed: from the first headline that differs to the last.
         let now = &self.lines;
@@ -3093,16 +3117,31 @@ impl Editor {
         let level = |i: usize| whole[i].level;
         for (parts, top, filter) in hoists {
             let (several, count) = (parts.len() > 1, parts.len());
-            // Each part's headlines now, and whether one of the parts holds
-            // what changed.
-            let mut held = nothing;
+            // A replacement may touch several disjoint parts. Keep this
+            // hoist only if every changed headline belongs to it. A later
+            // hoist can exclude a match even when both endpoints are in it.
+            if edit == Edit::InPlace {
+                let mut ranges = parts.iter().peekable();
+                let inside = (first..gone).filter(|&i| !was[i].is(&whole[i])).all(|i| {
+                    while ranges.peek().is_some_and(|(_, end, _)| *end <= i) {
+                        ranges.next();
+                    }
+                    ranges.peek().is_some_and(|(start, _, _)| *start <= i)
+                });
+                if !inside {
+                    break;
+                }
+            }
+            // With the structure intact, all the parts keep their bounds.
+            let fixed = nothing || edit == Edit::InPlace;
+            let mut held = fixed;
             let mut spans = Vec::with_capacity(count);
             for (start, end, part) in parts {
                 // The part with what came in it, and the part behind what
                 // came and went.
                 let grown = || (start, end + came - gone);
                 let after = || (start + came - gone, end + came - gone);
-                let now = if nothing {
+                let now = if fixed {
                     Some((start, end))
                 } else if first < gone {
                     // Headlines went, or changed.
@@ -3198,6 +3237,7 @@ impl Editor {
     /// file holds.
     fn after_put(&mut self, put: Put) -> Outcome {
         let Put {
+            edit,
             at,
             gone,
             came,
@@ -3225,17 +3265,18 @@ impl Editor {
                 up = self.parent(p);
             }
             self.cur = cur;
-            let text_col = self.text_col(cur);
-            self.col = cursor.1.clamp(text_col, text_col + MAX_TEXT_CHARS);
+            self.set_pos(cursor.1.min(MAX_TEXT_CHARS));
             // The window starts on a headline that shows, and has the cursor.
             let showing = self.showing();
             self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
             self.keep_last_row_clear();
             self.keep_last_column_clear();
         }
-        self.jumps.follow(&self.kept, &self.lines);
+        if edit == Edit::Splice {
+            self.jumps.follow(&self.kept, &self.lines);
+        }
         self.kept.clone_from(&self.lines);
-        self.kept_cursor = (self.cur, self.col);
+        self.kept_cursor = self.history_cursor();
         Outcome::Done
     }
 
@@ -3530,17 +3571,15 @@ impl Editor {
         self.lines.iter().map(shows).collect()
     }
 
-    /// The first place at or after `from` where the text searched for is, in
-    /// the headlines the Search Options say to look in: those that show, unless
-    /// *Open Headlines* is on, and only the marked block's with *Marked
-    /// Headlines*. With *Notes*, a headline's note comes after its text, line
-    /// by line; a place does not run over a line's end.
     fn find_replacement_from(&self, from: Place) -> Option<Place> {
         self.find_in(from, Direction::Forward, |line, at| {
             search::find(line, &self.search.replace_text, at, &self.search.options)
         })
     }
 
+    /// The current hoist defines the scope of Find and Replace. Search each
+    /// headline and each enabled note line separately, regardless of marks
+    /// or closed ancestors. Landing on a match reveals its ancestors.
     fn find_in(
         &self,
         from: Place,
@@ -3549,7 +3588,6 @@ impl Editor {
     ) -> Option<Place> {
         let options = &self.search.options;
         let forward = direction == Direction::Forward;
-        let showing = self.showing();
         let heads = if forward {
             from.head..self.lines.len()
         } else {
@@ -3558,11 +3596,6 @@ impl Editor {
         let edge = if forward { 0 } else { usize::MAX };
         direction.first(heads.filter_map(|i| {
             let h = &self.lines[i];
-            let looked_in = (showing[i] || options.open_headlines)
-                && (!options.marked || h.marked && self.block_shown);
-            if !looked_in {
-                return None;
-            }
             let start = Some(from).filter(|from| from.head == i);
             let headline = || {
                 let at = match start {
@@ -3632,6 +3665,9 @@ impl Editor {
         if self.note.is_some() && (at.note.is_none() || at.head != self.cur) {
             self.close_note();
         }
+        // Esc resumes a search in the note. Landing on a new match during
+        // Find or Replace supersedes any continuation from the old note.
+        self.search.resume = None;
         if at.head != self.cur {
             self.jump_to(at.head);
         }
@@ -3657,7 +3693,6 @@ impl Editor {
         }
         let whole = self.search.options.global && self.note.is_none();
         if whole {
-            self.search.resume = None;
             self.land(Place::text(0, 0));
         }
         let from = self
@@ -5981,19 +6016,18 @@ mod tests {
         };
         let installed = *ed.search_options();
         assert!(installed.ignore_case && installed.global && installed.notes);
-        assert!(!installed.whole_words && !installed.open_headlines && !installed.marked);
-        // Six rows. `enter` turns the row's YES or NO over; `down` on the
+        assert!(!installed.whole_words);
+        // Four rows. `enter` turns the row's YES or NO over; `down` on the
         // last row goes to the first, and `up` on the first to the last.
         keys(&mut ed, "enter down down enter");
         assert_eq!(row(&ed), 2);
         assert!(!ed.search_options().ignore_case && !ed.search_options().notes);
-        keys(&mut ed, "down down down enter down");
-        assert!(ed.search_options().marked);
+        keys(&mut ed, "down down");
         assert_eq!(row(&ed), 0);
-        keys(&mut ed, "up enter up enter up enter");
+        keys(&mut ed, "up enter");
         assert_eq!(row(&ed), 3);
         let now = *ed.search_options();
-        assert!(!now.marked && now.open_headlines && now.whole_words && now.global);
+        assert!(now.whole_words && now.global);
         // What SKPlus's menu has besides is not to be had: otled asks before
         // it replaces, and goes on to the outline's end.
         assert!(now.ask && now.times.is_none());
@@ -6319,30 +6353,22 @@ mod tests {
             "esc c-pgup right c-q o enter down down down enter esc f3",
         );
         assert_eq!(place(&ed), (0, Some(0), 11));
-        // The note of a headline that does not show is searched with Open
-        // Headlines only; the headline is then opened up to.
+        // A hidden headline and its note are both searched.
         let mut ed = noted_apples();
         keys(&mut ed, "down down tab up kp- up right");
         assert_eq!(ed.window().len(), 2);
         ed.lines[2].note = Some(b"an apple under pear".to_vec());
         keys(&mut ed, "f10 text:apple f3 f3 f3");
         assert_eq!(place(&ed), (0, Some(2), 16));
-        assert_eq!(keys(&mut ed, "f3"), [forward_find("apple", false)]);
-        // Enable hidden headlines and continue from the note's last match.
-        keys(&mut ed, "esc c-q o down down down down enter esc f3");
+        keys(&mut ed, "esc f3");
         assert_eq!(place(&ed), (2, None, 5));
         keys(&mut ed, "f3");
         assert_eq!(place(&ed), (2, Some(0), 3));
         assert_eq!(ed.window().len(), 3);
-        // With Marked Headlines only the block's notes are.
+        // Marking a block alone does not exclude unmarked notes.
         let mut ed = noted_apples();
-        keys(&mut ed, "down down c-k l c-pgup");
-        ed.lines[2].note = Some(b"an apple of the block".to_vec());
-        keys(
-            &mut ed,
-            "c-q o down down down down down enter esc f10 text:apple f3 f3",
-        );
-        assert_eq!(place(&ed), (2, Some(0), 3));
+        keys(&mut ed, "down down c-k l c-pgup f10 text:apple f3");
+        assert_eq!(place(&ed), (0, Some(0), 4));
     }
 
     /// *Search Replace* in a note asks with the note's window open and tells
@@ -7882,26 +7908,196 @@ mod tests {
     }
 
     #[test]
-    fn refusing_replace_all_restores_the_open_note_and_its_history() {
-        let mut lines = dotted(&["Parent", ".A", ".B", "Tail"]).lines;
+    fn replace_all_in_separate_notes_preserves_the_active_note_and_undo() {
+        let mut lines = dotted(&["Parent", ".A", ".Gap", ".B", "Tail"]).lines;
         lines[1].note = Some(b"cat one".to_vec());
-        lines[2].note = Some(b"cat two".to_vec());
+        lines[2].note = Some(b"cat outside".to_vec());
+        lines[3].note = Some(b"cat two".to_vec());
         let mut ed = Editor::with(lines);
-        keys(&mut ed, "down c-k l down c-k l c-k [");
+        keys(&mut ed, "down c-k l down down c-k l c-k [");
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
         assert_eq!(under(&ed).as_deref(), Some("Parent"));
         keys(&mut ed, "c-pgup c-q a text:cat enter text:dog enter");
         assert_eq!(ed.notice(), Some(Notice::Replace));
-        assert_eq!(keys(&mut ed, "a"), [Outcome::AcrossParts]);
         assert_eq!(place(&ed), (0, Some(0), 0));
-        assert_eq!(ed.note().unwrap().bytes().unwrap(), b"cat one");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(2)]);
         assert!(ed.replacing.is_none() && ed.notice().is_none());
-        keys(&mut ed, "text:Z esc");
-        assert_eq!(ed.headlines()[1].note.as_deref(), Some(&b"Zcat one"[..]));
-        assert_eq!(ed.headlines()[2].note.as_deref(), Some(&b"cat two"[..]));
+        assert_eq!(place(&ed), (1, Some(0), 3));
+        assert_eq!(ed.note().unwrap().bytes().unwrap(), b"dog two");
+        assert_eq!(sound(&ed), Ok(()));
+        keys(&mut ed, "esc");
+        assert_eq!(ed.history.count(), 1);
+        assert_eq!(note_text(&ed, 1), "dog one");
+        assert_eq!(note_text(&ed, 2), "cat outside");
+        assert_eq!(note_text(&ed, 3), "dog two");
         keys(&mut ed, "a-bksp");
-        assert_eq!(ed.headlines()[1].note.as_deref(), Some(&b"cat one"[..]));
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(note_text(&ed, 1), "cat one");
+        assert_eq!(note_text(&ed, 3), "cat two");
         assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(note_text(&ed, 1), "dog one");
+        assert_eq!(note_text(&ed, 3), "dog two");
+        keys(&mut ed, "f9 a-bksp");
+        assert_eq!(ed.note().unwrap().bytes().unwrap(), b"cat two");
+        assert_eq!(note_text(&ed, 1), "dog one");
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn replace_all_in_a_hidden_note_keeps_prior_note_undo_and_resumes_at_the_last_hit() {
+        let mut lines = dotted(&["Parent", ".Child", "Tail cat"]).lines;
+        lines[1].note = Some(b"cat".to_vec());
+        let mut ed = Editor::with(lines);
+        keys(&mut ed, "down f9 text:Z esc up c-kp-");
+        assert_eq!(ed.window().len(), 2);
+        keys(&mut ed, "c-q a text:cat enter text:dog enter a");
+        assert_eq!(place(&ed), (2, None, 8));
+        let found = keys(&mut ed, "f10 text:dog f3");
+        assert_eq!(found.last(), Some(&forward_find("dog", false)));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.cur, 1);
+        assert_eq!(note_text(&ed, 1), "Zcat");
+        keys(&mut ed, "f9 a-bksp");
+        assert_eq!(note_text(&ed, 1), "cat");
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn replace_all_restores_text_columns_when_parts_have_different_indents() {
+        let mut ed = dotted(&["Parent", ".One cat", "gap", "Two", ".three", "..Four cat"]);
+        keys(&mut ed, "down c-k l c-pgdn c-k l c-k [");
+        keys(&mut ed, "c-q a text:cat enter text:dogs enter");
+        assert_eq!(place(&ed), (0, None, 4));
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(2)]);
+        assert_eq!(place(&ed), (1, None, 9));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(place(&ed), (0, None, 4));
+        keys(&mut ed, "as-bksp");
+        assert_eq!(place(&ed), (1, None, 9));
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn find_reveals_closed_descendants_in_both_directions_within_the_hoist() {
+        let mut ed = dotted(&[
+            "outside", "Parent", ".Branch", "..Sienna", ".End", "outside",
+        ]);
+        keys(&mut ed, "down a-[ down c-kp- down c-k l c-pgup");
+        assert_eq!(ed.window().len(), 3);
+        keys(&mut ed, "f10 text:sienna f3");
+        assert_eq!(place(&ed), (2, None, 0));
+        assert_eq!(ed.window().len(), 4);
+        keys(&mut ed, "up c-kp- down f4");
+        assert_eq!(place(&ed), (2, None, 0));
+        assert_eq!(ed.window().len(), 4);
+        for step in keys(&mut ed, "f10 text:outside f3 f4").iter().rev().take(2) {
+            assert!(matches!(step, Outcome::Find { found: false, .. }));
+        }
+        assert!(!ed.changed());
+    }
+
+    #[test]
+    fn replace_all_searches_closed_branches_in_a_nested_filter_and_undo_stays_there() {
+        let mut ed = dotted(&[
+            "red",
+            "Parent",
+            ".A @261207",
+            "..red",
+            ".red gap",
+            ".B red @261207",
+            "red",
+        ]);
+        keys(&mut ed, "down a-[ down c-kp-");
+        assert_eq!(ed.filter(Filter::Today), Outcome::Done);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        keys(&mut ed, "c-pgdn c-q a text:red enter text:blue enter");
+        assert_eq!(place(&ed), (1, None, 0));
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(2)]);
+        let expected = [
+            "red",
+            "Parent",
+            ".A @261207",
+            "..blue",
+            ".red gap",
+            ".B blue @261207",
+            "red",
+        ];
+        assert_eq!(shape(&ed), expected);
+        assert_eq!(shape(&Editor::from_otl(&ed.to_otl()).unwrap()), expected);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+        assert_eq!(in_sight(&ed), ["A @261207", ".red", "B red @261207"]);
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+        assert_eq!(shape(&ed), expected);
+        keys(&mut ed, "a-]");
+        assert_eq!(in_sight(&ed)[0], "Parent");
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_later_folds_and_marks_between_replaced_parts() {
+        let mut ed = dotted(&["red", "gap", ".red", "red"]);
+        keys(
+            &mut ed,
+            "c-k l c-pgdn c-k l c-k [ c-q a text:red enter text:blue enter a",
+        );
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        keys(&mut ed, "a-] c-pgup down c-kp- c-k l");
+        for (key, expected) in [("a-bksp", "red"), ("as-bksp", "blue")] {
+            keys(&mut ed, key);
+            assert_eq!(shape(&ed), [expected, "gap+", ".red", expected]);
+            assert!(ed.lines[1].marked);
+            assert!(!ed.lines[1].open);
+            assert_eq!(sound(&ed), Ok(()));
+        }
+    }
+
+    #[test]
+    fn undo_leaves_a_new_hoist_that_excludes_a_replaced_headline_in_the_middle() {
+        let mut ed = dotted(&["one red", "two red", "three red"]);
+        keys(&mut ed, "c-q a text:red enter text:blue enter a");
+        keys(&mut ed, "c-pgup c-k l down down c-k l c-k [");
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.hoisted(), None);
+        assert_eq!(shape(&ed), ["one red", "two red", "three red"]);
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn replace_all_keeps_completed_changes_as_one_step_when_a_later_part_is_full() {
+        let full = "x".repeat(MAX_TEXT_CHARS);
+        let mut ed = dotted(&["x", "gap x", "x", &full, "x"]);
+        keys(&mut ed, "c-k l down down c-k l down c-k l c-k [");
+        keys(&mut ed, "c-q a x enter y y enter");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::ReplaceFull]);
+        assert_eq!(ed.cur, 2);
+        assert_eq!(shape(&ed), ["yy", "gap x", "yy", &full, "x"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(3)));
+        assert_eq!(shape(&ed), ["x", "gap x", "x", &full, "x"]);
+        assert!(!ed.changed());
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn find_and_replace_do_not_match_across_parts() {
+        for term in ["text:tomcat", "text:tom space text:cat"] {
+            let mut ed = dotted(&["a tom", "gap", "cat b"]);
+            keys(&mut ed, "c-k l down down c-k l c-k [ c-pgup");
+            let outcomes = keys(&mut ed, &format!("f10 {term} f3"));
+            assert!(matches!(
+                outcomes.last(),
+                Some(Outcome::Find { found: false, .. })
+            ));
+            keys(&mut ed, &format!("c-q a {term} enter x enter"));
+            assert_eq!(ed.notice(), Some(NOT_FOUND));
+            assert!(!ed.changed());
+        }
     }
 
     #[test]
@@ -9466,8 +9662,33 @@ mod tests {
         // SKPlus's Search Replace starts at once on `enter` in its first field
         // when it has a replacement from last time; here it asks for both.
         ("replace-remembered", &["file", "rows", "cursor"]),
-        // SKPlus draws what it replaced only once its box is gone.
-        ("replace-all-local", &["rows"]),
+        // Closed branches are always searched. The extra match can also
+        // change where a recorded answer or a replacement limit stops.
+        ("replace-all", &["file"]),
+        (
+            "replace-all-ask",
+            &["box", "line and level", "rows", "bar", "cursor"],
+        ),
+        (
+            "replace-all-ask-no",
+            &["box", "line and level", "rows", "bar", "cursor"],
+        ),
+        ("replace-all-from-middle", &["file"]),
+        // SKPlus also draws what it replaced only once its box is gone.
+        ("replace-all-local", &["file", "rows"]),
+        ("replace-all-local-box-gone", &["file"]),
+        (
+            "replace-local",
+            &["file", "line and level", "rows", "bar", "cursor"],
+        ),
+        (
+            "replace-local-exact",
+            &["file", "line and level", "rows", "bar", "cursor"],
+        ),
+        ("replace-local-previous", &["file", "rows"]),
+        ("replace-whole", &["file"]),
+        // Marking alone no longer restricts a search.
+        ("replace-marked", &["file", "rows"]),
         // SKPlus shows a character it has refused, where the cursor can go no further.
         ("type-limit-append", &["rows"]),
         ("char-right-260-type", &["rows"]),
@@ -9576,10 +9797,9 @@ mod tests {
         ("block-transfer-loses", &["file", "rows", "block"]),
     ];
 
-    /// SKPlus's Search Options menu, for the recordings: otled's own menu has
-    /// other rows (`search::ROWS`). This one has eight, the three that otled
-    /// leaves out among them: *Ask Before Replace* on the third, *Sound alike
-    /// Words* on the fifth (which does nothing here), and *Number of Times*
+    /// SKPlus's eight-row Search Options menu for the recordings. Sound
+    /// alike, Open Headlines and Marked Headlines have no effect here.
+    /// The third row toggles Ask Before Replace and Number of Times is
     /// on the last, where digits are typed, three at most, and `enter` takes
     /// a number that is not 0 and goes to the first row. `down` on the last
     /// row goes to the first, and `up` on the first to the last.
@@ -9614,8 +9834,6 @@ mod tests {
                         1 => &mut options.global,
                         2 => &mut options.ask,
                         3 => &mut options.whole_words,
-                        5 => &mut options.open_headlines,
-                        6 => &mut options.marked,
                         _ => return,
                     };
                     *on = !*on;

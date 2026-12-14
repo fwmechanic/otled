@@ -413,7 +413,7 @@ the window shows the outline's own headlines, not copies.
   that part, is that part's, and is beside it in the outline. A part whose
   headlines are all deleted stays an empty place between the others until
   `a-]`; a change taken back brings its headlines back into it.
-- What would reach from one part into another is taken back at once, and
+- A structural edit that crosses from one part to another is refused, and
   the status line says "That would cross from one part to another": a
   headline moved up or down past its part's edge, a headline joined to the
   next part's first or the previous part's last, a block transferred from
@@ -424,8 +424,11 @@ the window shows the outline's own headlines, not copies.
 - `c-k [` with no block showing says "No block shows", and with a block
   that is all there is in sight "Nothing is outside the block". A block of
   one headline is hoisted as `a-[` hoists that headline.
-- `a-bksp`, `as-bksp` and `a-h` are as in a hoist: what they change inside
-  one part stays in sight, and what they change elsewhere leaves the parts.
+- Replace All can edit text in several parts. One outline Undo reverses
+  that batch. Undo and Redo stay in the hoist if it contains every
+  affected headline and the restored cursor. A structural edit must
+  still fit in one part. Restoring a headline with `a-h` outside the
+  hoist leaves that hoist.
 - `a-left` comes back into the parts from a WikiWord's headline outside
   them, as far as each part's first headline is still there and shows.
 
@@ -537,7 +540,9 @@ tracking the previous position differently for Find and Again
 (`search-previous-find`, `search-previous`, `search-previous-again-not-found`).
 
 *Search Replace* (`c-q a`) keeps its own pair of texts and asks at each
-match through the end of the outline. The Search Options menu has six rows.
+match through the end of the current hoist or, without a hoist, the
+whole outline. Find uses the same scope. A match stays within a single
+headline or note line.
 
 - Find and *Search Replace* look in the notes too, unless *Notes*
   says NO. SKPlus's look in the text of headlines only, and its Notepad has
@@ -565,14 +570,18 @@ match through the end of the outline. The Search Options menu has six rows.
     (`a-bksp`), one replacement at a time, also when the note's window was
     closed while it was made. The outline's undo takes back a replacement
     in a headline.
-  - The other options hold for notes as for headlines: capitals and whole
-    words. The note of a headline that does not show is searched only with
-    *Open Headlines* YES, and with *Marked Headlines* only the notes of the
-    block's headlines are.
-- *Search Options* has six rows: *Ignore Case*, *Global Search*, *Notes*,
-  *Whole Words Only*, *Open Headlines*, *Marked Headlines*. *Notes* is
-  otled's own, and YES when otled starts; with NO a search looks where
-  SKPlus's does. Three rows of SKPlus's menu are left out:
+  - Case and whole-word matching apply to notes and headlines alike.
+- *Search Options* has four rows, *Ignore Case*, *Global Search*, *Notes*
+  and *Whole Words Only*. *Notes* is otled's own and starts at YES.
+  Five rows of SKPlus's menu are left out.
+  - *Open Headlines*. Find and Replace always include hidden descendants
+    and reveal a match by opening its ancestors. The additional match
+    changes the saved text or the prompt and cursor in `replace-all`,
+    `replace-all-ask`, `replace-all-ask-no`, `replace-all-from-middle`,
+    `replace-all-local`, `replace-all-local-box-gone`, `replace-local`,
+    `replace-local-exact`, `replace-local-previous` and `replace-whole`.
+  - *Marked Headlines*. Marks alone have no effect (`replace-marked`).
+    Hoist the block with `c-k [` to search its parts and their descendants.
   - *Ask Before Replace*. otled always asks, and the answer A replaces at
     every place that is left.
   - *Number of Times*, which is 1 as SKPlus is installed: its *Search
@@ -586,7 +595,7 @@ match through the end of the outline. The Search Options menu has six rows.
   said only when it found no place at all. SKPlus says that whenever it
   finds fewer places than *Number of Times* says, unless it went through the
   whole outline and found some.
-- The recordings show what SKPlus does with those three rows. For cases
+- The recordings show what SKPlus does with those rows. For cases
   that replay, the test sets the options as SKPlus is installed and takes the
   recorded keys of SKPlus's menu itself (`SkplusMenu` in `src/outline.rs`).
   otled's own menu cannot ask for any of it. That goes for these, which
@@ -630,7 +639,7 @@ match through the end of the outline. The Search Options menu has six rows.
   what does not fit, and goes on (`replace-too-long`,
   `replace-too-long-full`).
 - *Search Options* is a list in the outline's place, as the list of keys is:
-  its six rows with their YES or NO, the cursor's row under the bar. `up`,
+  its four rows with their YES or NO, the cursor's row under the bar. `up`,
   `down`, `enter` and `esc` do what they do in SKPlus's menu.
 - The options start, at each start of otled, as SKPlus has its own as
   installed, and *Notes* YES. SKPlus's *Options Save Setup*, which keeps
@@ -1098,9 +1107,9 @@ promotes, demotes and moves them. It opens a headline's note, where the keys
 that move, type and delete in a headline do the same across the note's lines,
 and goes from note to note. It marks a block of headlines, shows and hides
 it, goes to its ends, copies, transfers and deletes it, and writes it to a
-file of its own. It finds and
-replaces text in headlines and in notes, with five of SKPlus's eight Search
-Options, and types the time and date. And it has what SKPlus does not:
+file of its own. It finds and replaces text in headlines and in notes,
+with three of SKPlus's eight Search Options plus *Notes*, and types
+the time and date. And it has what SKPlus does not:
 the sections above.
 
 Still left out: *Block Sort*, a copy of the block of another outline,

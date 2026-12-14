@@ -4326,17 +4326,13 @@ mod tests {
             rows[0],
             "═ Search Options: up, down; enter changes, esc goes back ═════════════"
         );
-        // Six rows: SKPlus's Ask Before Replace, Sound alike Words and Number
-        // of Times are not among them, and Notes is otled's own.
         assert_eq!(
-            rows[1..8],
+            rows[1..6],
             [
                 "  Ignore Case           YES",
                 "  Global Search         YES",
                 "  Notes                 YES",
                 "  Whole Words Only      NO",
-                "  Open Headlines        NO",
-                "  Marked Headlines      NO",
                 ""
             ]
         );
@@ -4348,14 +4344,13 @@ mod tests {
         assert_eq!(rows[4], "  Whole Words Only      YES");
         assert_eq!(cursor, (2, 4));
         // In a window too low the list moves up as far as it must.
-        keys(&mut app, "down down");
         let Drawn { rows, cursor, .. } = draw(&mut app, 70, 4);
         assert_eq!(
             rows[1..],
             [
+                "  Global Search         YES",
+                "  Notes                 YES",
                 "  Whole Words Only      YES",
-                "  Open Headlines        NO",
-                "  Marked Headlines      NO",
             ]
         );
         assert_eq!(cursor, (2, 3));

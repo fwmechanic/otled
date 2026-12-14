@@ -150,3 +150,19 @@ movement, then press Delete. Both clipboards keep their contents.
 
 link:editor.adoc[Editor guide] ·
 link:../about_skplus/otled_differences.md[Recorded differences]
+
+== December 14, 2026 | Let the hoist define search scope
+
+Closing a branch used to hide matches from Find and Replace. Both now
+search every branch of the current hoist, or the whole outline without
+a hoist. To search a marked block, hoist it first. This removes the
+Open Headlines and Marked Headlines options.
+
+Replace All used to trigger the same restriction that prevents joining
+two headlines from unrelated branches of a block hoist. Replacements
+preserve each headline's identity and position, so a single outline
+undo step can include matches in several branches. Undo and redo keep
+the hoist when it contains all the changes and the restored cursor.
+
+link:editor.adoc[Editor guide] ·
+link:../src/outline.rs[Search and hoist behavior]
