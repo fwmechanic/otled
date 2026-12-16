@@ -207,3 +207,15 @@ the editor interprets text and leaves existing files untouched.
 link:editor.adoc[Editor guide] ·
 link:../src/command.rs[Key assignments] ·
 link:../src/wiki.rs[WikiWord rules]
+
+== December 16, 2026 | Remember query choices by host and path
+
+A product page and a search page can share a host. Removing the query
+from the first may discard a tracking tag. Removing it from the second
+can lose the search itself. Start with no rules, preview an exact path
+and require an explicit Tab to widen it. Apply remembered choices before
+any batch answer. Store only the action, host and path in a personal
+configuration file so the rule follows the user across outlines.
+
+link:editor.adoc#url-queries[Query review keys and examples] ·
+link:../src/bin/otled/app/url_rules.rs[Matching and persistence]

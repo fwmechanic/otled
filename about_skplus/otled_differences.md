@@ -805,9 +805,13 @@ is an ordinary note.
   highlights the query in bold amber and leaves any visible fragment
   in the normal text color. With a nonempty `NO_COLOR`, the query is
   bold and underlined. `S` strips the current query, and `K` or `enter`
-  keeps it. With several queries, `A` strips
-  all remaining queries and `N` keeps all remaining queries. `esc` cancels
-  the paste while reviewing queries.
+  keeps it. `R K` or `R S` keeps or strips the remaining undecided
+  queries. `A K` or `A S` remembers a choice for the displayed host
+  and path. After `A`, `Tab` toggles a final wildcard. `esc` backs
+  out of a prefix or cancels the paste at the main prompt.
+- [Saved rules](../docs/editor.adoc#url-queries) take
+  precedence over batch answers and skip the prompt. A new rule applies
+  to later matches in the paste and is saved only if the edit succeeds.
 - Stripping removes the `?` and query text and preserves any `#fragment`.
   A `?` inside a fragment, a file URL, or a local path is left alone.
   The last answer applies the paste. One undo takes it all back.

@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime};
 
 mod display;
 mod paste;
+mod url_rules;
 use paste::{kind, PasteSource, QueryReview};
 
 /// Resume the original command after a confirmed overwrite.
@@ -864,6 +865,7 @@ pub struct App {
     lost: Option<LostList>,
     lost_page: usize,
     query_review: Option<QueryReview>,
+    url_rules: Option<PathBuf>,
     /// The WikiWord that has no headline, while `Asking::MakeHeadline` is open.
     wiki_word: Option<String>,
     /// What opens a URL: the desktop, through xdg-open.
@@ -888,6 +890,10 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
     let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
     let mut app = App::new(bytes.as_deref(), file, name).map_err(|e| format!("{name}: {e}"))?;
     app.ed.set_indent(indent);
+    app.url_rules = url_rules::path(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
 
     let session = Session::start(true)?;
     let (colors, early) = session.colors();
@@ -946,6 +952,7 @@ impl App {
             lost: None,
             lost_page: 1,
             query_review: None,
+            url_rules: None,
             wiki_word: None,
             // No test ever reaches the desktop: each gives its own opener and
             // its own clipboard.
@@ -1013,7 +1020,8 @@ impl App {
                     // resize event. Redraw before the next keystroke so it
                     // isn't spent dismissing a stale resize prompt.
                     let paused = !usable(drawn.width, drawn.height)
-                        || self.export_clipped(drawn.width, drawn.height);
+                        || self.export_clipped(drawn.width, drawn.height)
+                        || self.rule_clipped(drawn.width, drawn.height);
                     let wait = Duration::from_millis(if paused { 50 } else { 500 });
                     if event::poll(wait)? {
                         break event::read()?;
@@ -1032,6 +1040,12 @@ impl App {
                 Event::Key(ev) => term::key_of(ev),
                 _ => None,
             };
+            if (self.rule_clipped(drawn.width, drawn.height)
+                || self.rule_clipped(size.width, size.height))
+                && !matches!(key.map(|k| k.base), Some(Base::Esc | Base::Tab))
+            {
+                continue;
+            }
             if (self.export_clipped(drawn.width, drawn.height)
                 || self.export_clipped(size.width, size.height))
                 && !matches!(key.map(|k| k.base), Some(Base::Esc | Base::Char('n' | 'N')))
@@ -1879,10 +1893,9 @@ mod tests {
         let path = dir.join("T.OTL");
         fs::write(&path, OUTLINE).unwrap();
         let (file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        (
-            App::new(bytes.as_deref(), file, "T.OTL").unwrap(),
-            Scratch { dir, path },
-        )
+        let mut app = App::new(bytes.as_deref(), file, "T.OTL").unwrap();
+        app.url_rules = url_rules::path(Some(dir.join("config")), None);
+        (app, Scratch { dir, path })
     }
 
     pub(super) fn keys(app: &mut App, keys: &str) {

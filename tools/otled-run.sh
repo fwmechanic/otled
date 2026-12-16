@@ -8,6 +8,7 @@
 # Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
 # the output), starts target/release/otled on the copy in a WezTerm on a private
 # X server, sends the TOKENs, and leaves in that folder:
+#   config/     private XDG_CONFIG_HOME for otled, including any URL rules
 #   NAME.OTL       the copy as otled left it. To save, use c-k d from the
 #                  outline or f10 f10 f10 f2 from either view. .kbackup/ beside
 #                  the copy has the versions replaced.
@@ -110,7 +111,7 @@ fi
 # stays 30 s after otled has ended, for the last picture.
 PATH="$RUN/bin:$PATH" OTLED_KEYLOG="$RUN/keys.log" OTLED_RUN_BIN="$BIN" OTLED_RUN_FILE="$NAME.OTL" \
   wezterm "${CONFIG[@]}" start --always-new-process --class "$CLASS" --cwd "$RUN" -- \
-  bash -c 'prlimit --as=4294967296 --core=0 "$OTLED_RUN_BIN" "$OTLED_RUN_FILE"; echo $? > exit.txt; sleep 30' \
+  bash -c 'XDG_CONFIG_HOME="$PWD/config" prlimit --as=4294967296 --core=0 "$OTLED_RUN_BIN" "$OTLED_RUN_FILE"; echo $? > exit.txt; sleep 30' \
   >"$RUN/wezterm.log" 2>&1 &
 WPID=$!
 sleep 4

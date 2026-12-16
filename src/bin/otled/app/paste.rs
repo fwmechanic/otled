@@ -1,5 +1,6 @@
 //! Paste destinations, clipboard conversion and URL query review.
 
+use super::url_rules::{Choice, Rules};
 use super::*;
 
 #[derive(PartialEq)]
@@ -16,23 +17,126 @@ enum Destination {
     Document,
 }
 
+enum Scope {
+    One,
+    Rest,
+    Always(String),
+}
+
 /// A paste awaiting choices. All ranges refer to the original pasted text.
 pub(super) struct QueryReview {
     destination: Destination,
     source: PasteSource,
     text: String,
-    pub(super) queries: Vec<(Range<usize>, Range<usize>)>,
+    queries: Vec<(Range<usize>, Range<usize>)>,
     next: usize,
     strip: Vec<Range<usize>>,
+    rules: Rules,
+    load_error: Option<io::Error>,
+    target: Option<String>,
+    scope: Scope,
 }
 
 impl QueryReview {
-    pub(super) fn preview(&self, width: usize, query_style: Style) -> Line<'static> {
+    fn address(&self) -> &str {
+        let (url, query) = &self.queries[self.next];
+        let address = &self.text[url.start..query.start];
+        address.split_once("://").map_or(address, |(_, host)| host)
+    }
+
+    fn apply(&mut self, choice: Choice) {
+        if choice == Choice::Strip {
+            self.strip.push(self.queries[self.next].1.clone());
+        }
+        self.next += 1;
+    }
+
+    /// Visit in paste order so a new choice only affects later matches
+    /// and the ranges to remove stay ordered in the original text.
+    fn advance(&mut self, rest: Option<Choice>) {
+        while self.next < self.queries.len() {
+            let target = url_rules::target(self.address());
+            let saved = target.as_deref().and_then(|name| self.rules.lookup(name));
+            let Some(choice) = saved.or(rest) else {
+                // Literal stars may match a saved prefix, but cannot be
+                // written as part of a new exact rule.
+                self.target = target.filter(|name| !name.contains('*'));
+                break;
+            };
+            self.apply(choice);
+        }
+    }
+
+    fn clipped(&self, width: usize, height: usize) -> bool {
+        matches!(&self.scope, Scope::Always(pattern) if pattern.len() > width * height.saturating_sub(1))
+    }
+
+    pub(super) fn lines(
+        &self,
+        width: usize,
+        height: usize,
+        title: Style,
+        query: Style,
+    ) -> Vec<Line<'static>> {
+        let hint = |s: &'static str| Line::styled(s, title);
+        match &self.scope {
+            Scope::Always(pattern) => {
+                if self.clipped(width, height) {
+                    return vec![hint("Resize to see rule"), hint("Tab scope  Esc back")];
+                }
+                let actions = if width >= 52 {
+                    "Always  K keep  S strip  Tab change scope  Esc back"
+                } else {
+                    "Always K/S Tab * Esc"
+                };
+                let mut lines = vec![hint(actions)];
+                // Patterns are ASCII. Never elide part of a saved rule.
+                lines.extend(
+                    pattern
+                        .as_bytes()
+                        .chunks(width)
+                        .map(|row| Line::from(std::str::from_utf8(row).unwrap().to_owned())),
+                );
+                lines
+            }
+            Scope::Rest => vec![
+                hint("Rest  K keep S strip"),
+                hint("Esc back"),
+                self.preview(width, query),
+            ],
+            Scope::One => {
+                let multiple = self.queries.len() > 1;
+                let mut lines = vec![hint(if width >= 36 {
+                    "S strip  K/Enter keep  Esc cancel"
+                } else {
+                    "S strip  K keep"
+                })];
+                let always = self.target.is_some() && self.load_error.is_none();
+                if multiple {
+                    lines.push(hint(if always { "A always  R rest" } else { "R rest" }));
+                } else if always && width >= 44 {
+                    lines[0] = hint("S strip  K/Enter keep  A always  Esc cancel");
+                }
+                lines.push(self.preview(width, query));
+                if !multiple && always && width < 44 {
+                    lines.push(hint("A always  Esc cancel"));
+                }
+                if let Some(error) = &self.load_error {
+                    lines.push(Line::styled(
+                        format!("Cannot read url-rules: {error}"),
+                        title,
+                    ));
+                }
+                lines
+            }
+        }
+    }
+
+    fn preview(&self, width: usize, query_style: Style) -> Line<'static> {
         let (url, query) = &self.queries[self.next];
         let count = format!("{}/{} ", self.next + 1, self.queries.len());
         let room = width.saturating_sub(count.len());
-        let address = &self.text[url.start..query.start];
-        let address = address.split_once("://").map_or(address, |(_, host)| host);
+        let address = self.address();
         let short = |text: &str, width| {
             let mut chars = text
                 .chars()
@@ -123,18 +227,62 @@ impl App {
         if destination != Destination::Field {
             let queries: Vec<_> = url::pasted_queries(text).collect();
             if !queries.is_empty() {
-                self.query_review = Some(QueryReview {
+                let (rules, load_error) = match Rules::load(self.url_rules.as_deref()) {
+                    Ok(rules) => (rules, None),
+                    Err(e) => (Rules::default(), Some(e)),
+                };
+                let review = QueryReview {
                     destination,
                     source,
                     text: text.to_owned(),
                     queries,
                     next: 0,
                     strip: Vec::new(),
-                });
-                return;
+                    rules,
+                    load_error,
+                    target: None,
+                    scope: Scope::One,
+                };
+                return self.continue_paste(review, None);
             }
         }
         self.place_paste(text, 0, source, destination);
+    }
+
+    fn continue_paste(&mut self, mut review: QueryReview, rest: Option<Choice>) {
+        review.advance(rest);
+        if review.next < review.queries.len() {
+            self.query_review = Some(review);
+            return;
+        }
+        let destination = review.destination;
+        let rules = std::mem::take(&mut review.rules);
+        let error = review.load_error.take();
+        let (text, stripped, source) = review.finish();
+        if !self.place_paste(&text, stripped, source, destination) {
+            return;
+        }
+        if let Some(error) = error {
+            return self.refuse(format!(
+                "Rule error. Pasted. Cannot read url-rules: {error}"
+            ));
+        }
+        match rules.save(self.url_rules.as_deref()) {
+            Ok((_, Some(path))) => self.refuse(format!(
+                "Rule conflict. Rules saved. Previous file kept at {}",
+                path.display()
+            )),
+            Ok((0, None)) => {}
+            Ok((n, None)) => {
+                let saved = format!("Saved {n} URL rule{}", if n == 1 { "" } else { "s" });
+                if self.message.is_empty() {
+                    self.say(saved);
+                } else {
+                    self.message += &format!(". {saved}");
+                }
+            }
+            Err(e) => self.refuse(format!("Rules unsaved. Paste succeeded. {e}")),
+        }
     }
 
     fn place_paste(
@@ -143,7 +291,7 @@ impl App {
         stripped: usize,
         source: PasteSource,
         destination: Destination,
-    ) {
+    ) -> bool {
         let converted;
         let text = if source == PasteSource::Terminal {
             (converted, self.made_plain) = self.plain(text);
@@ -170,7 +318,7 @@ impl App {
                     text: text.to_owned(),
                     room,
                 });
-                return;
+                return false;
             }
             let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
             let single = into_note && is_url(text.trim());
@@ -192,6 +340,13 @@ impl App {
                 self.message += &format!(". Removed {removed} from URLs");
             }
         }
+        went_in
+    }
+
+    pub(super) fn rule_clipped(&self, width: u16, height: u16) -> bool {
+        self.query_review
+            .as_ref()
+            .is_some_and(|r| r.clipped(width.into(), height.into()))
     }
 
     pub(super) fn query_review_key(&mut self, key: Key) {
@@ -201,40 +356,52 @@ impl App {
         let Some(review) = self.query_review.as_mut() else {
             return;
         };
-        let multiple = review.queries.len() > 1;
-        let (strip, rest) = match key.base {
-            Base::Char('s' | 'S') => (true, false),
-            Base::Char('k' | 'K') | Base::Enter => (false, false),
-            Base::Char('a' | 'A') if multiple => (true, true),
-            Base::Char('n' | 'N') if multiple => (false, true),
-            Base::Esc => {
+        let one = matches!(review.scope, Scope::One);
+        let choice = match key.base {
+            Base::Esc if one => {
                 self.query_review = None;
                 return self.say("Paste canceled");
             }
+            Base::Esc => {
+                review.scope = Scope::One;
+                return;
+            }
+            Base::Char('a' | 'A') if one && review.load_error.is_none() => {
+                if let Some(name) = &review.target {
+                    review.scope = Scope::Always(name.clone());
+                }
+                return;
+            }
+            Base::Tab => {
+                if let (Scope::Always(pattern), Some(exact)) = (&mut review.scope, &review.target) {
+                    if pattern != exact {
+                        pattern.clone_from(exact);
+                    } else if let Some(broader) = url_rules::broader(exact) {
+                        *pattern = broader;
+                    }
+                }
+                return;
+            }
+            Base::Char('r' | 'R') if one && review.queries.len() > 1 => {
+                review.scope = Scope::Rest;
+                return;
+            }
+            Base::Char('s' | 'S') => Choice::Strip,
+            Base::Char('k' | 'K') => Choice::Keep,
+            Base::Enter if one => Choice::Keep,
             _ => return,
         };
-        let end = if rest {
-            review.queries.len()
-        } else {
-            review.next + 1
+        let mut review = self.query_review.take().unwrap();
+        let rest = match std::mem::replace(&mut review.scope, Scope::One) {
+            Scope::Always(pattern) => {
+                review.rules.remember(pattern, choice);
+                None
+            }
+            Scope::Rest => Some(choice),
+            Scope::One => None,
         };
-        if strip {
-            review.strip.extend(
-                review.queries[review.next..end]
-                    .iter()
-                    .map(|(_, query)| query.clone()),
-            );
-        }
-        review.next = end;
-        if end == review.queries.len() {
-            let destination = review.destination;
-            let (text, stripped, source) = self
-                .query_review
-                .take()
-                .expect("paste under review")
-                .finish();
-            self.place_paste(&text, stripped, source, destination);
-        }
+        review.apply(choice);
+        self.continue_paste(review, rest);
     }
 
     /// A text to paste, with each character that an .OTL file cannot hold in
@@ -658,21 +825,184 @@ mod tests {
     }
 
     #[test]
+    fn always_applies_to_later_matches_and_saved_rules_beat_rest() {
+        let (mut app, _scratch) = app("url-always");
+        let path = app.url_rules.clone().unwrap();
+        let video = "https://www.youtube.com/watch?list=abc&v=123#clip";
+        let shop = "https://www.amazon.com/dp/ITEM?tag=abc#details";
+        let search = "https://www.amazon.com/s?q=books";
+        app.paste(&format!(
+            "{video}\n{shop}\nhttp://WWW.AMAZON.COM/dp/ANOTHER?x=1\n{search}"
+        ));
+        keys(&mut app, "n c-a a-k a");
+        assert_eq!(draw(&mut app, 80, 6).rows[1], "www.youtube.com/watch");
+        keys(&mut app, "enter esc r");
+        assert!(draw(&mut app, 20, 3).rows[0].contains("Rest"));
+        keys(&mut app, "esc A K a");
+        assert_eq!(draw(&mut app, 80, 6).rows[1], "www.amazon.com/dp/ITEM");
+        keys(&mut app, "tab");
+        assert_eq!(draw(&mut app, 80, 6).rows[1], "www.amazon.com/dp/*");
+        keys(&mut app, "tab");
+        assert_eq!(draw(&mut app, 80, 6).rows[1], "www.amazon.com/dp/ITEM");
+        keys(&mut app, "tab s");
+        assert!(draw(&mut app, 80, 6).rows[2].contains("4/4 www.amazon.com/s?q=books"));
+        assert!(!app.ed.changed() && !path.exists());
+        keys(&mut app, "k");
+        assert_eq!(
+            app.ed.urls(),
+            [
+                video,
+                "https://www.amazon.com/dp/ITEM#details",
+                "http://WWW.AMAZON.COM/dp/ANOTHER",
+                search
+            ]
+        );
+        let saved = "keep www.youtube.com/watch\nstrip www.amazon.com/dp/*\n";
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for (answers, expected) in [("R S", "https://www.amazon.com/s"), ("r k", search)] {
+            keys(&mut app, "a-bksp");
+            assert!(!app.ed.changed());
+            app.paste(&format!("{search}\n{video}\n{shop}"));
+            keys(&mut app, answers);
+            assert_eq!(
+                app.ed.urls(),
+                [expected, video, "https://www.amazon.com/dp/ITEM#details"]
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn insert_and_terminal_paste_reload_rules_and_leave_the_clipboard_intact() {
+        let (mut app, _scratch) = app("url-reload");
+        let path = app.url_rules.clone().unwrap();
+        app.paste("https://a.example/p?first");
+        keys(&mut app, "a s a-bksp");
+        let original = "See http://A.example/p?x=1#frag.";
+        app.ed.import_clipboard(original).unwrap();
+        keys(&mut app, "f9 ins");
+        assert!(app.query_review.is_none());
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"See http://A.example/p#frag."[..])
+        );
+        keys(&mut app, "a-bksp c-c");
+        assert_eq!(app.copied.as_deref(), Some(original));
+        fs::write(&path, "keep a.example/p\n").unwrap();
+        app.paste(original);
+        assert!(app.query_review.is_none());
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(original.as_bytes())
+        );
+        keys(&mut app, "a-bksp");
+        fs::write(&path, "# removed\n").unwrap();
+        app.refuse("Previous error");
+        app.paste(original);
+        assert!(app.query_review.is_some());
+        keys(&mut app, "a k");
+        assert_eq!(app.message, "Saved 1 URL rule");
+        assert!(!app.refused);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "# removed\nkeep a.example/p\n"
+        );
+    }
+
+    #[test]
+    fn canceled_or_failed_pastes_never_save_choices() {
+        let (mut app, _scratch) = app("url-cancel");
+        let path = app.url_rules.clone().unwrap();
+        app.paste("https://one/a?q https://two/b?q");
+        keys(&mut app, "a k a tab esc esc");
+        assert!(app.query_review.is_none());
+        assert!(!app.ed.changed() && !path.exists());
+
+        let long = format!("https://shop/dp/{}?tag=abc", "x".repeat(MAX_NOTE_BYTES));
+        app.paste(&long);
+        keys(&mut app, "a");
+        assert!(app.rule_clipped(80, 6));
+        assert!(draw(&mut app, 20, 3).rows[0].contains("Resize"));
+        keys(&mut app, "tab");
+        assert!(!app.rule_clipped(20, 3));
+        assert_eq!(draw(&mut app, 20, 3).rows[1], "shop/dp/*");
+        keys(&mut app, "s");
+        assert!(app.message.contains("Not pasted"), "{}", app.message);
+        assert!(!app.ed.changed() && !path.exists());
+    }
+
+    #[test]
+    fn malformed_or_conflicting_rules_leave_the_paste_and_file_intact() {
+        let (mut app, _scratch) = app("url-conflict");
+        let path = app.url_rules.clone().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        app.paste("https://one/a?q https://two/b?q");
+        keys(&mut app, "a s");
+        fs::write(&path, "strip two/b").unwrap();
+        keys(&mut app, "a k");
+        assert!(draw(&mut app, 20, 3).rows[0].contains("Rules unsaved"));
+        assert!(app.message.contains("rule changed during paste"));
+        assert_eq!(app.ed.urls(), ["https://one/a", "https://two/b?q"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "strip two/b");
+        let bad = "strip one/a\nkeep two/*/oops\n";
+        fs::write(&path, bad).unwrap();
+        app.paste("https://one/a?x");
+        assert!(draw(&mut app, 80, 6).rows[2].contains("invalid rule on line 2"));
+        keys(&mut app, "k");
+        assert_eq!(app.ed.urls()[2], "https://one/a?x");
+        assert!(draw(&mut app, 20, 3).rows[0].contains("Rule error"));
+        assert!(app.message.contains("Cannot read url-rules"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+
+    #[test]
+    fn independent_rule_updates_merge_without_duplication() {
+        let (mut app, _scratch) = app("url-concurrent");
+        let path = app.url_rules.clone().unwrap();
+        app.paste("https://one/a?q https://two/b?q");
+        keys(&mut app, "a k");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# another session\nkeep one/a\nstrip other/c").unwrap();
+        keys(&mut app, "a s");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# another session\nkeep one/a\nstrip other/c\nstrip two/b\n"
+        );
+        app.paste("https://other/item*blue?x=1");
+        assert!(!draw(&mut app, 80, 6).rows[0].contains("A always"));
+        keys(&mut app, "a esc");
+        assert!(app.query_review.is_none());
+        fs::write(&path, "strip other/*").unwrap();
+        app.paste("https://other/item*blue?x=1");
+        assert!(app.query_review.is_none());
+        assert_eq!(app.ed.urls().last().unwrap(), "https://other/item*blue");
+        app.paste("https://user:pass@other/c?x=1");
+        keys(&mut app, "a");
+        assert!(draw(&mut app, 80, 6).rows[1].contains("1/1"));
+        keys(&mut app, "s");
+        assert!(!fs::read_to_string(&path).unwrap().contains("pass"));
+    }
+
+    #[test]
     fn pasted_queries_are_reviewed_in_order_and_the_paste_is_one_edit() {
         let (mut app, _scratch) = app("mixed-queries");
         keys(&mut app, "f9");
         let text = "See (https://a.example/x?a=1#top), https://b.example/x?b=2, and https://c.example/x?c=3.";
         let original = app.ed.to_otl();
         for (answers, expected) in [
-            ("s n", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
-            ("k a", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
-            ("a", "See (https://a.example/x#top), https://b.example/x, and https://c.example/x."),
-            ("n", text),
+            ("s r k", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
+            ("k r s", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
+            ("r s", "See (https://a.example/x#top), https://b.example/x, and https://c.example/x."),
+            ("r k", text),
         ] {
             app.paste(text);
             let shown = draw(&mut app, 20, 3);
             assert!(shown.rows[0].contains("S strip  K keep"));
-            assert!(shown.rows[1].contains("A all  N none"));
+            assert!(shown.rows[1].contains("A always  R rest"));
             assert!(shown.rows[2].contains("1/3"));
             assert_eq!(app.ed.to_otl(), original);
             keys(&mut app, answers);
@@ -760,12 +1090,12 @@ mod tests {
         for _ in 0..original.len() - 1 {
             keys(&mut app, "right");
         }
-        keys(&mut app, "kp+ esc down f9 ins n");
+        keys(&mut app, "kp+ esc down f9 ins r k");
         assert_eq!(
             app.ed.current().unwrap().note.as_deref(),
             Some(&original[..])
         );
-        keys(&mut app, "a-bksp ins a");
+        keys(&mut app, "a-bksp ins r s");
         assert_eq!(
             app.ed.current().unwrap().note.as_deref(),
             Some(&b"\x82\thttps://a.example/\r\nhttps://b.example/"[..])
@@ -817,7 +1147,7 @@ mod tests {
         keys(&mut app, "esc f10 right ins s esc");
         assert!(app.ed.argument_active());
         assert_eq!(app.ed.current().unwrap().text, b"A top");
-        keys(&mut app, "ins a");
+        keys(&mut app, "ins r s");
         assert_eq!(
             app.ed.current().unwrap().text,
             b"https://b.example/ and https://c.example/ top"

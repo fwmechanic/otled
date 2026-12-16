@@ -3,7 +3,7 @@
 use otl::versions::{self, stamp as local_stamp, KEPT_DIR};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -33,6 +33,81 @@ fn read_disk(path: &Path) -> io::Result<Option<Disk>> {
         bytes,
         meta: file.metadata()?,
     }))
+}
+
+/// Replace an existing file, leaving its previous contents at tmp when
+/// the filesystem supports exchange. Check the actual displaced file
+/// before discarding it, just in case another writer won the last race.
+fn publish_existing(tmp: &Path, path: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        match renameat_with(CWD, tmp, CWD, path, RenameFlags::EXCHANGE) {
+            Ok(()) => return Ok(true),
+            Err(Errno::NOTSUP | Errno::INVAL | Errno::NOSYS) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::rename(tmp, path)?;
+    Ok(false)
+}
+
+fn matches_disk(path: &Path, expected: &Disk) -> bool {
+    read_disk(path).is_ok_and(|disk| disk.as_ref() == Some(expected))
+}
+
+/// Serialize otled writers on the directory, since replacing the file
+/// changes its inode. Return the location of any displaced outside edit.
+pub(crate) fn update_config(
+    path: &Path,
+    edit: impl FnOnce(&mut String) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing config directory"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let dir = File::open(parent)?;
+    dir.try_lock()?;
+    let old = read_disk(path)?;
+    let bytes = old.as_ref().map_or(&[][..], |disk| disk.bytes.as_slice());
+    let mut text = std::str::from_utf8(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .to_owned();
+    edit(&mut text)?;
+    if bytes == text.as_bytes() {
+        return Ok(None);
+    }
+    if old
+        .as_ref()
+        .is_some_and(|disk| disk.meta.permissions().readonly())
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (tmp, mut file) = OutlineFile::temporary(path, Some(0o600))?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        let Some(expected) = old else {
+            return publish_new(&tmp, path).map(|()| None);
+        };
+        if !matches_disk(path, &expected) {
+            return Err(io::Error::other("configuration changed during update"));
+        }
+        if publish_existing(&tmp, path)?
+            && (!matches_disk(&tmp, &expected) || fs::remove_file(&tmp).is_err())
+        {
+            return Ok(Some(tmp.clone()));
+        }
+        Ok(None)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -422,9 +497,8 @@ impl OutlineFile {
 
     /// A swap leaves the actual displaced entry at `tmp`. Keep a concurrent
     /// version even when another program renamed it in after our final read.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn finish_swap(&self, tmp: &Path, expected: &Disk) -> Save {
-        if read_disk(tmp).is_ok_and(|disk| disk.as_ref() == Some(expected)) {
+        if matches_disk(tmp, expected) {
             // Its backup was written and synced before publication.
             if fs::remove_file(tmp).is_ok() {
                 return Save::Saved;
@@ -537,25 +611,15 @@ impl OutlineFile {
             }
             let mut saved = Save::Saved;
             if let Some(previous) = &old {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                {
-                    use rustix::fs::{renameat_with, RenameFlags, CWD};
-                    use rustix::io::Errno;
-                    match renameat_with(CWD, &tmp, CWD, &self.path, RenameFlags::EXCHANGE) {
-                        Ok(()) => saved = self.finish_swap(&tmp, previous),
-                        Err(Errno::NOENT) => {
-                            self.asked = Some(read_disk(&self.path)?);
-                            return Ok(Save::Changed);
-                        }
-                        // These filesystems only support ordinary atomic replacement.
-                        Err(Errno::NOTSUP | Errno::INVAL | Errno::NOSYS) => {
-                            fs::rename(&tmp, &self.path)?
-                        }
-                        Err(e) => return Err(e.into()),
+                match publish_existing(&tmp, &self.path) {
+                    Ok(true) => saved = self.finish_swap(&tmp, previous),
+                    Ok(false) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        self.asked = Some(read_disk(&self.path)?);
+                        return Ok(Save::Changed);
                     }
+                    Err(e) => return Err(e),
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                fs::rename(&tmp, &self.path)?;
             } else {
                 // Publish a new outline only if its name is still free.
                 match publish_new(&tmp, &self.path) {
@@ -615,6 +679,35 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn configuration_updates_leave_external_edits_and_private_files_alone() {
+        let dir = scratch("config");
+        let path = dir.join("url-rules");
+        fs::write(&path, "# initial").unwrap();
+        let update = update_config(&path, |text| {
+            text.push_str(" edit");
+            fs::write(&path, "# changed outside")
+        });
+        assert!(update.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# changed outside");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let add = |text: &mut String| {
+            text.push_str(" edit");
+            Ok(())
+        };
+        assert_eq!(
+            update_config(&path, add).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let link = dir.join("symlink");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(update_config(&link, add).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# changed outside");
+        assert_eq!(names(&dir), ["symlink", "url-rules"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A time some whole seconds after the start of 2026 (UTC).

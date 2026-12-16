@@ -80,21 +80,7 @@ impl App {
             }
         }
         if let Some(review) = &self.query_review {
-            let actions = if width >= 36 {
-                "S strip  K/Enter keep  Esc cancel"
-            } else {
-                "S strip  K keep"
-            };
-            let mut lines = vec![Line::styled(actions, self.look.title)];
-            if review.queries.len() > 1 {
-                let bulk = if width >= 29 {
-                    "A strip rest  N keep rest"
-                } else {
-                    "A all  N none"
-                };
-                lines.push(Line::styled(bulk, self.look.title));
-            }
-            lines.push(review.preview(width, self.look.query));
+            let lines = review.lines(width, height, self.look.title, self.look.query);
             frame.render_widget(Paragraph::new(lines), area);
             return;
         }

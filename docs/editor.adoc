@@ -336,12 +336,49 @@ outlines inside otled.
   or cutting a wrapped link from a note keeps it as one address.
 * This works with `ins` and direct terminal paste. After importing with
   `c-v`, press `ins` to paste. The session clipboard keeps the original.
-* When a paste into a headline or note includes a web URL with a query,
-  the preview shows the query in bold amber, starting at `?`.
-  When `NO_COLOR` has a nonempty value, the query is bold and underlined.
-  `S` strips the query and `K` or `enter` keeps it. With several queries,
-  `A` strips all remaining queries and `N` keeps them. Stripping preserves
-  any `#fragment`. Press `esc` during review to cancel the entire paste.
+
+[#url-queries]
+==== Keeping or stripping a query
+
+When a web address has a query, otled shows the part starting at `?`
+in bold amber (bold and underlined with a nonempty `NO_COLOR`).
+Stripping removes that part and preserves any `#fragment`. Each
+unrecognized address gets a prompt, including links embedded in prose.
+
+[cols="1,3",options="header"]
+|===
+|Keys |Action
+|`K` or `enter`, `S` |Keep or strip this query once.
+|`A K`, `A S` |Always keep or strip queries for the host and path shown after `A`.
+|`A Tab K`, `A Tab S` |Replace the last path component with a wildcard. Check the preview before choosing. Another `Tab` restores the exact path.
+|`R K`, `R S` |Keep or strip the remaining undecided queries in this paste. Saved rules take precedence.
+|`esc` |Back out of `A` or `R`. At the main prompt, cancel the entire paste.
+|===
+
+Lowercase works too. For example, press `ak` on a YouTube watch link
+to keep the video ID and the rest of the query. Press `a Tab s` on
+an Amazon product link to strip queries under `/dp/` while leaving
+search links under `/s` for review. These choices create two rules
+in `$XDG_CONFIG_HOME/otled/url-rules` (normally `~/.config/otled/url-rules`).
+
+----
+keep www.youtube.com/watch
+strip www.amazon.com/dp/*
+----
+
+There are no built-in rules. Each rule covers HTTP and HTTPS on one
+host, including any explicit port. Host names ignore case. Paths are
+case-sensitive. An exact path wins, followed by the longest matching
+prefix ending in `/*`. Add a separate line for each additional host.
+Lines starting with `#` are comments. Edit or delete a line to change
+the next paste. Use a regular file. Addresses with credentials or
+non-ASCII hosts get one-time choices only. A literal `*` in a path can
+match an existing prefix, but disables `A` for that address.
+
+New rules apply to later links in the same paste. otled saves them
+only after the paste succeeds. Undo reverses the edit and leaves the
+rules in place. An unreadable or malformed file disables automatic
+choices for that paste. If saving a rule fails, the paste still stands.
 
 == WikiWords
 

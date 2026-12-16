@@ -11,6 +11,7 @@ log of what otled took each for.
 Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
 the output), runs target/release/otled on the copy ($OTLED_BIN names another
 binary), and leaves in that folder:
+  config/     private XDG_CONFIG_HOME for otled, including any URL rules
   NAME.OTL    the copy as otled left it. To save, use c-k d from the outline
               or f10 f10 f10 f2 from either view.
   keys.log    a line for each key as otled took it (its OTLED_KEYLOG), with the
@@ -138,7 +139,7 @@ def drive(binary, run, file, todo, cols, rows):
     """Runs otled on the file; gives all it wrote and its exit status (None if
     it had to be stopped)."""
     env = dict(os.environ, PATH="%s:%s" % (run / "bin", os.environ["PATH"]), TERM="xterm-256color",
-               OTLED_KEYLOG=str(run / "keys.log"))
+               XDG_CONFIG_HOME=str(run / "config"), OTLED_KEYLOG=str(run / "keys.log"))
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(run)
