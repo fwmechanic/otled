@@ -27,6 +27,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-]` | leave the hoist |
 | `a-left` | go back to where `f2` left for a WikiWord's headline ("WikiWords") |
 | `a-right` | go forward again, to where `a-left` came from |
+| `a-m`, Arg then `a-m` | move the current branch under a root and stay or follow ("Moving") |
 | `a-x` | mark the cursor's headline done, with `@!` and today's date, or take that mark away ("Time tags") |
 | `a-f` | list the filters, and show the headlines that one of them finds ("Time tags") |
 | `a-r` | run the filter again |
@@ -444,6 +445,13 @@ the window shows the outline's own headlines, not copies.
 
 ## Moving
 
+- `a-m` lists the other top-level headlines in outline order. Choose by
+  number or with Up and Down. Enter moves the current branch to the end
+  of the chosen root's children, preserving notes, marks and folds.
+  Esc cancels. The cursor stays at the next headline after the old branch
+  or falls back to the preceding one. Arg then `a-m` opens the destination
+  and follows the moved headline. Both require a writable outline outside
+  a hoist or filter. Undo restores the whole branch in one step.
 - *Go to Previous Position* (`c-q p`) says "No previous position" and does
   nothing when there is none: in a new outline, after the load of a file in
   which no headline has the cursor's bit, and once the headline that was the
@@ -977,7 +985,9 @@ words themselves, so SKPlus reads and writes such a file as any other.
   characters".
 - `a-x` marks the cursor's headline done: `@!` with today's date, at the end
   of its text. On a headline that has a done mark it takes the mark away, each
-  one if there are several.
+  one if there are several. A done headline has dimmer ordinary text
+  except on the cursor line and in Done this week. Each headline counts
+  only its own marks. Completion leaves visibility and folding alone.
 - `a-f` puts the list of filters in the outline's place: Now, Today, This
   week, Overdue, Done this week. A letter runs its filter (N, T, W, O, D),
   `enter` runs the one under the bar, and `esc` leaves.

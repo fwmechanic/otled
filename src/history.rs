@@ -11,6 +11,10 @@ pub(crate) trait Kept: Clone + PartialEq {
     fn is(&self, left: &Self) -> bool {
         self == left
     }
+
+    /// A move keeps the live line, including later marks and private history.
+    /// Only outlines have levels or folds to restore after reordering.
+    fn restore_position(&mut self, _before: &Self, _after: &Self) {}
 }
 
 impl Kept for Vec<u8> {}
@@ -21,6 +25,60 @@ impl Kept for Vec<u8> {}
 pub(crate) enum Edit {
     Splice,
     InPlace,
+    /// The same contiguous lines, starting at a different index or level.
+    Move {
+        from: usize,
+        to: usize,
+        count: usize,
+    },
+}
+
+impl Edit {
+    /// How much of each end can be unchanged. A move of identical
+    /// headlines is still a move for both history and hoists.
+    pub(crate) fn limits(self, len: usize) -> (usize, usize) {
+        match self {
+            Self::Move { from, to, count } => (from.min(to), len - from.max(to) - count),
+            _ => (len, len),
+        }
+    }
+
+    pub(crate) fn reversed(self) -> Edit {
+        match self {
+            Self::Move { from, to, count } => Self::Move {
+                from: to,
+                to: from,
+                count,
+            },
+            _ => self,
+        }
+    }
+
+    pub(crate) fn reorder<T>(self, lines: &mut [T]) {
+        if let Self::Move { from, to, count } = self {
+            if from < to {
+                lines[from..to + count].rotate_left(count);
+            } else if from > to {
+                lines[to..from + count].rotate_right(count);
+            }
+        }
+    }
+
+    /// Follow an original line through a move, even when several look alike.
+    pub(crate) fn moved(self, i: usize) -> usize {
+        let Self::Move { from, to, count } = self else {
+            return i;
+        };
+        if (from..from + count).contains(&i) {
+            return to + (i - from);
+        }
+        let without = if i >= from + count { i - count } else { i };
+        if without >= to {
+            without + count
+        } else {
+            without
+        }
+    }
 }
 
 /// One change: the lines it found, the lines it left in their place, and the
@@ -28,6 +86,9 @@ pub(crate) enum Edit {
 #[derive(Debug, Clone)]
 struct Change<T> {
     edit: Edit,
+    /// Identity of the latest move in this revision, including across
+    /// intervening typing, undos and new branches of history.
+    last_move: usize,
     /// The first line that changed.
     at: usize,
     before: Vec<T>,
@@ -107,6 +168,7 @@ impl<T> Stack<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct History<T> {
     done: Stack<Change<T>>,
+    move_serial: usize,
     undone: Stack<Change<T>>,
     /// Set while one typed character follows another, to how many changes there
     /// were when the first was typed: all of them make one change, the one
@@ -120,6 +182,7 @@ impl<T> Default for History<T> {
     fn default() -> History<T> {
         History {
             done: Stack::new(),
+            move_serial: 0,
             undone: Stack::new(),
             typing: None,
             was_typing: None,
@@ -135,6 +198,10 @@ impl<T> PartialEq for History<T> {
 }
 
 impl<T: Kept> History<T> {
+    pub(crate) fn last_move(&self) -> usize {
+        self.done.last().map_or(0, |change| change.last_move)
+    }
+
     /// A key is taken, or a paste: it ends the typing that was going on, unless
     /// it types a character itself (`typed`).
     pub(crate) fn key(&mut self) {
@@ -178,15 +245,25 @@ impl<T: Kept> History<T> {
             old.splice(typed.at..typed.at + typed.after.len(), typed.before);
             from = typed.from;
         }
-        let at = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        // Equality ignores a note's private undo history. Keep the whole
+        // permutation even when equal headlines would trim away its ends.
+        let (prefix, suffix) = edit.limits(old.len());
+        let at = old
+            .iter()
+            .zip(new)
+            .take(prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
         let same_end = old[at..]
             .iter()
             .rev()
             .zip(new[at..].iter().rev())
+            .take(suffix)
             .take_while(|(a, b)| a == b)
             .count();
         old.truncate(old.len() - same_end);
-        let change = Change {
+        let mut change = Change {
+            last_move: self.last_move(),
             edit,
             at,
             before: old.split_off(at),
@@ -196,12 +273,23 @@ impl<T: Kept> History<T> {
         };
         let are = |a: &[T], b: &[T]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is(b));
         let again = self.undone.last().is_some_and(|next| {
-            next.at == at && are(&next.before, &change.before) && are(&next.after, &change.after)
+            // Typing can recreate an in-place replacement. A move also
+            // carries the identities of its lines, even when they look alike.
+            let moving =
+                matches!(edit, Edit::Move { .. }) || matches!(next.edit, Edit::Move { .. });
+            (!moving || next.edit == edit)
+                && next.at == at
+                && are(&next.before, &change.before)
+                && are(&next.after, &change.after)
         });
         if again {
-            self.undone.pop();
+            change.last_move = self.undone.pop().unwrap().last_move;
         } else {
             self.undone = Stack::new();
+            if matches!(edit, Edit::Move { .. }) {
+                self.move_serial += 1;
+                change.last_move = self.move_serial;
+            }
         }
         self.done.push(change);
         again
@@ -223,7 +311,13 @@ impl<T: Kept> History<T> {
     /// found. `None` if there is no change to take back.
     pub(crate) fn take_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
         let change = self.done.pop()?;
-        let put = change.put(lines, &change.after, &change.before, change.from);
+        let put = change.put(
+            lines,
+            change.edit.reversed(),
+            &change.after,
+            &change.before,
+            change.from,
+        );
         match put {
             Some(_) => self.undone.push(change),
             None => *self = History::default(),
@@ -234,7 +328,7 @@ impl<T: Kept> History<T> {
     /// Make again the change that was taken back last. `None` if there is none.
     pub(crate) fn put_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
         let change = self.undone.pop()?;
-        let put = change.put(lines, &change.before, &change.after, change.to);
+        let put = change.put(lines, change.edit, &change.before, &change.after, change.to);
         match put {
             Some(_) => self.done.push(change),
             None => *self = History::default(),
@@ -265,15 +359,22 @@ impl<T: Kept> Change<T> {
     fn put(
         &self,
         lines: &mut Vec<T>,
+        edit: Edit,
         there: &[T],
         back: &[T],
         cursor: (usize, usize),
     ) -> Option<Put> {
-        let (at, edit) = (self.at, self.edit);
+        let at = self.at;
         if !are_there(lines, at, there) {
             return None;
         }
-        if edit == Edit::InPlace {
+        if matches!(edit, Edit::Move { .. }) {
+            edit.reorder(lines);
+            for (offset, old) in there.iter().enumerate() {
+                let dest = edit.moved(at + offset);
+                lines[dest].restore_position(old, &back[dest - at]);
+            }
+        } else if edit == Edit::InPlace {
             // A batch may span unrelated lines between matches. Preserve their
             // current state, including marks, folds and private undo histories.
             for (line, saved) in lines[at..].iter_mut().zip(back) {

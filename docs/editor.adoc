@@ -52,6 +52,16 @@ and make, cut, join, delete, promote, demote or move headlines.
 * `c-left` and `c-right` move to the previous or next word in a headline
   or note. `c-a` and `c-f` do the same.
 * `s-tab` promotes a headline one level. `tab` demotes it one level.
+* `a-m` moves the current headline and its entire branch under a top-level
+  headline. Choose the destination with the arrow keys or type its number.
+  Press `enter` to append the branch as the last child or `esc` to cancel.
+  The cursor stays with the next headline at the original location, or
+  the previous one if the branch was last. The destination can stay closed.
+* Use Arg then `a-m` to follow the branch instead. The destination opens
+  and the cursor keeps its position in the moved headline.
+  Both forms work in a writable outline outside any hoist or filter.
+  Notes, marks and closed descendants move with the branch. Other marked
+  headlines and both clipboards stay untouched. One `a-bksp` undoes the move.
 * At the start of a nonempty headline, `enter` inserts a blank sibling
   above it. Inside the text, `enter` splits at the cursor. The lower
   headline keeps the note and all children. At or beyond the end,
@@ -410,6 +420,10 @@ choices for that paste. If saving a rule fails, the paste still stands.
   the word. `@<wed` becomes a deadline. Other tags include `@bh` for local
   business hours, `@bhe` for Eastern business hours, and `@spring` for the
   season. `a-x` adds or removes the done mark (`@!261209`).
+* A done mark dims the ordinary text of that headline. Children keep their
+  own completion status. Open a closed branch as usual to see them. The
+  cursor line and the _Done this week_ view retain full contrast, as do
+  links, tags and highlights. Completion never hides a headline.
 * `a-f` offers _Now_, _Today_, _This week_, _Overdue_ and _Done this week_.
   The chosen filter shows matching headlines with their descendants. In
   that view tags are green when they hold under the filter and red when they

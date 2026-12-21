@@ -102,6 +102,7 @@ commands! {
     Demote [NOARG] "tab" "Headline Demote";
     MoveUp [NOARG] "c-up" "Headline Move Up";
     MoveDown [NOARG] "c-down" "Headline Move Down";
+    MoveUnderRoot [NOARG, NULLARG] "a-m" "Move branch under root (Arg follows)";
     Note [NOARG] "F9, kp*" "Open/Create Attached Note";
     PreviousNote [NOARG] "c-q w" "Go to Previous Attached Note";
     NextNote [NOARG] "c-q z" "Go to Next Attached Note";
@@ -428,8 +429,8 @@ impl Input {
             Self::Run(Save) => DatePolicy::Before,
             _ if form != Form::NoArg => DatePolicy::Keep,
             Self::Run(
-                Arg | LastText | ClipText | OpenTarget | OpenOutline | Reverse | Insert | Export
-                | Import | Undo | Redo | ExitHint | Tell | DeleteHeadline,
+                Arg | LastText | ClipText | OpenTarget | OpenOutline | MoveUnderRoot | Reverse
+                | Insert | Export | Import | Undo | Redo | ExitHint | Tell | DeleteHeadline,
             ) => DatePolicy::Keep,
             Self::Type(_)
             | Self::Run(PreviousChar | NextChar | DeleteChar | DeletePreviousChar) => {
@@ -697,6 +698,7 @@ const OUTLINE: &[Group] = &[
             Demote,
             MoveUp,
             MoveDown,
+            MoveUnderRoot,
         ],
     ),
     ("Notes", &[Note, PreviousNote, NextNote]),

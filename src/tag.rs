@@ -236,6 +236,12 @@ pub struct Tag {
     pub kind: Kind,
 }
 
+impl Tag {
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self.kind, Kind::Done(_))
+    }
+}
+
 /// Whether a character can be in a tag behind its `@`.
 fn in_tag(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'!'
@@ -400,6 +406,8 @@ pub fn typed_tag(word: &[u8], today: Day) -> Option<String> {
 pub enum Show {
     /// It is one of otled's tags, and no filter is asking.
     Known,
+    /// The filter ignores it. Keep ordinary contrast even on a dimmed row.
+    Plain,
     /// It holds under the filter whose view this is.
     Holds,
     /// It does not, and so keeps its headline from being found.
@@ -564,12 +572,11 @@ impl Filter {
     pub fn finds(self, text: &[u8], clock: Clock) -> bool {
         let tags = tags(text);
         let holds = |tag: &Tag| self.judges(tag.kind, clock) == Verdict::Holds;
-        let done = |tag: &Tag| matches!(tag.kind, Kind::Done(_));
         match self {
             Filter::Now | Filter::Today | Filter::Week => {
                 !tags.is_empty() && tags.iter().all(holds)
             }
-            Filter::Overdue => !tags.iter().any(done) && tags.iter().any(holds),
+            Filter::Overdue => !tags.iter().any(Tag::is_done) && tags.iter().any(holds),
             Filter::DoneThisWeek => tags.iter().any(holds),
         }
     }

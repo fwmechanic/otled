@@ -76,6 +76,13 @@ impl Kept for Headline {
             && self.no_indent == left.no_indent
             && self.term == left.term
     }
+
+    fn restore_position(&mut self, before: &Self, after: &Self) {
+        self.level = after.level;
+        if before.open != after.open {
+            self.open = after.open;
+        }
+    }
 }
 
 impl Headline {
@@ -423,6 +430,13 @@ pub enum Outcome {
     OpenTarget(Option<String>),
     /// Ctrl+O lists other outlines, or names one with an argument.
     OpenOutline(Option<String>),
+    /// Pick a top-level destination for the current branch.
+    ChooseRoot {
+        roots: Vec<(usize, String)>,
+        follow: bool,
+    },
+    MoveInHoist,
+    NoMoveRoot,
     NoOutlineName,
     /// `a-h`: list what the saves took away; `Editor::bring_back` puts one of
     /// them back.
@@ -535,6 +549,9 @@ pub struct Row {
     /// cursor is in that WikiWord somewhere in a headline's text: this is a
     /// headline that `f2` would go to.
     pub target: Option<Range<usize>>,
+    /// Dim ordinary text on a completed headline unless it is current
+    /// or being viewed in Done this week.
+    pub dimmed: bool,
     /// The columns of the time tags in the text (`crate::tag`), and how each
     /// is to show. A WikiWord inside a tag (`@BH`) is the tag's, and is in
     /// neither `links` nor `unmade`.
@@ -603,7 +620,10 @@ impl Jumps {
 
     /// The outline changed from `was` to `now`: each place stays with its
     /// headline. One whose headline is gone is no place any more.
-    fn follow(&mut self, was: &[Headline], now: &[Headline]) {
+    fn follow(&mut self, edit: Edit, was: &[Headline], now: &[Headline]) {
+        if edit == Edit::InPlace {
+            return;
+        }
         if self.back.is_empty() && self.ahead.is_empty() {
             return;
         }
@@ -616,6 +636,9 @@ impl Jumps {
             .unwrap_or(most - start);
         let (gone, came) = (was.len() - start - tail, now.len() - start - tail);
         let moved = |i: usize| -> Option<usize> {
+            if matches!(edit, Edit::Move { .. }) {
+                return Some(edit.moved(i));
+            }
             if i < start {
                 return Some(i);
             }
@@ -940,6 +963,8 @@ pub struct Editor {
     /// Contents at the last save. Typing can revise a history entry in place,
     /// so an undo stack length alone cannot identify the saved outline.
     saved: Option<Vec<Headline>>,
+    /// A move can exchange otherwise identical siblings with different marks.
+    saved_move: usize,
     /// F7 and F8 make marks count toward a save. Toggling a subtree
     /// with Ctrl+K L alone does not, as in SKPlus.
     marks_changed: bool,
@@ -1099,6 +1124,7 @@ impl Editor {
             refused: None,
             jumps: Jumps::default(),
             saved: Some(lines.clone()),
+            saved_move: 0,
             marks_changed: false,
             lines,
             cur: 0,
@@ -1307,6 +1333,7 @@ impl Editor {
             self.keep(Edit::Splice);
         }
         self.changed = changed;
+        self.saved_move = self.history.last_move();
         self.marks_changed = false;
         self.saved = (!changed).then(|| {
             let mut saved = self.headlines().into_owned();
@@ -1324,11 +1351,12 @@ impl Editor {
             return true;
         };
         let now = self.headlines();
+        let compare_marks = self.marks_changed || self.history.last_move() != self.saved_move;
         now.len() != saved.len()
             || now
                 .iter()
                 .zip(saved)
-                .any(|(a, b)| !a.is(b) || (self.marks_changed && a.marked != b.marked))
+                .any(|(a, b)| !a.is(b) || (compare_marks && a.marked != b.marked))
     }
 
     /// The note whose window is open, if one is.
@@ -1717,9 +1745,15 @@ impl Editor {
             .filter(|cols| !cols.is_empty());
         // In a filter's view a tag shows what the filter makes of it now,
         // and one that it does not ask about shows as any text.
-        let judge = self.judging().zip(self.clock);
+        let filter = self.judging();
+        let judge = filter.zip(self.clock);
         let mut tags = Vec::new();
-        for tag in tag::tags(&h.text) {
+        let all = tag::tags(&h.text);
+        // The mark can be outside the visible columns.
+        let dimmed = i != self.cur
+            && filter != Some(Filter::DoneThisWeek)
+            && all.iter().any(tag::Tag::is_done);
+        for tag in all {
             let cols = in_window(start + tag.at.start)..in_window(start + tag.at.end);
             if cols.is_empty() {
                 continue;
@@ -1732,6 +1766,7 @@ impl Editor {
                 None => Some(tag::Show::Known),
                 Some(tag::Verdict::Holds) => Some(tag::Show::Holds),
                 Some(tag::Verdict::Fails) => Some(tag::Show::Fails),
+                Some(tag::Verdict::NotAsked) if dimmed => Some(tag::Show::Plain),
                 Some(tag::Verdict::NotAsked) => None,
             };
             tags.extend(show.map(|show| (cols, show)));
@@ -1764,6 +1799,7 @@ impl Editor {
             links,
             unmade,
             target,
+            dimmed,
             tags,
         }
     }
@@ -1878,12 +1914,14 @@ impl Editor {
     /// to take back, key by key. For the outline all of that is one change,
     /// made when the window closes or when something else is done.
     fn step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
-        // As any key that does not work inside a word, it finds the date
-        // made of the word that the cursor is at.
+        self.expand_before_edit();
+        self.one_step(act)
+    }
+
+    fn expand_before_edit(&mut self) {
         if let Some(word) = self.word_here().filter(|_| self.argument.is_none()) {
             self.date_step(word, None);
         }
-        self.one_step(act)
     }
 
     /// For a log of the keys (`OTLED_KEYLOG`): where the typing is. None
@@ -2006,9 +2044,7 @@ impl Editor {
             return None;
         }
         let tags = tag::tags(self.text());
-        let done = tags
-            .iter()
-            .any(|tag| matches!(tag.kind, tag::Kind::Done(_)));
+        let done = tags.iter().any(tag::Tag::is_done);
         let on = tags.iter().find(|tag| tag.at.contains(&self.pos()))?;
         Some(tag::describe(on.kind, done, clock))
     }
@@ -2027,10 +2063,9 @@ impl Editor {
             return Outcome::Done;
         }
         let text = self.text();
-        let is_done = |tag: &tag::Tag| matches!(tag.kind, tag::Kind::Done(_));
         let done: Vec<Range<usize>> = tag::tags(text)
             .into_iter()
-            .filter(is_done)
+            .filter(tag::Tag::is_done)
             .map(|tag| tag.at)
             .collect();
         if done.is_empty() {
@@ -2130,7 +2165,8 @@ impl Editor {
         let cursor = self.history_cursor();
         let from = std::mem::replace(&mut self.kept_cursor, cursor);
         let now = self.headlines();
-        if *now == *self.kept {
+        let moving = matches!(edit, Edit::Move { .. });
+        if !moving && *now == *self.kept {
             return;
         }
         let mut now = now.into_owned();
@@ -2142,11 +2178,9 @@ impl Editor {
         let was = std::mem::replace(&mut self.kept, now);
         let same = was.len() == self.kept.len()
             && was.iter().zip(&self.kept).all(|(was, now)| was.is(now));
-        if !same {
+        if moving || !same {
             self.search.resume = None;
-            if edit == Edit::Splice {
-                self.jumps.follow(&was, &self.kept);
-            }
+            self.jumps.follow(edit, &was, &self.kept);
             let again = self
                 .history
                 .record_edit(edit, was, from, &self.kept, cursor);
@@ -2666,13 +2700,20 @@ impl Editor {
 
         // What changed: from the first headline that differs to the last.
         let now = &self.lines;
-        let first = was.iter().zip(now).take_while(|(a, b)| a.is(b)).count();
+        let (prefix, suffix) = edit.limits(was.len());
+        let first = was
+            .iter()
+            .zip(now)
+            .take(prefix)
+            .take_while(|(a, b)| a.is(b))
+            .count();
         let same_end = was[first..]
             .iter()
             .rev()
             .zip(now[first..].iter().rev())
             .take_while(|(a, b)| a.is(b))
-            .count();
+            .count()
+            .min(suffix);
         let (gone, came) = (was.len() - same_end, now.len() - same_end);
         let nothing = first == gone && first == came;
         // The whole outline is `self.lines` until the first hoist is entered
@@ -2796,8 +2837,8 @@ impl Editor {
     }
 
     /// Headlines have given way to those that were there before a change, or
-    /// after it. The headlines come as they were then, open or closed, marked
-    /// or not. The cursor goes to its place, on a headline that shows: what
+    /// after it. A move preserves subsequent folds and marks. The cursor
+    /// goes to its place, on a headline that shows: what
     /// hides it is opened. The dot is on unless the outline is now what the
     /// file holds.
     fn after_put(&mut self, put: Put) -> Outcome {
@@ -2812,6 +2853,7 @@ impl Editor {
         // A headline that gave way is no place to go back to, unless as many
         // came as went: then they are the same headlines, changed.
         let moved = |i: usize| match i {
+            i if matches!(edit, Edit::Move { .. }) => Some(edit.moved(i)),
             i if i < at => Some(i),
             i if i >= at + gone => Some(i - gone + came),
             i if gone == came => Some(i),
@@ -2837,9 +2879,7 @@ impl Editor {
             self.keep_last_row_clear();
             self.keep_last_column_clear();
         }
-        if edit == Edit::Splice {
-            self.jumps.follow(&self.kept, &self.lines);
-        }
+        self.jumps.follow(edit, &self.kept, &self.lines);
         self.kept.clone_from(&self.lines);
         self.kept_cursor = self.history_cursor();
         Outcome::Done
@@ -2851,7 +2891,10 @@ impl Editor {
         let held = self.note.is_some() || self.prompt.is_some();
         let outcome = self.take_key(key, input, form);
         if !held
-            && !matches!(input, Input::Run(Command::Import | Command::Insert))
+            && !matches!(
+                input,
+                Input::Run(Command::Import | Command::Insert | Command::MoveUnderRoot)
+            )
             && !matches!(
                 outcome,
                 Outcome::Find { found: false, .. } | Outcome::ClipText
@@ -2931,6 +2974,7 @@ impl Editor {
             ClipText => Outcome::BadArgument,
             FindForward => self.find_direction(Direction::Forward),
             FindBackward => self.find_direction(Direction::Backward),
+            MoveUnderRoot => self.choose_root(form == Form::NullArg),
             OpenOutline if form == Form::NoArg => Outcome::OpenOutline(None),
             OpenTarget if form == Form::NoArg => Outcome::OpenTarget(None),
             OpenTarget | OpenOutline => self.follow_argument(command == OpenOutline),
@@ -4442,6 +4486,106 @@ impl Editor {
         }
         self.set_pos(pos);
         self.changed = true;
+    }
+
+    fn choose_root(&mut self, follow: bool) -> Outcome {
+        self.finish_argument();
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
+        if !self.hoists.is_empty() {
+            return Outcome::MoveInHoist;
+        }
+        let roots: Vec<_> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| h.level == 0 && *i != self.cur)
+            .map(|(i, h)| (i, h.text.iter().copied().map(screen_char).collect()))
+            .collect();
+        if roots.is_empty() {
+            return Outcome::NoMoveRoot;
+        }
+        Outcome::ChooseRoot { roots, follow }
+    }
+
+    /// Move the cursor's entire branch to the end of a root's children.
+    /// Return the number moved, zero if already there, or None for an invalid move.
+    pub fn move_under_root(&mut self, root: usize, follow: bool) -> Option<usize> {
+        let start = self.cur;
+        if self.read_only
+            || self.note.is_some()
+            || self.notice.is_some()
+            || self.prompt.is_some()
+            || self.argument_active()
+            || self.prefix.is_some()
+            || !self.hoists.is_empty()
+            || root == start
+            || self.lines.get(root)?.level != 0
+        {
+            return None;
+        }
+        let end = self.subtree_end(start);
+        let level = self.lines[start].level;
+        let at = self.subtree_end(root);
+        if at == end && level == 1 {
+            return Some(0);
+        }
+        let count = end - start;
+        // Select the neighbor before moving anything. Its index changes once
+        // when the branch leaves and again when it arrives.
+        let neighbor = if end < self.lines.len() {
+            end
+        } else {
+            self.prev_showing(start)?
+        };
+        let dest = if at >= end { at - count } else { at };
+        let edit = Edit::Move {
+            from: start,
+            to: dest,
+            count,
+        };
+        // The file stores each level change as a signed 16-bit delta.
+        // Check the new joins before even expanding a date. Interior deltas
+        // stay the same because every line in the branch shifts equally.
+        let original = edit.reversed();
+        let depth = |i| {
+            let old = original.moved(i);
+            let d = self.lines[old].level;
+            if (start..end).contains(&old) {
+                d - level + 1
+            } else {
+                d
+            }
+        };
+        let gap = if dest < start { end } else { start };
+        for i in [gap, dest, dest + count] {
+            if i > 0
+                && i < self.lines.len()
+                && depth(i - 1).saturating_sub(depth(i)) > i16::MIN.unsigned_abs() as usize
+            {
+                return None;
+            }
+        }
+        self.expand_before_edit();
+        self.edit_step(edit, start, |ed| {
+            let row = ed.cursor_row();
+            let pos = ed.pos();
+            if follow {
+                ed.lines[root].open = true;
+            }
+            for h in &mut ed.lines[start..end] {
+                h.level = h.level - level + 1;
+            }
+            edit.reorder(&mut ed.lines);
+            ed.previous = Some(dest);
+            ed.cur = if follow { dest } else { edit.moved(neighbor) };
+            ed.set_pos(if follow { pos } else { 0 });
+            ed.top = ed.backward(ed.cur, row.min(ed.rows - 2));
+            ed.keep_last_column_clear();
+            ed.changed = true;
+        });
+        Some(count)
     }
 
     /// *Headline Move Down*: the headline and all that is under it change places
@@ -7105,6 +7249,180 @@ mod tests {
         let mut ed = Editor::with(heads.collect());
         ed.set_clock(monday_noon());
         ed
+    }
+
+    #[test]
+    fn move_under_root_keeps_the_closed_branch_and_undo_restores_it() {
+        let mut lines = dotted(&[
+            "Inbox",
+            ".Book",
+            "..Train",
+            "...Ticket",
+            ".Pack",
+            "Trips",
+            ".Old",
+            "Other",
+        ])
+        .lines;
+        lines[1].note = Some(b"note".to_vec());
+        lines[1].open = false;
+        lines[2].marked = true;
+        lines[3].note = Some(b"details".to_vec());
+        lines[5].open = false;
+        lines[7].marked = true;
+        for follow in [false, true] {
+            let mut ed = Editor::with(lines.clone());
+            ed.import_clipboard("keep").unwrap();
+            keys(&mut ed, "down right right");
+            let before = ed.to_otl();
+            assert_eq!(ed.move_under_root(5, follow), Some(3));
+            assert_eq!(sound(&ed), Ok(()));
+            assert_eq!(ed.history.count(), 1);
+            assert_eq!(place(&ed), if follow { (4, None, 2) } else { (1, None, 0) });
+            assert_eq!(ed.lines[2].open, follow);
+            assert_eq!(ed.lines[4..7], lines[1..4]);
+            assert_eq!(ed.lines[7], lines[7]);
+            assert_eq!(ed.lines[1], lines[4]);
+            assert_eq!(ed.lines[3], lines[6]);
+            assert_eq!(ed.text_clipboard, [b"keep"]);
+            let after = ed.to_otl();
+            let reopened = Editor::from_otl(&after).unwrap();
+            assert_eq!(shape(&reopened), shape(&ed));
+            assert!(reopened.lines[5].marked && reopened.lines[7].marked);
+            assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+            assert_eq!(ed.to_otl(), before);
+            assert_eq!(place(&ed), (1, None, 2));
+            assert!(!ed.changed());
+            keys(&mut ed, "as-bksp");
+            assert_eq!(ed.to_otl(), after);
+            assert_eq!(sound(&ed), Ok(()));
+        }
+    }
+
+    #[test]
+    fn move_under_root_can_relevel_in_place_and_stay_at_the_end() {
+        let mut ed = dotted(&["A", ".B", "..C", "...D"]);
+        keys(&mut ed, "down down");
+        assert_eq!(ed.move_under_root(0, false), Some(2));
+        assert_eq!(shape(&ed), ["A", ".B", ".C", "..D"]);
+        assert_eq!(ed.text(), b"B");
+        keys(&mut ed, "down");
+        assert_eq!(ed.move_under_root(0, true), Some(0));
+        assert_eq!(ed.history.count(), 1);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["A", ".B", "..C", "...D"]);
+        let mut ed = dotted(&["A", ".B", "C", ".D", "E", ".F"]);
+        keys(&mut ed, "down down down down");
+        assert_eq!(ed.move_under_root(0, false), Some(2));
+        assert_eq!(shape(&ed), ["A", ".B", ".E", "..F", "C", ".D"]);
+        assert_eq!(ed.text(), b"D");
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn typing_the_same_text_as_a_replacement_keeps_the_remaining_redo() {
+        let mut ed = dotted(&["a"]);
+        keys(&mut ed, "c-q a a enter a b enter a end c");
+        assert_eq!(ed.text(), b"abc");
+        keys(&mut ed, "a-bksp a-bksp end b as-bksp");
+        assert_eq!(ed.text(), b"abc");
+    }
+
+    #[test]
+    fn repeating_a_saved_move_by_hand_keeps_a_temporary_mark_temporary() {
+        let mut ed = dotted(&["A", "B"]);
+        assert_eq!(ed.move_under_root(1, false), Some(1));
+        ed.set_changed(false);
+        keys(&mut ed, "a-bksp c-k l");
+        assert_eq!(ed.move_under_root(1, false), Some(1));
+        assert!(ed.lines[1].marked && !ed.changed());
+    }
+
+    #[test]
+    fn move_under_root_tracks_identical_siblings_by_position() {
+        let mut lines = dotted(&["A", ".Twin", ".Twin", ".Twin"]).lines;
+        lines[1].marked = true;
+        let mut ed = Editor::with(lines);
+        keys(&mut ed, "down");
+        assert!(ed.go_to_headline(0));
+        keys(&mut ed, "down");
+        assert_eq!(ed.move_under_root(0, false), Some(1));
+        assert!(ed.lines[3].marked);
+        assert_eq!(ed.jumps.back.last().unwrap().head, 3);
+        ed.set_changed(false);
+        keys(&mut ed, "a-bksp");
+        assert!(ed.lines[1].marked && ed.changed());
+        assert_eq!(ed.jumps.back.last().unwrap().head, 1);
+        keys(&mut ed, "as-bksp a-left");
+        assert_eq!(ed.cur, 3);
+        assert!(ed.lines[3].marked && !ed.changed());
+    }
+
+    #[test]
+    fn move_under_root_undo_preserves_later_marks_and_folds() {
+        let mut ed = dotted(&["A", "Gap", ".Kid", "B"]);
+        keys(&mut ed, "c-k l");
+        assert_eq!(ed.move_under_root(3, false), Some(1));
+        keys(&mut ed, "c-kp- c-k l a-bksp");
+        assert_eq!(shape(&ed), ["A", "Gap+", ".Kid", "B"]);
+        assert!(ed.lines[..3].iter().all(|h| h.marked));
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(shape(&ed), ["Gap+", ".Kid", "B", ".A"]);
+        assert!(ed.lines[..2].iter().all(|h| h.marked));
+        assert!(ed.lines[3].marked);
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn move_under_root_undo_leaves_a_hoist_that_cuts_through_twins() {
+        let mut ed = dotted(&["R", ".Twin", ".Twin"]);
+        keys(&mut ed, "down c-k l");
+        assert_eq!(ed.move_under_root(0, false), Some(1));
+        keys(&mut ed, "a-[ a-bksp");
+        assert!(ed.hoists.is_empty());
+        assert!(ed.current().unwrap().marked && !ed.changed());
+    }
+
+    #[test]
+    fn move_under_root_rejects_a_level_delta_that_cannot_be_saved() {
+        let mut lines: Vec<_> = (0..=32768)
+            .map(|level| Headline::empty(level, false))
+            .collect();
+        lines.extend([Headline::empty(0, false), Headline::empty(0, false)]);
+        let mut ed = Editor::with(lines);
+        assert_eq!(ed.move_under_root(32769, false), None);
+        assert!(!ed.changed());
+        assert_eq!(ed.history.count(), 0);
+    }
+
+    #[test]
+    fn move_under_root_requires_an_available_destination_and_the_whole_outline() {
+        for mut ed in [Editor::new(), dotted(&["A", ".B"])] {
+            assert_eq!(keys(&mut ed, "a-m"), [Outcome::NoMoveRoot]);
+            assert!(!ed.changed());
+        }
+        let mut ed = dotted(&["A @261207", ".B", "B"]);
+        for root in [0, 1, 3] {
+            assert_eq!(ed.move_under_root(root, true), None);
+        }
+        keys(&mut ed, "a-[");
+        assert_eq!(keys(&mut ed, "a-m"), [Outcome::MoveInHoist]);
+        assert_eq!(ed.move_under_root(1, true), None);
+        keys(&mut ed, "a-]");
+        ed.filter(Filter::Today);
+        assert_eq!(keys(&mut ed, "a-m"), [Outcome::MoveInHoist]);
+        keys(&mut ed, "a-] f9");
+        assert!(!matches!(
+            keys(&mut ed, "a-m")[0],
+            Outcome::ChooseRoot { .. }
+        ));
+        assert_eq!(ed.move_under_root(2, true), None);
+        keys(&mut ed, "esc");
+        ed.read_only = true;
+        assert_eq!(keys(&mut ed, "a-m"), [Outcome::ReadOnly]);
+        assert_eq!(ed.move_under_root(2, true), None);
+        assert!(!ed.changed());
     }
 
     #[test]

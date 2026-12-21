@@ -87,13 +87,21 @@ enum Asking {
 enum Listed {
     Url(String),
     Headline(usize, String),
+    Root {
+        at: usize,
+        text: String,
+        follow: bool,
+    },
     Outline(PathBuf, String, Option<SystemTime>),
 }
 
 impl Listed {
     fn text(&self) -> &str {
         match self {
-            Listed::Url(text) | Listed::Headline(_, text) | Listed::Outline(_, text, _) => text,
+            Listed::Url(text)
+            | Listed::Headline(_, text)
+            | Listed::Root { text, .. }
+            | Listed::Outline(_, text, _) => text,
         }
     }
 
@@ -607,8 +615,7 @@ struct Look {
     asked_in_note: Style,
     /// The title of a group in the list of keys.
     title: Style,
-    /// A row of the list of what the saves took away whose text the outline
-    /// has again.
+    /// Completed headlines and entries already restored from a backup.
     pale: Style,
     /// A WikiWord that a headline begins with, which is a link to that
     /// headline: the word in amber, the changed dot's color. And one that no
@@ -854,8 +861,9 @@ pub struct App {
     help_pages: usize,
     /// A text that `c-c` copied, on its way to the host's clipboard.
     copied: Option<String>,
-    /// The list of links, WikiWord targets or outlines and the chosen row.
+    /// The list of links, WikiWord targets, roots or outlines and the chosen row.
     choices: Option<(Vec<Listed>, usize)>,
+    root_number: Option<usize>,
     outlines_by_name: bool,
     /// The filters, listed in the outline's place for `a-f` to run one of:
     /// the row that is chosen.
@@ -897,8 +905,9 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
 
     let session = Session::start(true)?;
     let (colors, early) = session.colors();
-    app.look = Look::new(colors);
-    if crossterm::style::Colored::ansi_color_disabled() {
+    let no_color = crossterm::style::Colored::ansi_color_disabled();
+    app.look = Look::new(if no_color { None } else { colors });
+    if no_color {
         app.look.query = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     }
     if let Ok(name) = std::env::var(WIKI_COLOR) {
@@ -947,6 +956,7 @@ impl App {
             help_pages: 1,
             copied: None,
             choices: None,
+            root_number: None,
             outlines_by_name: false,
             filters: None,
             lost: None,
@@ -1120,16 +1130,44 @@ impl App {
             };
             return;
         }
-        // One picker for outlines, URLs and WikiWord targets.
+        // One picker for outlines, roots, URLs and WikiWord targets.
         if let Some((items, chosen)) = &mut self.choices {
             let ctrl = key.ctrl && !key.alt && !key.shift;
             let outlines = matches!(items.first(), Some(Listed::Outline(..)));
             self.message.clear();
+            let roots = matches!(items.first(), Some(Listed::Root { .. }));
+            if roots {
+                let number = self.root_number;
+                let next = match key.base {
+                    Base::Char(c) | Base::Keypad(c)
+                        if c.is_ascii_digit() && !key.ctrl && !key.alt =>
+                    {
+                        Some(
+                            number
+                                .unwrap_or(0)
+                                .saturating_mul(10)
+                                .saturating_add(c as usize - '0' as usize),
+                        )
+                    }
+                    Base::Backspace => number.map(|n| n / 10).filter(|&n| n > 0),
+                    Base::Up | Base::Down | Base::Home | Base::End | Base::Esc => None,
+                    _ => number,
+                };
+                self.root_number = next;
+                if let Some(n) = next {
+                    if !(1..=items.len()).contains(&n) {
+                        let last = items.len();
+                        return self
+                            .refuse(format!("Choose 1 to {last} (got {n}). Backspace corrects"));
+                    }
+                    *chosen = n - 1;
+                }
+            }
             match key.base {
                 Base::Up => *chosen = chosen.saturating_sub(1),
                 Base::Down => *chosen = (*chosen + 1).min(items.len() - 1),
-                Base::Home if outlines => *chosen = 0,
-                Base::End if outlines => *chosen = items.len() - 1,
+                Base::Home if outlines || roots => *chosen = 0,
+                Base::End if outlines || roots => *chosen = items.len() - 1,
                 Base::Tab if outlines && !(key.ctrl || key.alt || key.shift) => {
                     let selected = items[*chosen].clone();
                     self.outlines_by_name = !self.outlines_by_name;
@@ -1148,6 +1186,22 @@ impl App {
                     match chosen {
                         Listed::Url(url) => self.open(&url),
                         Listed::Outline(path, ..) => self.save(AfterSave::Switch(path), false),
+                        Listed::Root { at, text, follow } => {
+                            self.ed.set_clock(Clock::of((self.now)()));
+                            match self.ed.move_under_root(at, follow) {
+                                None => self.refuse("Cannot save this move at that depth"),
+                                Some(0) => self.say("Already the last child of this root"),
+                                Some(n) => {
+                                    let what = if n == 1 { "headline" } else { "headlines" };
+                                    let moved = format!("Moved {n} {what} under {text}");
+                                    if self.ed.date_unfit() {
+                                        self.refuse(format!("No room for the date. {moved}"));
+                                    } else {
+                                        self.say(moved);
+                                    }
+                                }
+                            }
+                        }
                         Listed::Headline(at, _) => {
                             self.ed.go_to_headline(at);
                         }
@@ -1347,6 +1401,18 @@ impl App {
             Outcome::MultilineInHeadline => self.refuse("Paste multiline text into a note"),
             Outcome::OpenTarget(target) => self.follow(target.as_deref()),
             Outcome::OpenOutline(name) => self.open_outline(name.as_deref()),
+            Outcome::ChooseRoot { .. } if self.file.is_kept() => {
+                self.refuse("Cannot move a branch in a kept version")
+            }
+            Outcome::ChooseRoot { roots, follow } => {
+                let listed = |(at, text)| Listed::Root { at, text, follow };
+                self.root_number = None;
+                self.choices = Some((roots.into_iter().map(listed).collect(), 0));
+            }
+            Outcome::MoveInHoist => {
+                self.refuse("Leave the hoist or filter before moving to a root")
+            }
+            Outcome::NoMoveRoot => self.refuse("No other root to move under"),
             Outcome::NoOutlineName => self.refuse("Type an outline filename or press Esc"),
             Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
@@ -2835,6 +2901,114 @@ mod tests {
     }
 
     #[test]
+    fn root_picker_stays_or_follows_and_cancel_leaves_the_branch_alone() {
+        let (mut app, scratch) = app("root-picker");
+        keys(&mut app, "a-t a-m");
+        assert!(
+            app.message.contains("MoveUnderRoot (NOARG+NULLARG)"),
+            "{}",
+            app.message
+        );
+        keys(&mut app, "down right right a-m");
+        let picker = draw(&mut app, 80, 6);
+        assert!(picker.rows[0].contains("Move and stay"));
+        assert_eq!(
+            &picker.rows[1..4],
+            [" 1  A top", " 2  E closed leaf", " 3  F open leaf"]
+        );
+        app.paste("ignored");
+        keys(&mut app, "down esc");
+        assert!(!app.ed.changed());
+        assert_eq!(app.ed.current().unwrap().text, b"B mid");
+        keys(&mut app, "a-m 2 enter");
+        assert!(app
+            .message
+            .contains("Moved 3 headlines under E closed leaf"));
+        assert_eq!(app.ed.current().unwrap().text, b"B2 mid leaf");
+        assert!(!app.ed.headlines()[2].open);
+        keys(&mut app, "a-bksp kp-center a-m");
+        let picker = draw(&mut app, 80, 6);
+        assert!(picker.rows[0].contains("Move and follow"));
+        keys(&mut app, "down enter");
+        assert_eq!(app.ed.current().unwrap().text, b"B mid");
+        assert_eq!(app.ed.typing().unwrap().pos, 2);
+        assert!(app.ed.headlines()[2].open);
+        keys(&mut app, "c-k d");
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn root_picker_omits_self_and_validates_multidigit_numbers() {
+        let (mut app, _scratch) = app("root-numbers");
+        app.ed = Editor::new();
+        keys(&mut app, "s");
+        keys(&mut app, &"end enter t ".repeat(12));
+        keys(&mut app, "c-pgup a-m");
+        let picker = draw(&mut app, 40, 4);
+        assert_eq!(picker.rows[1], "  1  t");
+        assert_eq!(app.choices.as_ref().unwrap().0.len(), 12);
+        keys(&mut app, "1 3 enter");
+        assert!(app.choices.is_some() && app.refused);
+        keys(&mut app, "bksp kp2");
+        assert_eq!(app.choices.as_ref().unwrap().1, 11);
+        assert!(draw(&mut app, 40, 4).rows.iter().any(|r| r == " 12  t"));
+        keys(&mut app, "enter");
+        let heads = app.ed.headlines();
+        assert_eq!(heads[12].text, b"s");
+        assert_eq!(heads[12].level, 1);
+        assert_eq!(app.ed.current().unwrap().text, b"t");
+    }
+
+    #[test]
+    fn root_picker_does_not_expand_a_date_on_cancel_or_no_op() {
+        let (mut app, _scratch) = app("root-date");
+        keys(&mut app, "down down down down end space @ w e d");
+        let before = app.ed.to_otl();
+        keys(&mut app, "a-m esc");
+        assert_eq!(app.ed.to_otl(), before);
+        keys(&mut app, "a-m enter");
+        assert!(app.message.contains("Already"));
+        assert_eq!(app.ed.to_otl(), before);
+    }
+
+    #[test]
+    fn root_picker_uses_the_clock_at_confirmation_and_reports_failed_expansion() {
+        let (mut app, _scratch) = app("root-confirm-date");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "down end space @ t o d a y f10 a-m 2");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945 + 86_400);
+        keys(&mut app, "enter");
+        assert_eq!(
+            app.ed.current().unwrap().text,
+            format!("B mid @{}", day_after(86_400)).as_bytes()
+        );
+        keys(&mut app, "a-bksp a-bksp esc");
+        assert!(app.ed.current().unwrap().text.ends_with(b"@today"));
+        app.ed = Editor::from_otl(OUTLINE).unwrap();
+        keys(&mut app, "end");
+        app.paste(&"x".repeat(242));
+        keys(&mut app, "space @ w e d a-m 1 enter");
+        assert!(
+            app.message
+                .contains("No room for the date. Moved 5 headlines"),
+            "{}",
+            app.message
+        );
+        keys(&mut app, "c-4");
+        assert!(app.leaving);
+    }
+
+    #[test]
+    fn canceling_the_root_picker_keeps_the_note_find_position() {
+        let (mut app, _scratch) = app("root-find");
+        keys(&mut app, "f9 x space x esc f10 x f3");
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (1, 1));
+        keys(&mut app, "esc a-m esc f3");
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (1, 3));
+    }
+
+    #[test]
     fn headlines_are_made_moved_and_joined() {
         let (mut app, _scratch) = app("shape");
         // A new first child alongside B mid.
@@ -4202,6 +4376,85 @@ mod tests {
     /// that is none is plain. On a bar that is reverse video it has no color,
     /// as a mark has none there.
     #[test]
+    fn done_dims_only_ordinary_text_without_hiding_or_changing_the_branch() {
+        let (mut app, _scratch) = app("dim-done");
+        keys(&mut app, "down end");
+        app.paste(" NewLink @!");
+        keys(&mut app, "c-kp- up");
+        let closed = app.ed.to_otl();
+        for colors in [Some(DARK), Some(LIGHT), None] {
+            app.look = Look::new(colors);
+            let (buffer, _) = cells(&mut app, 50, 10);
+            let line = &app.ed.window()[1];
+            assert!(line.dimmed);
+            let at = |x| &buffer[(x, 2)];
+            assert_eq!(at(3).fg, Color::Cyan); // closed mark
+            assert_eq!(at(5).symbol(), "B");
+            assert_eq!(at(5).fg, app.look.pale.fg.unwrap_or(Color::Reset));
+            assert_eq!(at(5).modifier.contains(Modifier::DIM), colors.is_none());
+            assert!(at(11).modifier.contains(Modifier::UNDERLINED));
+            assert!(!at(11).modifier.contains(Modifier::DIM));
+            assert_eq!(at(19).fg, Color::Cyan);
+            assert!(!at(19).modifier.contains(Modifier::DIM));
+            assert_eq!(app.ed.to_otl(), closed);
+        }
+        keys(&mut app, "down c-kp+");
+        assert!(!app.ed.window()[1].dimmed);
+        keys(&mut app, "down");
+        let rows = app.ed.window();
+        assert!(rows[1].dimmed);
+        assert!(rows[2].text.contains("C deep"));
+        assert!(!rows[2].dimmed && !rows[3].dimmed);
+        // The tag is off-screen, but the headline still counts as done.
+        keys(&mut app, "home");
+        app.ed.set_size(10, 12);
+        assert!(app.ed.window()[1].tags.is_empty());
+        assert!(app.ed.window()[1].dimmed);
+    }
+
+    #[test]
+    fn done_contrast_keeps_tags_that_overdue_does_not_judge_legible() {
+        let (mut app, _scratch) = app("dim-overdue");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "end");
+        app.paste(" @<200101");
+        keys(&mut app, "down end");
+        app.paste(" @bh @!");
+        keys(&mut app, "up a-f o");
+        assert_eq!(app.ed.hoisted_by(), Some(Filter::Overdue));
+        app.look = Look::new(None);
+        let (buffer, _) = cells(&mut app, 60, 10);
+        let at = |x| &buffer[(x, 2)];
+        assert_eq!(at(5).symbol(), "B");
+        assert!(at(5).modifier.contains(Modifier::DIM));
+        assert_eq!(at(11).symbol(), "@");
+        assert!(!at(11).modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn done_contrast_tracks_edits_and_the_active_filter() {
+        let (mut app, _scratch) = app("dim-filter");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "down a-x up");
+        assert!(app.ed.window()[1].dimmed);
+        keys(&mut app, "a-bksp up");
+        assert!(!app.ed.window()[1].dimmed);
+        keys(&mut app, "as-bksp up");
+        assert!(app.ed.window()[1].dimmed);
+        keys(&mut app, "a-f d a-[ down");
+        assert!(app.ed.window()[0].text.contains("B mid"));
+        assert!(!app.ed.window()[0].current && !app.ed.window()[0].dimmed);
+        keys(&mut app, "a-] a-]");
+        assert!(app.ed.window()[1].dimmed);
+        keys(&mut app, "up a-x end");
+        app.paste(" @!bogus");
+        keys(&mut app, "f9");
+        app.paste("@!");
+        keys(&mut app, "esc up");
+        assert!(!app.ed.window()[1].dimmed);
+    }
+
+    #[test]
     fn a_time_tag_is_cyan_and_a_word_that_is_none_is_plain() {
         let (mut app, _scratch) = app("tag-cyan");
         keys(
@@ -4630,6 +4883,8 @@ mod tests {
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(OUTLINE));
         let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
+        keys(&mut old, "a-m");
+        assert!(old.refused && old.choices.is_none() && !old.ed.changed());
         keys(&mut old, "y c-k d");
         assert_eq!(
             old.message,

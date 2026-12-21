@@ -136,7 +136,17 @@ impl App {
             Some(Overlay::Choices(chosen)) => {
                 let items = &self.choices.as_ref().unwrap().0;
                 list(chosen, items.len(), false, &|n| {
-                    (format!("  {}", items[n].text()), Style::new())
+                    let text = items[n].text();
+                    let row = if matches!(items[n], Listed::Root { .. }) {
+                        format!(
+                            " {:>width$}  {text}",
+                            n + 1,
+                            width = items.len().ilog10() as usize + 1
+                        )
+                    } else {
+                        format!("  {text}")
+                    };
+                    (row, Style::new())
                 });
             }
             Some(Overlay::Filters(chosen)) => list(chosen, Filter::ALL.len(), false, &|n| {
@@ -280,6 +290,17 @@ impl App {
                     .is_some_and(|range| range.contains(&col))
                 {
                     look.asked
+                } else {
+                    style
+                };
+                // Leave marks, bands, links, tags and highlights alone,
+                // including on terminals that implement dim as an attribute.
+                let style = if row.dimmed
+                    && tagged.is_none()
+                    && col >= row.text_from
+                    && style == Style::new()
+                {
+                    look.pale
                 } else {
                     style
                 };
@@ -470,6 +491,12 @@ impl App {
             // Show the picker keys unless a command just reported a result.
             (None, None, None, None) if self.choices.is_some() && self.message.is_empty() => {
                 let keys = match self.choices.as_ref().and_then(|(items, _)| items.first()) {
+                    Some(Listed::Root { follow: true, .. }) => {
+                        "Move and follow: Up/Down or number selects root  Enter moves  Esc cancels"
+                    }
+                    Some(Listed::Root { .. }) => {
+                        "Move and stay: Up/Down or number selects root  Enter moves  Esc cancels"
+                    }
                     Some(Listed::Headline(..)) => HEADLINE_LIST_KEYS,
                     Some(Listed::Outline(..)) if self.outlines_by_name => {
                         "Outlines: A-Z  Tab newest first  Up/Down  Enter open  Esc cancel"
