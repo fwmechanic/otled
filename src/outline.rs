@@ -1309,6 +1309,22 @@ impl Editor {
         self.changed
     }
 
+    /// A background save must never commit a half-entered command or
+    /// expand (or freeze) a relative date under the cursor.
+    pub fn ready_to_autosave(&self) -> bool {
+        self.changed()
+            && !self.read_only
+            && self.prefix.is_none()
+            && !self.argument_active()
+            && self.prompt.is_none()
+            && self.notice.is_none()
+            && !self.unfit
+            && self
+                .word_here()
+                .and_then(|word| self.date_of(&word))
+                .is_none()
+    }
+
     /// The time by the program's clock. The program gives it before a key, so
     /// that a word behind `@` (`@wed`, `@12/9`, `@tomorrow`) becomes the date
     /// it stands for on that day, and `a-x` marks done with it.

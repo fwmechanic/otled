@@ -219,3 +219,15 @@ configuration file so the rule follows the user across outlines.
 
 link:editor.adoc#url-queries[Query review keys and examples] ·
 link:../src/bin/otled/app/url_rules.rs[Matching and persistence]
+
+== December 21, 2026 | Autosave after 30 seconds away
+
+Pausing to read between edits could fill the backup history with minor
+revisions. Start the timer only when the terminal reports a loss of focus.
+Cancel it on return so a quick look at another window leaves no backup.
+Use the ordinary save path to keep the same file checks, backups and
+Undo behavior. If the file changed on disk, keep the edits in memory
+and let the user resolve the conflict at the next manual save.
+
+link:editor.adoc#autosave[Autosave behavior] ·
+link:../src/bin/otled/app/autosave.rs[Timer and tests]

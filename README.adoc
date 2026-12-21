@@ -54,6 +54,12 @@ Press `f1` for the key list and `f9` to open a headline's note.
 To save from the outline, press `c-k d`. From either view you can press
 Arg (keypad center or `f10`) three times, then `f2`. *Ctrl+4 saves changes
 and exits.* Ctrl+S swaps two characters or reverses a selection.
+
+If your terminal reports focus changes, `otled` also
+link:docs/editor.adoc#autosave[saves pending edits after 30 seconds away].
+Returning sooner cancels the timer. A pause while the editor has focus
+leaves the file alone.
+
 `otled --keytest` reports how the terminal sends each key. Opening links
 uses `xdg-open`.
 

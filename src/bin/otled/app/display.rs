@@ -31,7 +31,7 @@ impl App {
             return;
         }
         if let Some(asking) = &self.asking {
-            if self.question(asking).chars().count()
+            if Line::from(self.question(asking)).width()
                 + if self.file.read_only_reason().is_some() {
                     17
                 } else {
@@ -42,6 +42,30 @@ impl App {
             {
                 let (action, detail) = match asking {
                     Asking::Export { shown, .. } => ("Overwrite? Y/N", format!("Exists: {shown}")),
+                    Asking::Displaced(path) => {
+                        // Keep the identifying timestamp or temporary filename
+                        // intact. Account for wide characters in local paths.
+                        let mut lines = vec![Line::styled("Saved both. Esc back", self.look.title)];
+                        let mut row = String::new();
+                        let mut used = 0;
+                        for glyph in Span::raw(path.as_str()).styled_graphemes(Style::new()) {
+                            let cells = Span::raw(glyph.symbol).width();
+                            if used + cells > width {
+                                lines.push(Line::from(std::mem::take(&mut row)));
+                                used = 0;
+                            }
+                            row.push_str(glyph.symbol);
+                            used += cells;
+                        }
+                        lines.push(Line::from(row));
+                        if lines.len() > height {
+                            lines.truncate(1);
+                            lines.push(Line::from("Other edit kept."));
+                            lines.push(Line::from("Resize to see path"));
+                        }
+                        frame.render_widget(Paragraph::new(lines), area);
+                        return;
+                    }
                     Asking::Overwrite(_) => ("Overwrite? Y/N", "File changed on disk".into()),
                     Asking::Abandon => ("Abandon edits? Y/N", String::new()),
                     Asking::Truncate { room, .. } => {
@@ -339,6 +363,13 @@ impl App {
         has_links: bool,
         listed: bool,
     ) -> (Line<'static>, Option<usize>) {
+        // A recovery path can use wide characters. Its full question fits
+        // here in terminal cells, without the file or headline prefix.
+        if let Some(asking @ Asking::Displaced(_)) = &self.asking {
+            let text = self.question(asking);
+            let cells = Line::from(text.as_str()).width();
+            return (Line::styled(text, self.look.title), Some(cells));
+        }
         let len = |s: &str| s.chars().count();
         let look = self.look;
         // A list in the outline's place (the keys, the Search Options, a
@@ -531,7 +562,10 @@ impl App {
             // With nothing else to say, what the time tag at the cursor is
             // worth at this moment.
             (None, None, None, None) if self.message.is_empty() && !listed => {
-                (self.ed.tag_at_cursor().unwrap_or_default(), false)
+                match &self.autosave.warning {
+                    Some(warning) => (warning.chars().take(width).collect(), true),
+                    None => (self.ed.tag_at_cursor().unwrap_or_default(), false),
+                }
             }
             (None, None, None, None) => {
                 // A pasted search term can be much longer than the screen.

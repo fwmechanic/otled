@@ -121,6 +121,13 @@ checks the resulting differences in these recordings.
 - `c-k d` saves from the outline. Three Arg presses
   before `f2` save from either view. Bare `f2` follows a reference or
   opens a link in the note ("URLs" and "WikiWords").
+- When the terminal reports focus lost for 30 seconds, otled saves a
+  changed outline, including any open note, and quietly clears the dot.
+  Returning sooner cancels the timer. Time in the focused editor never
+  triggers a save. Pending commands, questions, date words, lists and
+  Help defer autosave. A failure or an outside edit pauses autosave
+  until a manual save succeeds. `c-k q` can discard only changes since
+  the latest save, including an autosave.
 - Only one otled session can edit an outline at a time, including a new
   outline before its first save. Another session opens a read-only snapshot
   and says why. It can search, copy, and export to another file. Reopen after
@@ -143,7 +150,7 @@ checks the resulting differences in these recordings.
     original file and the versions observed during the save. Removing the
     file before confirmation does not relax the saved permissions.
   - A save of what the file already holds writes nothing and keeps nothing;
-    the status line says "Saved" all the same. A save after the cursor has
+    a manual save still says "Saved". A manual save after the cursor has
     moved or a headline was closed does write, since the file holds those.
   - If the old version cannot be kept, the file is not saved, and the status
     line says why.
@@ -152,11 +159,11 @@ checks the resulting differences in these recordings.
     is refused, and `c-k q` leaves it as it is.
 - A save writes a new file beside the old one and moves it over, so that a
   crash in the middle leaves the old file whole. SKPlus writes in place.
-- If the file was changed by something else since otled read or saved it, a save
-  asks before overwriting it. The answer applies to the version seen when the
+- If the file was changed by something else since otled read or saved it,
+  a manual save asks before overwriting it. The answer applies to the version seen when the
   question appeared. Two otled saves in the same folder take turns. On a
   filesystem with atomic exchange, an external replacement during the final
-  write is also kept, and otled shows where to find it. On filesystems with
+  write is also kept. Its path stays on screen until `esc`. On filesystems with
   ordinary rename alone, an outside writer can still race the final check.
   SKPlus does not look.
 - The marks of the block (attribute bit 04h) are written whether the block

@@ -3,9 +3,9 @@
 
 use crossterm::event::{self, Event};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind, KeyEventState,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyCode,
+    KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
 use otl::key::{Base, Key};
@@ -56,6 +56,10 @@ impl Session {
         // A paste then arrives whole and marked as one, not as typed keys.
         execute!(io::stdout(), EnableBracketedPaste)
             .map_err(|e| format!("cannot set up pasting: {e}"))?;
+        if own_screen {
+            execute!(io::stdout(), EnableFocusChange)
+                .map_err(|e| format!("cannot request focus events: {e}"))?;
+        }
         Ok(session)
     }
 
@@ -248,6 +252,9 @@ fn copy_sequence(text: &str) -> String {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.own_screen {
+            let _ = execute!(io::stdout(), DisableFocusChange);
+        }
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         if self.own_screen {
@@ -423,12 +430,13 @@ mod tests {
         let plain = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         let alt = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
         let escape = Event::Key(KeyCode::Esc.into());
-        let mut events = vec![plain('x'), alt(']')];
+        let mut events = vec![plain('x'), Event::FocusLost, alt(']')];
         events.extend("10;rgb:f/f/f".chars().map(plain));
         events.extend([
             escape.clone(),
             plain('\\'),
             Event::Paste("paste".into()),
+            Event::FocusGained,
             escape,
             plain(']'),
         ]);
@@ -443,7 +451,15 @@ mod tests {
                 background: (0, 0, 0)
             })
         );
-        assert_eq!(early, [plain('x'), Event::Paste("paste".into())]);
+        assert_eq!(
+            early,
+            [
+                plain('x'),
+                Event::FocusLost,
+                Event::Paste("paste".into()),
+                Event::FocusGained
+            ]
+        );
         assert_eq!(iter.next(), Some(plain('y')));
         let mut events = [plain('x'), alt(']')].into_iter();
         assert_eq!(

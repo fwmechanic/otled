@@ -10,6 +10,7 @@ Used by tools/skplus-run.sh; needs python-xlib (tools/skplus-setup.sh).
   ca-=                                      two modifiers held at once
   text:Hello there                          type the characters
   sleep:0.5                                 wait that many seconds
+  away:31                                   switch away from the test WezTerm for 31 seconds, then back
   shot:NAME                                 save the window, twice its size, as $SKPLUS_OUT/NAME.png
   blink:NAME[:WxH+X+Y]                      save it as NAME_a.png, then again as NAME_b.png once it
                                             looks different (the cursor blinked), in that part of
@@ -89,6 +90,23 @@ def tap(name):
     time.sleep(0.12)  # SKPlus drops keys that come faster
 
 
+def away(seconds):
+    """Give a second window focus on otled-run's private display."""
+    current = d.get_input_focus().focus
+    if not hasattr(current, "get_wm_class") or "otl-otled" not in (current.get_wm_class() or ()):
+        sys.exit("skplus-keys: away needs the focused test WezTerm")
+    other = d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+    other.map()
+    try:
+        other.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.sync()
+        time.sleep(seconds)
+    finally:
+        current.set_input_focus(X.RevertToParent, X.CurrentTime)
+        other.destroy()
+        d.sync()
+
+
 def shot(name):
     if not name or "/" in name:
         sys.exit("skplus-keys: give the picture a name without a path")
@@ -128,6 +146,8 @@ if __name__ == "__main__":
     for tok in sys.argv[1:]:
         if tok.startswith("sleep:"):
             time.sleep(float(tok[6:]))
+        elif tok.startswith("away:"):
+            away(float(tok[5:]))
         elif tok.startswith("shot:"):
             shot(tok[5:])
         elif tok.startswith("blink:"):

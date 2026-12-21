@@ -6,7 +6,9 @@ fn both_drivers_accept_the_editors_key_names() {
     let script = r#"
 import runpy, sys
 x = runpy.run_path('tools/skplus-keys.py')['x_key']
-pty = runpy.run_path('tools/otled-pty.py')['key_bytes']
+driver = runpy.run_path('tools/otled-pty.py')
+pty = driver['key_bytes']
+assert driver['sends'](['away:31'], None) == [b'\x1b[O', 31.0, b'\x1b[I']
 for token in sys.argv[1:]:
     assert x(token), token
     assert pty(token), token

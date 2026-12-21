@@ -29,6 +29,7 @@ TOKENs, as for tools/otled-run.sh:
                                             key to a token, so c-k-d is written: c-k d
   ca-=                                      two modifiers held at once
   text:Hello there                          type the characters (of a US keyboard)
+  away:31                                   report focus loss, wait 31 seconds, then report focus gained
   sleep:0.5                                 wait that many seconds
 and two that are this tool's own:
   paste:FILE                                terminal paste of FILE (c-v and a-y read
@@ -108,6 +109,8 @@ def sends(tokens, run):
     for tok in tokens:
         if tok.startswith("sleep:"):
             out.append(float(tok[6:]))
+        elif tok.startswith("away:"):
+            out.extend([b"\x1b[O", float(tok[5:]), b"\x1b[I"])
         elif tok.startswith("text:"):
             out.extend(key_bytes("space" if ch == " " else ch) for ch in tok[5:])
         elif tok.startswith("paste:"):

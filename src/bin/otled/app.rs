@@ -29,16 +29,19 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+mod autosave;
 mod display;
 mod paste;
 mod url_rules;
+use autosave::Autosave;
 use paste::{kind, PasteSource, QueryReview};
 
 /// Resume the original command after a confirmed overwrite.
 #[derive(Debug, PartialEq)]
 enum AfterSave {
+    Automatic,
     Stay,
     Leave,
     Switch(PathBuf),
@@ -75,6 +78,9 @@ enum Asking {
     },
     /// `c-k q` with changes not saved.
     Abandon,
+    /// The save succeeded but displaced a concurrent edit. Keep its
+    /// location visible until the user dismisses it with Esc.
+    Displaced(String),
     /// The file is no longer what otled read or wrote.
     Overwrite(AfterSave),
     /// `f2` on a WikiWord that no headline begins with (`App::wiki_word`):
@@ -886,6 +892,7 @@ pub struct App {
     plainer: Plainer,
     /// What the latest paste had made plain, for the status line to say.
     made_plain: Plain,
+    autosave: Autosave,
     /// The clock for the time and date that `c-d` types; the tests set it.
     now: fn() -> SystemTime,
     /// The log of the keys, if `OTLED_KEYLOG` named a file for it.
@@ -981,6 +988,7 @@ impl App {
             #[cfg(test)]
             plainer: Box::new(|_| None),
             made_plain: Plain::default(),
+            autosave: Autosave::default(),
             now: SystemTime::now,
             keylog: None,
             leaving: false,
@@ -1021,7 +1029,7 @@ impl App {
         early: Vec<Event>,
     ) -> io::Result<()> {
         let mut early = early.into_iter();
-        while !self.leaving {
+        'redraw: while !self.leaving {
             let drawn = terminal.draw(|frame| self.draw(frame))?.area;
             let event = match early.next() {
                 Some(event) => event,
@@ -1033,8 +1041,13 @@ impl App {
                         || self.export_clipped(drawn.width, drawn.height)
                         || self.rule_clipped(drawn.width, drawn.height);
                     let wait = Duration::from_millis(if paused { 50 } else { 500 });
-                    if event::poll(wait)? {
+                    // Read queued input first. A pending focus gain cancels
+                    // the save even if a slow redraw took us past its deadline.
+                    if event::poll(self.autosave.wait(Instant::now(), wait))? {
                         break event::read()?;
+                    }
+                    if self.autosave_if_due(Instant::now()) {
+                        continue 'redraw;
                     }
                     let size = terminal.size()?;
                     if (size.width, size.height) != (drawn.width, drawn.height) {
@@ -1042,6 +1055,9 @@ impl App {
                     }
                 },
             };
+            // Focus reports count even while a small window or clipped
+            // prompt is suspending keyboard input.
+            self.autosave.observe(&event, Instant::now());
             let size = terminal.size()?;
             if !usable(drawn.width, drawn.height) || !usable(size.width, size.height) {
                 continue;
@@ -1092,6 +1108,7 @@ impl App {
             }
             Asking::Tell { prompt, .. } => prompt.clone(),
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
+            Asking::Displaced(path) => format!("Saved. Other edit kept at {path}  Esc closes"),
             Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
             Asking::MakeHeadline => {
                 let word = self.wiki_word.as_deref().unwrap_or_default();
@@ -1262,7 +1279,10 @@ impl App {
             if key.ctrl || key.alt {
                 return;
             }
-            if key.ctrl || key.alt {
+            if matches!(self.asking, Some(Asking::Displaced(_))) {
+                if key.base == Base::Esc {
+                    self.asking = None;
+                }
                 return;
             }
             if matches!(self.asking, Some(Asking::Truncate { .. })) {
@@ -1285,7 +1305,9 @@ impl App {
             };
             let asking = self.asking.take().expect("a question is open");
             match (asking, yes) {
-                (Asking::Tell { .. } | Asking::Truncate { .. }, _) => unreachable!("handled above"),
+                (Asking::Tell { .. } | Asking::Truncate { .. } | Asking::Displaced(_), _) => {
+                    unreachable!("handled above")
+                }
                 (Asking::Export { name, file, .. }, true) => self.export_part(&name, Some(*file)),
                 (Asking::Export { name, .. }, false) => self.ed.ask_write(&name),
                 (Asking::Abandon, true) => self.leaving = true,
@@ -1831,6 +1853,19 @@ impl App {
         );
     }
 
+    fn saved(&mut self, automatic: bool, displaced: Option<&Path>) {
+        self.ed.set_changed(false);
+        self.autosave.reset_file();
+        if let Some(path) = displaced {
+            self.message.clear();
+            let relative = path.strip_prefix(self.file.folder()).unwrap_or(path);
+            let shown = relative.to_string_lossy().replace(char::is_control, "?");
+            self.asking = Some(Asking::Displaced(shown));
+        } else if !automatic {
+            self.say("Saved");
+        }
+    }
+
     fn save(&mut self, after: AfterSave, confirmed: bool) {
         // Validate and lock the destination before touching the current file.
         // An overwrite question keeps just the path. On Y we read it afresh.
@@ -1886,27 +1921,30 @@ impl App {
                     "A kept version is not saved over: {leave} leaves it as it is"
                 ));
             }
-            match self.file.save(&self.ed.to_otl(), confirmed) {
+            let automatic = after == AfterSave::Automatic;
+            let result = self.file.save(&self.ed.to_otl(), confirmed && !automatic);
+            match result {
+                Ok(Save::Changed) if automatic => {
+                    return self.pause_autosave("File changed on disk");
+                }
                 Ok(Save::Changed) => {
                     self.asking = Some(Asking::Overwrite(after));
                     return;
                 }
-                Ok(Save::SavedWithConcurrentVersion(path)) => {
-                    self.ed.set_changed(false);
-                    return self.say(format!("Saved. Concurrent edit kept at {}", path.display()));
-                }
-                Ok(Save::Saved) => {
-                    self.ed.set_changed(false);
-                    self.say("Saved");
-                }
+                Err(e) if automatic => return self.pause_autosave(&e.to_string()),
                 Err(e) => return self.refuse(format!("Not saved: {e}")),
+                Ok(Save::SavedWithConcurrentVersion(path)) => {
+                    return self.saved(automatic, Some(&path));
+                }
+                Ok(Save::Saved) => self.saved(automatic, None),
             }
         }
         match after {
-            AfterSave::Stay => {}
+            AfterSave::Automatic | AfterSave::Stay => {}
             AfterSave::Leave => self.leaving = true,
             AfterSave::Switch(path) => {
                 let (file, editor) = next.expect("validated destination");
+                self.autosave.reset_file();
                 self.ed.switch_to(editor);
                 self.name = path.to_string_lossy().replace(char::is_control, "?");
                 self.say(file.read_only_reason().unwrap_or(""));
@@ -1941,7 +1979,7 @@ mod tests {
 
     impl Scratch {
         /// The old versions that the saves have kept, the oldest first.
-        fn kept(&self) -> Vec<Vec<u8>> {
+        pub(super) fn kept(&self) -> Vec<Vec<u8>> {
             let Ok(dir) = fs::read_dir(self.dir.join(".kbackup")) else {
                 return Vec::new();
             };

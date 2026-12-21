@@ -21,7 +21,8 @@
 #   exit.txt       otled's exit status, if it ended
 # TOKENs are those of tools/skplus-keys.py: keys by the handbook's names, one
 # key to a token (down kp+ c-k l a-[), text:hello, sleep:0.5, and shot:X for a
-# picture X.png along the way.
+# picture X.png along the way. Use away:31 to give another test window
+# focus for 31 seconds and then return.
 #   -p PASTE.txt   the clipboard holds this file: the token cs-v pastes it as
 #                  the terminal's paste. A stand-in wl-paste gives
 #                  that file to c-v and a-y.

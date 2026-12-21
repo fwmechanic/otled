@@ -226,8 +226,8 @@ start fresh. To open a reference with the desktop, use `f2`.
 * Ctrl+4 (`c-4`) saves changes and exits from either a headline or an
   open note. If the outline is unchanged, otled exits without writing.
   If saving fails, otled stays open.
-* Saving, saving on exit and switching outlines all check whether the
-  date word under the cursor can expand. If the date needs more room,
+* Manual saves, saving on exit and switching outlines all check whether
+  the date word under the cursor can expand. If the date needs more room,
   shorten the headline before trying again.
 * If permissions change on disk, saving keeps the more restrictive
   permission bits. This also applies if the file disappears and you
@@ -235,12 +235,46 @@ start fresh. To open a reference with the desktop, use `f2`.
 * `esc` cancels a prompt or Arg, closes a note, or shows the exit key
   on the status line when you're back in the outline.
 * `c-k q` in the outline exits without saving. If you have unsaved
-  changes, otled asks before discarding them.
+  changes, otled asks before discarding them. This discards only changes
+  since the last save, including an autosave.
 * `a-h` lists what saves removed, newest first. Use Arg to type a literal
   search, then `f3` or `f4` to find entries in either direction. `enter`
   brings the selected headline back with its descendants and their notes.
   If some versions are unreadable, otled reports the gap and compares the
   readable versions on either side. Intermediate changes may be missing.
+
+[#autosave]
+=== Autosave on focus loss
+
+Switch away from the editor for *30 seconds* and otled saves if the
+amber dot is on. Returning sooner cancels the timer. Typing or pasting
+into a background editor restarts the interval. Reading in the focused
+editor for any length of time leaves the file alone. This depends on
+terminal focus reports. WezTerm supports them. If the terminal sends
+none, use the manual save keys.
+
+Autosave writes the whole outline, including an open note and anything
+outside a hoist. It creates a new named file on the first save and
+keeps replaced versions in `.kbackup` as usual. The dot clears quietly.
+You can still undo earlier edits. Typing after the save starts a new
+Undo step.
+
+Finish any pending command, Arg, question, or date word such as
+`@tomorrow` before switching away. Autosave waits while any of these
+are pending or while Help or a picker is open. It skips read-only
+sessions and kept versions.
+
+If the file changed on disk or the save failed, the dot stays on and
+the status line warns that autosave is off. Save manually to review
+any conflict. A successful save enables autosave again.
+
+A save can succeed just as another program replaces the file. When
+the filesystem supports atomic exchange, otled preserves the displaced
+version and shows its path relative to the outline's folder. Press
+`esc` to dismiss that notice. Enlarge the terminal if the path needs
+more room.
+
+=== File access
 
 *Opening the same outline twice.* The first `otled` session can edit.
 A second opens the last saved outline with *Read-only* on the status line.
