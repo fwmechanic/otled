@@ -482,6 +482,14 @@ the window shows the outline's own headlines, not copies.
   note. If the headline also has hidden descendants, one question names
   both consequences. Answering Y on an open headline still promotes
   its children. Canceling leaves any date word unexpanded.
+- When `c-y` deletes the last headline or a closed branch at the end,
+  the cursor moves to the previous visible headline. SKPlus inserts a
+  blank top-level headline there (`delete-headline-last`,
+  `delete-headline-last-top`, `delete-headline-closed-last-yes`). In otled
+  only an empty outline or hoist needs that blank headline. If the
+  previous position still exists, `c-q p` goes back to it. SKPlus resets
+  it to the headline before the blank one (`previous-delete-last`,
+  `previous-delete-last-back`).
 - At "Delete hidden headlines (Y/N)?" `esc` is a No, as at otled's own
   questions. SKPlus takes only Y or N there
   (`delete-headline-closed-other-key`).
@@ -1219,9 +1227,6 @@ Looks like a mistake:
 - `bksp` at the start of a headline that cannot join the one above, for their
   length or because both have a note, still takes the cursor to the end of
   the upper headline (`join-before-too-long`, `join-before-both-noted`).
-- When the outline's last headline is deleted, an empty headline is put at
-  the outline's end on the top level, whatever level the deleted one had
-  (`delete-headline-last`, `delete-headline-closed-last-yes`).
 - An outline without headlines, which a file can hold, takes no key at all:
   it can never get a headline (`show-empty-keys`, `empty-type`,
   `enter-empty`).
@@ -1235,8 +1240,6 @@ Looks like a mistake:
   own headline the previous position, also when it changes nothing or SKPlus
   refuses it (`previous-set-close`, `previous-set-promote-refused`,
   `previous-set-join-refused`).
-- Deleting the outline's last headline makes the headline before it the
-  previous position, whatever it was (`previous-delete-last`).
 - `c-q p` to a headline one row below the window leaves the cursor on the
   window's last row, which it otherwise keeps off, and `down` then keeps it
   there (`previous-window-one-below`, `previous-window-one-below-down`).

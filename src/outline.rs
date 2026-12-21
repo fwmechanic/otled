@@ -4414,22 +4414,24 @@ impl Editor {
         self.remove(cur, cur + 1);
     }
 
-    /// Take headlines out of the outline; the cursor goes to the start of the
-    /// one that follows them. After the outline's last headline none does, and
-    /// SKPlus puts an empty one there, on the top level.
+    /// Land on the following headline, or the last visible one at the end.
+    /// Only an empty outline needs a new headline to type on.
     fn remove(&mut self, from: usize, to: usize) {
-        let was_first = self.previous == Some(from);
+        let was_previous = self.previous == Some(from);
         self.lines.drain(from..to);
         self.forget(from, to);
-        if from == self.lines.len() {
+        if self.lines.is_empty() {
             self.lines.push(Headline::empty(0, false));
-            // The headline the new one comes after is the previous position
-            // then, whatever it was. With none before it, the new one is in
-            // the place of the one it stands for.
-            self.previous = self.prev_showing(from).or(was_first.then_some(from));
+            self.previous = was_previous.then_some(0);
         }
         self.changed = true;
-        self.land_on(from);
+        let at = if from == self.lines.len() {
+            self.last_showing()
+        } else {
+            from
+        };
+        self.top = self.top.min(at);
+        self.land_on(at);
     }
 
     /// The headlines `from..to` are out of the outline: a previous position on
@@ -9148,8 +9150,7 @@ mod tests {
         }
     }
 
-    // Inserting a sibling skips the open branch, including its visible children.
-    const AFTER_SUBTREE: &[&str] = &["file", "line and level", "rows", "bar", "cursor"];
+    const FILE_AND_CURSOR: &[&str] = &["file", "line and level", "rows", "bar", "cursor"];
 
     // SKPlus appended a dated headline. otled leaves the outline and cursor alone.
     const NO_DATE_HEADLINE: &[&str] = &[
@@ -9168,12 +9169,20 @@ mod tests {
     /// kept as the record of what SKPlus does; `at_the_limit` and
     /// `the_window_comes_back` say what otled does instead.
     const DIFFERENT_ON_PURPOSE: &[(&str, &[&str])] = &[
-        ("enter-at-end", AFTER_SUBTREE),
-        ("enter-at-end-type", AFTER_SUBTREE),
-        ("enter-keypad", AFTER_SUBTREE),
-        ("enter-past-end", AFTER_SUBTREE),
-        ("enter-twice", AFTER_SUBTREE),
-        ("enter-wordstar", AFTER_SUBTREE),
+        // Inserting a sibling skips the open branch, including its visible children.
+        ("enter-at-end", FILE_AND_CURSOR),
+        ("enter-at-end-type", FILE_AND_CURSOR),
+        ("enter-keypad", FILE_AND_CURSOR),
+        ("enter-past-end", FILE_AND_CURSOR),
+        ("enter-twice", FILE_AND_CURSOR),
+        ("enter-wordstar", FILE_AND_CURSOR),
+        // Deleting at the end no longer makes a blank root or resets
+        // a previous position on a surviving headline.
+        ("delete-headline-last", FILE_AND_CURSOR),
+        ("delete-headline-last-top", FILE_AND_CURSOR),
+        ("delete-headline-closed-last-yes", FILE_AND_CURSOR),
+        ("previous-delete-last", FILE_AND_CURSOR),
+        ("previous-delete-last-back", FILE_AND_CURSOR),
         // The new child is a sibling of all existing children.
         ("deeper-at-end", &["file", "rows"]),
         ("deeper-closed", &["file", "rows"]),
@@ -9609,6 +9618,63 @@ mod tests {
         // The restored note still has its own undo history.
         keys(&mut ed, "f9 a-bksp");
         assert!(ed.note().unwrap().bytes().is_none());
+    }
+
+    #[test]
+    fn deleting_a_trailing_blank_removes_it_from_the_file_and_move_destinations() {
+        let mut ed = dotted(&["A", "B", ".child", ""]);
+        keys(&mut ed, "c-pgdn c-y");
+        assert_eq!(place(&ed), (2, None, 0));
+        assert_eq!(
+            shape(&Editor::from_otl(&ed.to_otl()).unwrap()),
+            ["A", "B", ".child"]
+        );
+        assert_eq!(
+            keys(&mut ed, "a-m"),
+            [Outcome::ChooseRoot {
+                roots: vec![(0, "A".into()), (1, "B".into())],
+                follow: false,
+            }]
+        );
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["A", "B", ".child", ""]);
+        assert_eq!(ed.cur, 3);
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert_eq!(shape(&ed), ["A", "B", ".child"]);
+        assert_eq!(ed.cur, 2);
+        keys(&mut ed, "c-y c-y c-y");
+        assert_eq!(shape(&ed), [""]);
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn deleting_the_last_branch_lands_on_the_previous_visible_headline() {
+        let mut ed = dotted(&["A", "B", ".hidden", "C", ".child"]);
+        keys(&mut ed, "down kp- down kp- c-pgup c-pgdn c-z c-z");
+        assert_eq!((ed.top, ed.cur), (3, 3));
+        keys(&mut ed, "c-y n");
+        assert_eq!(shape(&ed), ["A", "B+", ".hidden", "C+", ".child"]);
+        keys(&mut ed, "c-y y");
+        assert_eq!(shape(&ed), ["A", "B+", ".hidden"]);
+        assert_eq!(place(&ed), (1, None, 0));
+        assert_eq!(sound(&ed), Ok(()));
+        keys(&mut ed, "c-q p");
+        assert_eq!(ed.cur, 0);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["A", "B+", ".hidden", "C+", ".child"]);
+    }
+
+    #[test]
+    fn deleting_the_last_hoisted_part_leaves_the_gaps_alone() {
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "kp- c-y y");
+        assert_eq!(in_sight(&ed), ["a1"]);
+        assert_eq!(shape(&ed), ["A", ".a1", ".a2", "B", ".b1", "C"]);
+        assert_eq!(sound(&ed), Ok(()));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(in_sight(&ed), ["a1", "b2+", ".deep"]);
+        assert_eq!(sound(&ed), Ok(()));
     }
 
     #[test]
@@ -10328,7 +10394,7 @@ mod tests {
         // A closed headline that was deleted with what is under it comes back
         // closed, with the cursor on it.
         keys(&mut ed, "up kp- c-y y");
-        assert_eq!(shape(&ed), ["onXe", ""]);
+        assert_eq!(shape(&ed), ["onXe"]);
         keys(&mut ed, "a-bksp");
         assert_eq!(
             (shape(&ed), ed.cur),
@@ -10338,7 +10404,7 @@ mod tests {
         // them is taken back, and what was taken back can still be put back.
         keys(&mut ed, "kp+ f7 f8 kp-");
         keys(&mut ed, "as-bksp");
-        assert_eq!(shape(&ed), ["onXe", ""]);
+        assert_eq!(shape(&ed), ["onXe"]);
         keys(&mut ed, "a-bksp");
         assert_eq!(shape(&ed), ["onXe", "two+", ".three"]);
 
