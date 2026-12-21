@@ -1105,6 +1105,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   | a headline of the marked block | a cyan band: the terminal's background taken 35% of the way to cyan (`#00aaaa`, the cyan of SKPlus's bar), from where its text starts to the window's edge, as the bar; the text on it unchanged |
   | the bar on a headline of the marked block | that band, taken 30% of the way to the text color |
   | the marks `≡` and `►` | cyan, except for the dim triangle described below |
+  | done headline text, dim triangles and restored entries in the recovery list | 65% of the terminal's text color and 35% of its background |
   | the dot for a changed outline | amber (`#e0a030`), on the terminal's background; on a light background the dot is darker |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
   | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |

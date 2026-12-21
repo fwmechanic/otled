@@ -534,9 +534,8 @@ const BLOCK_CYAN: Rgb = (0x00, 0xaa, 0xaa);
 const BLOCK_STRENGTH: f32 = 0.35;
 const BAR_IN_BLOCK_STRENGTH: f32 = 0.30;
 const RULE_STRENGTH: f32 = 0.5;
-/// How far the text of a paler row is from the terminal's text toward its
-/// background.
-const PALE_STRENGTH: f32 = 0.5;
+/// Blend dim text and triangles 35% of the way toward the background.
+const PALE_STRENGTH: f32 = 0.35;
 /// The variable that names another color for the WikiWords than amber.
 const WIKI_COLOR: &str = "OTLED_WIKI_COLOR";
 /// The variable that names a file for a log of the keys: a line for each
@@ -4497,7 +4496,11 @@ mod tests {
         app.paste(" NewLink @!");
         keys(&mut app, "c-kp- up");
         let closed = app.ed.to_otl();
-        for colors in [Some(DARK), Some(LIGHT), None] {
+        for (colors, dim) in [
+            (Some(DARK), Color::Rgb(0x74, 0x74, 0x74)),
+            (Some(LIGHT), Color::Rgb(0x9a, 0xa6, 0xa5)),
+            (None, Color::Reset),
+        ] {
             app.look = Look::new(colors);
             let (buffer, _) = cells(&mut app, 50, 10);
             let line = &app.ed.window()[1];
@@ -4505,7 +4508,7 @@ mod tests {
             let at = |x| &buffer[(x, 2)];
             assert_eq!(at(3).fg, Color::Cyan); // closed mark
             assert_eq!(at(5).symbol(), "B");
-            assert_eq!(at(5).fg, app.look.pale.fg.unwrap_or(Color::Reset));
+            assert_eq!(at(5).fg, dim);
             assert_eq!(at(5).modifier.contains(Modifier::DIM), colors.is_none());
             assert!(at(11).modifier.contains(Modifier::UNDERLINED));
             assert!(!at(11).modifier.contains(Modifier::DIM));
