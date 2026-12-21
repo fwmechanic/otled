@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Keep the end of a path without splitting a wide or accented character.
+fn path_suffix(path: &str, room: usize) -> &str {
+    let span = Span::raw(path);
+    let mut excess = span.width().saturating_sub(room);
+    let mut start = 0;
+    for glyph in span.styled_graphemes(Style::new()) {
+        if excess == 0 {
+            break;
+        }
+        start += glyph.symbol.len();
+        excess = excess.saturating_sub(Span::raw(glyph.symbol).width());
+    }
+    &path[start..]
+}
+
 impl App {
     // A shortened destination could identify several different files.
     // Allow cancellation while the full overwrite target cannot be shown.
@@ -370,7 +385,7 @@ impl App {
             let cells = Line::from(text.as_str()).width();
             return (Line::styled(text, self.look.title), Some(cells));
         }
-        let len = |s: &str| s.chars().count();
+        let len = |s: &str| Span::raw(s).width();
         let look = self.look;
         // A list in the outline's place (the keys, the Search Options, a
         // note's URLs, what the saves took away) has the line for what it is
@@ -607,8 +622,8 @@ impl App {
                 parts.insert(0, (Part::Headline, shown.trim_end().to_string()));
             }
         }
-        let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
-        let file = name.iter().rev().take_while(|&&c| c != '/').count();
+        let name = shown_name(&self.name, &self.display_home);
+        let file = len(name.rsplit('/').next().unwrap_or_default());
         // A hoisted headline is named after the file, its start at least, if
         // the window has room for both; the hoisted block, and a filter's
         // view, by the number of its parts, and by the headline that the
@@ -644,8 +659,7 @@ impl App {
             parts.insert(0, (Part::Hoist, hoisted));
         }
         if headline.is_none() && room >= file && !listed {
-            let name: String = name[name.len().saturating_sub(room)..].iter().collect();
-            parts.insert(0, (Part::Name, name));
+            parts.insert(0, (Part::Name, path_suffix(&name, room).to_owned()));
         }
 
         // The line as cells, each with its style: only the rules between the
@@ -684,15 +698,15 @@ impl App {
             put(&mut line, " ", plain);
         }
         // The cursor: a space behind a question, right behind a text.
-        let question_end =
-            asks.then_some(line.len().saturating_sub(usize::from(typed) + after_cursor));
+        let mut line = line_of(line);
+        let used = line.width();
+        let question_end = asks.then_some(used.saturating_sub(usize::from(typed) + after_cursor));
         if asks {
-            put(&mut line, "  ", plain);
+            line.push_span("  ");
         }
-        let fill = width.saturating_sub(line.len());
-        put(&mut line, &"═".repeat(fill), look.rule);
-        line.truncate(width);
-        (line_of(line), question_end)
+        let fill = width.saturating_sub(used + if asks { 2 } else { 0 });
+        line.push_span(Span::styled("═".repeat(fill), look.rule));
+        (line, question_end)
     }
 }
 
@@ -701,6 +715,18 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use std::fs;
+    #[test]
+    fn a_wide_directory_keeps_the_argument_cursor_after_the_text() {
+        let (mut app, _scratch) = app("wide-path");
+        app.name = "/資料/T.OTL".into();
+        keys(&mut app, "f10 x");
+        for width in 20..30 {
+            let (buffer, cursor) = cells(&mut app, width, 4);
+            assert_eq!(cursor.1, 0);
+            assert_eq!(buffer[(cursor.0 - 1, 0)].symbol(), "x");
+            assert_eq!(buffer[(width - 1, 0)].symbol(), "═");
+        }
+    }
     #[test]
     fn small_windows_show_questions_values_and_the_field_cursor() {
         let (mut app, scratch) = app("resize");

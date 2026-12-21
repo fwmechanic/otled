@@ -396,6 +396,11 @@ impl OutlineFile {
         }
     }
 
+    /// The resolved path used for saves, with control characters made printable.
+    pub fn display_name(&self) -> String {
+        self.path.to_string_lossy().replace(char::is_control, "?")
+    }
+
     /// The folder that the outline's file is in.
     pub fn folder(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new(""))

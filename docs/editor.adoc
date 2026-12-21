@@ -276,6 +276,11 @@ more room.
 
 === File access
 
+The outline's status line shows the absolute path after following symbolic
+links. It abbreviates your home directory as `~`. From `~/SKPLUS`, opening
+`./new.OTL` shows `~/SKPLUS/new.OTL`. If space is tight, the left end of
+the path gives way first.
+
 *Opening the same outline twice.* The first `otled` session can edit.
 A second opens the last saved outline with *Read-only* on the status line.
 You can browse, search, copy text, and export to another file. To edit the

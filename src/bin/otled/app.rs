@@ -745,6 +745,15 @@ fn shown_name(name: &str, home: &str) -> String {
     }
 }
 
+// Compare the resolved outline with the resolved home directory, even when
+// HOME names a symbolic link. Keep HOME itself for opening links and files.
+fn display_home(home: &str) -> String {
+    Path::new(home)
+        .canonicalize()
+        .map(|path| path.to_string_lossy().replace(char::is_control, "?"))
+        .unwrap_or_else(|_| home.to_owned())
+}
+
 /// A part of the status line between two of its rules.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Part {
@@ -886,6 +895,7 @@ pub struct App {
     opener: Opener,
     /// The home folder, for a path that starts with `~/`.
     home: String,
+    display_home: String,
     /// What reads the host's clipboard: the desktop, through wl-paste.
     clipboard: Clipboard,
     /// What knows the plain forms of characters: iconv.
@@ -903,7 +913,7 @@ pub struct App {
 /// Open the file and edit it until the user leaves.
 pub fn run(name: &str, indent: usize) -> Result<(), String> {
     let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
-    let mut app = App::new(bytes.as_deref(), file, name).map_err(|e| format!("{name}: {e}"))?;
+    let mut app = App::new(bytes.as_deref(), file).map_err(|e| format!("{name}: {e}"))?;
     app.ed.set_indent(indent);
     app.url_rules = url_rules::path(
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
@@ -945,16 +955,17 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
 }
 
 impl App {
-    fn new(bytes: Option<&[u8]>, file: OutlineFile, name: &str) -> io::Result<App> {
+    fn new(bytes: Option<&[u8]>, file: OutlineFile) -> io::Result<App> {
         let ed = Editor::open(bytes, file.read_only_reason().is_some())?;
+        let home = std::env::var("HOME").unwrap_or_default();
         let message = file
             .read_only_reason()
             .unwrap_or(if bytes.is_none() { "New file" } else { "" })
             .to_owned();
         Ok(App {
             ed,
+            name: file.display_name(),
             file,
-            name: name.to_string(),
             look: Look::new(None),
             message,
             refused: false,
@@ -977,7 +988,8 @@ impl App {
             opener: Box::new(xdg_open),
             #[cfg(test)]
             opener: Box::new(|url| panic!("a test would have opened {url}")),
-            home: std::env::var("HOME").unwrap_or_default(),
+            display_home: display_home(&home),
+            home,
             #[cfg(not(test))]
             clipboard: Box::new(wl_paste),
             #[cfg(test)]
@@ -1942,11 +1954,11 @@ impl App {
         match after {
             AfterSave::Automatic | AfterSave::Stay => {}
             AfterSave::Leave => self.leaving = true,
-            AfterSave::Switch(path) => {
+            AfterSave::Switch(_) => {
                 let (file, editor) = next.expect("validated destination");
                 self.autosave.reset_file();
                 self.ed.switch_to(editor);
-                self.name = path.to_string_lossy().replace(char::is_control, "?");
+                self.name = file.display_name();
                 self.say(file.read_only_reason().unwrap_or(""));
                 self.file = file;
             }
@@ -1997,7 +2009,9 @@ mod tests {
         let path = dir.join("T.OTL");
         fs::write(&path, OUTLINE).unwrap();
         let (file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        let mut app = App::new(bytes.as_deref(), file, "T.OTL").unwrap();
+        let mut app = App::new(bytes.as_deref(), file).unwrap();
+        // Keep screen layouts independent of the temporary directory.
+        app.name = "T.OTL".into();
         app.url_rules = url_rules::path(Some(dir.join("config")), None);
         (app, Scratch { dir, path })
     }
@@ -2056,7 +2070,7 @@ mod tests {
         let seed = writer.ed.to_otl();
         assert_eq!(writer.file.save(&seed, false).unwrap(), Save::Saved);
         let (file, bytes) = OutlineFile::open(scratch.path.to_str().unwrap()).unwrap();
-        let mut view = App::new(bytes.as_deref(), file, "T.OTL").unwrap();
+        let mut view = App::new(bytes.as_deref(), file).unwrap();
         let white_on_red = |app: &mut App, width| {
             let (buffer, _) = cells(app, width, 6);
             (0..width)
@@ -2908,6 +2922,26 @@ mod tests {
         assert_eq!(draw(&mut app, 20, 4).rows[0], "═ some/where/T.OTL ═");
     }
 
+    #[test]
+    fn status_shows_the_resolved_path_on_open_and_switch() {
+        let (writer, scratch) = app("status-path");
+        drop(writer);
+        let alias = scratch.dir.join("alias.OTL");
+        std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
+        let (file, bytes) = OutlineFile::open(&alias).unwrap();
+        let mut app = App::new(bytes.as_deref(), file).unwrap();
+        let home = scratch.dir.join("home");
+        std::os::unix::fs::symlink(".", &home).unwrap();
+        app.display_home = display_home(home.to_str().unwrap());
+        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/T.OTL ═"));
+
+        fs::create_dir(scratch.dir.join("sub")).unwrap();
+        fs::write(scratch.dir.join("sub/other.OTL"), OUTLINE).unwrap();
+        std::os::unix::fs::symlink("sub/other.OTL", scratch.dir.join("next.OTL")).unwrap();
+        keys(&mut app, "f10 n e x t c-o");
+        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/sub/other.OTL ═"));
+    }
+
     /// A file in the user's home folder is named as a shell names it.
     #[test]
     fn a_path_in_the_home_folder_starts_with_a_tilde() {
@@ -2928,7 +2962,7 @@ mod tests {
             assert_eq!(shown_name(name, home), name, "{home}");
         }
         let (mut app, _scratch) = app("home");
-        app.home = "/home/someone".to_string();
+        app.display_home = "/home/someone".to_string();
         app.name = "/home/someone/notes/of/the/year/T.OTL".to_string();
         assert_eq!(
             draw(&mut app, 40, 4).rows[0],
@@ -4920,7 +4954,7 @@ mod tests {
         let kept = kept.map(|entry| entry.unwrap().path()).next().unwrap();
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(OUTLINE));
-        let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
+        let mut old = App::new(bytes.as_deref(), file).unwrap();
         keys(&mut old, "a-m");
         assert!(old.refused && old.choices.is_none() && !old.ed.changed());
         keys(&mut old, "y c-k d");
@@ -4939,7 +4973,7 @@ mod tests {
         assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
         // Unchanged, it is left as any outline is.
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
-        let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
+        let mut old = App::new(bytes.as_deref(), file).unwrap();
         keys(&mut old, "down c-4");
         assert!(old.leaving);
     }

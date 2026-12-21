@@ -324,7 +324,7 @@ mod tests {
         let (_writer, scratch) = app("auto-new");
         let new = scratch.dir.join("new.OTL");
         let (file, bytes) = OutlineFile::open(&new).unwrap();
-        let mut app = App::new(bytes.as_deref(), file, "new.OTL").unwrap();
+        let mut app = App::new(bytes.as_deref(), file).unwrap();
         assert!(!away(&mut app));
         assert!(!new.exists());
         keys(&mut app, "n");
@@ -336,7 +336,7 @@ mod tests {
     fn viewers_and_kept_versions_never_autosave() {
         let (mut writer, scratch) = app("auto-viewer");
         let (file, bytes) = OutlineFile::open(&scratch.path).unwrap();
-        let mut viewer = App::new(bytes.as_deref(), file, "view.OTL").unwrap();
+        let mut viewer = App::new(bytes.as_deref(), file).unwrap();
         assert!(viewer.file.read_only_reason().is_some());
         viewer.ed.set_changed(true);
         assert!(!away(&mut viewer));
@@ -349,7 +349,7 @@ mod tests {
             .unwrap()
             .path();
         let (file, bytes) = OutlineFile::open(&old).unwrap();
-        let mut backup = App::new(bytes.as_deref(), file, "old.OTL").unwrap();
+        let mut backup = App::new(bytes.as_deref(), file).unwrap();
         keys(&mut backup, "y");
         assert!(backup.ed.changed() && !away(&mut backup));
         assert!(backup.autosave.warning.is_none());
