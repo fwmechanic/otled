@@ -522,6 +522,9 @@ pub struct Row {
     /// The columns of the row's marks for a closed headline and for a note, where
     /// the window shows them.
     pub marks: Vec<usize>,
+    /// Dim the closed triangle when the parent is unfinished but every
+    /// direct child is done.
+    pub dim_triangle: bool,
     /// The column of the cursor's mark (`MARK_CURRENT`), where the window
     /// shows it: SKPlus draws one on the cursor's headline unless that has a
     /// note, whose mark is in the same column. otled draws none: the bar
@@ -1726,7 +1729,12 @@ impl Editor {
         // under it. One column before: the mark of a note, or else of the cursor.
         let mut marks = Vec::new();
         let mut cursor_mark = None;
-        if !h.open && self.has_children(i) {
+        let hidden: &[Headline] = if h.open {
+            &[]
+        } else {
+            &self.lines[i + 1..self.subtree_end(i)]
+        };
+        if !hidden.is_empty() {
             cells[start - 2] = MARK_CLOSED;
             marks.push(start - 2);
         }
@@ -1766,9 +1774,14 @@ impl Editor {
         let mut tags = Vec::new();
         let all = tag::tags(&h.text);
         // The mark can be outside the visible columns.
-        let dimmed = i != self.cur
-            && filter != Some(Filter::DoneThisWeek)
-            && all.iter().any(tag::Tag::is_done);
+        let done = all.iter().any(tag::Tag::is_done);
+        let dimmed = done && i != self.cur && filter != Some(Filter::DoneThisWeek);
+        let dim_triangle = !done
+            && !hidden.is_empty()
+            && hidden
+                .iter()
+                .filter(|child| child.level == h.level + 1)
+                .all(|child| tag::tags(&child.text).iter().any(tag::Tag::is_done));
         for tag in all {
             let cols = in_window(start + tag.at.start)..in_window(start + tag.at.end);
             if cols.is_empty() {
@@ -1804,6 +1817,7 @@ impl Editor {
             current: i == self.cur,
             text_from: start.saturating_sub(self.left),
             marks: marks.into_iter().filter_map(shown).collect(),
+            dim_triangle,
             cursor_mark: cursor_mark.and_then(shown),
             in_block: h.marked && self.block_shown,
             link: h
@@ -7267,6 +7281,33 @@ mod tests {
         let mut ed = Editor::with(heads.collect());
         ed.set_clock(monday_noon());
         ed
+    }
+
+    #[test]
+    fn the_closed_triangle_counts_only_direct_children_of_an_unfinished_parent() {
+        let mut ed = dotted(&[
+            "Parent",
+            ".One @!",
+            "..Unfinished",
+            ".Two @!261207",
+            "Other",
+            ".Child",
+        ]);
+        assert!(!ed.window()[0].dim_triangle);
+        keys(&mut ed, "c-kp-");
+        assert!(ed.window()[0].dim_triangle);
+        keys(&mut ed, "a-x");
+        assert!(!ed.window()[0].dim_triangle);
+        keys(&mut ed, "a-bksp");
+        assert!(ed.window()[0].dim_triangle);
+        keys(&mut ed, "c-kp+ down down down a-x c-pgup c-kp-");
+        assert!(!ed.window()[0].dim_triangle);
+
+        for lines in [&["Leaf"][..], &["Parent", ".One @!bad", ".Two @!"]] {
+            let mut ed = dotted(lines);
+            keys(&mut ed, "c-kp-");
+            assert!(!ed.window()[0].dim_triangle);
+        }
     }
 
     #[test]

@@ -463,9 +463,11 @@ choices for that paste. If saving a rule fails, the paste still stands.
   business hours, `@bhe` for Eastern business hours, and `@spring` for the
   season. `a-x` adds or removes the done mark (`@!261209`).
 * A done mark dims the ordinary text of that headline. Children keep their
-  own completion status. Open a closed branch as usual to see them. The
-  cursor line and the _Done this week_ view retain full contrast, as do
-  links, tags and highlights. Completion never hides a headline.
+  own completion status. Text on the cursor line and in the _Done this
+  week_ view retains full contrast, as do links, tags and highlights.
+  Completion never hides a headline.
+* A dim `▶` means the closed headline is still unfinished and all its
+  direct children are done. Grandchildren don't affect the triangle.
 * `a-f` offers _Now_, _Today_, _This week_, _Overdue_ and _Done this week_.
   The chosen filter shows matching headlines with their descendants. In
   that view tags are green when they hold under the filter and red when they

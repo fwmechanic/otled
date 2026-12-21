@@ -18,6 +18,19 @@ fn path_suffix(path: &str, room: usize) -> &str {
 }
 
 impl App {
+    pub(super) fn draw_terminal(&mut self, frame: &mut Frame, no_color: bool) {
+        self.draw(frame);
+        if no_color {
+            // Strip colors before Ratatui compares frames. Otherwise Crossterm
+            // emits an empty color sequence that resets attributes such as DIM.
+            for cell in &mut frame.buffer_mut().content {
+                cell.fg = Color::Reset;
+                cell.bg = Color::Reset;
+                cell.underline_color = Color::Reset;
+            }
+        }
+    }
+
     // A shortened destination could identify several different files.
     // Allow cancellation while the full overwrite target cannot be shown.
     pub(super) fn export_clipped(&self, width: u16, height: u16) -> bool {
@@ -344,6 +357,7 @@ impl App {
                     style
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
+                    MARK_CLOSED if mark && row.dim_triangle => (CLOSED_AS_DRAWN, look.pale),
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
                     MARK_NOTE if mark && row.link => (LINK_AS_DRAWN, style),
                     // SKPlus's mark of the cursor's headline is not drawn:

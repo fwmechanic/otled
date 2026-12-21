@@ -621,7 +621,7 @@ struct Look {
     asked_in_note: Style,
     /// The title of a group in the list of keys.
     title: Style,
-    /// Completed headlines and entries already restored from a backup.
+    /// Completed headlines, triangles whose children are done, and restored entries.
     pale: Style,
     /// A WikiWord that a headline begins with, which is a link to that
     /// headline: the word in amber, the changed dot's color. And one that no
@@ -948,7 +948,7 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
         }
     }
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .and_then(|mut terminal| app.run(&mut terminal, early))
+        .and_then(|mut terminal| app.run(&mut terminal, early, no_color))
         .map_err(|e| format!("the terminal failed: {e}"));
     drop(session);
     result
@@ -1039,10 +1039,13 @@ impl App {
         &mut self,
         terminal: &mut Terminal<impl Backend<Error = io::Error>>,
         early: Vec<Event>,
+        no_color: bool,
     ) -> io::Result<()> {
         let mut early = early.into_iter();
         'redraw: while !self.leaving {
-            let drawn = terminal.draw(|frame| self.draw(frame))?.area;
+            let drawn = terminal
+                .draw(|frame| self.draw_terminal(frame, no_color))?
+                .area;
             let event = match early.next() {
                 Some(event) => event,
                 None => loop {
@@ -2729,6 +2732,46 @@ mod tests {
         assert_eq!(cursor, (3, 1));
         keys(&mut app, "x");
         assert_eq!(draw(&mut app, 120, 40).rows[1], "onex");
+    }
+
+    #[test]
+    fn only_the_triangle_dims_when_the_direct_children_are_done() {
+        let (mut app, _scratch) = app("dim-triangle");
+        // B mid has a note and a literal pointer. Its child is done and
+        // its grandchild is still unfinished.
+        keys(&mut app, "down f9 n esc ► down a-x up c-kp-");
+        let closed = app.ed.to_otl();
+        for colors in [Some(DARK), Some(LIGHT), None] {
+            app.look = Look::new(colors);
+            let (buffer, _) = cells(&mut app, 50, 10);
+            let at = |x| &buffer[(x, 2)];
+            assert_eq!(at(3).symbol(), "▶");
+            assert_eq!(at(3).fg, app.look.pale.fg.unwrap_or(Color::Reset));
+            assert_eq!(at(3).modifier.contains(Modifier::DIM), colors.is_none());
+            assert_eq!(at(4).symbol(), "≡");
+            assert_eq!(at(4).fg, Color::Cyan);
+            assert!(!at(4).modifier.contains(Modifier::DIM));
+            assert_eq!(at(5).symbol(), "►");
+            assert_eq!(at(5).fg, Color::Reset);
+            assert!(!at(5).modifier.contains(Modifier::DIM));
+            assert_eq!(app.ed.to_otl(), closed);
+        }
+        keys(&mut app, "up");
+        let (buffer, _) = cells(&mut app, 50, 10);
+        assert!(buffer[(3, 2)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(6, 2)].modifier.contains(Modifier::DIM));
+
+        // Under NO_COLOR a tag ending the previous row must not cause
+        // a color reset on the triangle.
+        keys(&mut app, "a-x down down");
+        let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        terminal
+            .draw(|frame| app.draw_terminal(frame, true))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content.iter().all(|cell| cell.fg == Color::Reset));
+        assert_eq!(buffer[(3, 2)].symbol(), "▶");
+        assert!(buffer[(3, 2)].modifier.contains(Modifier::DIM));
     }
 
     #[test]

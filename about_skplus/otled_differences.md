@@ -1104,7 +1104,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, from where the headline's text starts to the window's edge; the text on it unchanged |
   | a headline of the marked block | a cyan band: the terminal's background taken 35% of the way to cyan (`#00aaaa`, the cyan of SKPlus's bar), from where its text starts to the window's edge, as the bar; the text on it unchanged |
   | the bar on a headline of the marked block | that band, taken 30% of the way to the text color |
-  | the marks `≡` and `►` | cyan |
+  | the marks `≡` and `►` | cyan, except for the dim triangle described below |
   | the dot for a changed outline | amber (`#e0a030`), on the terminal's background; on a light background the dot is darker |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
   | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |
@@ -1125,6 +1125,9 @@ words themselves, so SKPlus reads and writes such a file as any other.
   (U+25BA, a "pointer"). SKPlus's font draws that as a triangle about as
   wide as it is tall; today's fonts draw `►` as a flat arrowhead, and `▶`
   as the triangle. The same character in a headline's text stays `►`.
+  When the closed headline is unfinished and every direct child is done,
+  the triangle dims even on the cursor line. Deeper descendants have no
+  effect. The headline text and note mark keep their usual styles.
 - The bar on the cursor's headline starts where the headline's text starts,
   and so does the band on a headline of the marked block. SKPlus's bar
   starts one column before the text, where the mark of a note is, so the
