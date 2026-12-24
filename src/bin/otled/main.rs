@@ -8,10 +8,13 @@ mod term;
 
 const USAGE: &str = "\
 Usage: otled [--indent N] FILE.OTL
+       otled [--indent N] DIR
        otled --keytest
 
   --indent N   columns each level is indented by (0 to 8; SKPlus starts at 2)
   --keytest    ask for SKPlus's keys one at a time and say how each arrived
+
+  A DIR chooses an existing .OTL file in that directory before opening it.
 
   OTLED_WIKI_COLOR in the environment names the color of the WikiWords, in
   place of amber: #rrggbb, or one of the terminal's colors (cyan, lightred)

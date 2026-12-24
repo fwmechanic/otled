@@ -40,7 +40,8 @@ See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
 
 From the repository root, build with a current stable Rust toolchain and Git.
 Cargo fetches the pinned https://github.com/fwmechanic/crossterm/tree/otled-keypad-center[Crossterm fork]
-for keypad-center input. Then open an existing outline or name a new one.
+for keypad-center input. Then open an existing outline, name a new one, or
+give a directory to choose one of its `.OTL` files.
 
 [source,sh]
 ----

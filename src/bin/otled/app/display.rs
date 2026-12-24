@@ -17,17 +17,73 @@ fn path_suffix(path: &str, room: usize) -> &str {
     &path[start..]
 }
 
+/// Strip colors before Ratatui compares frames. Otherwise Crossterm emits an
+/// empty color sequence that resets attributes such as DIM.
+pub(super) fn strip_colors(frame: &mut Frame) {
+    for cell in &mut frame.buffer_mut().content {
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+        cell.underline_color = Color::Reset;
+    }
+}
+
+/// Draw the rows of a list in the outline's place, keeping the chosen row's
+/// bar from the first text cell to the edge of the window.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_list(
+    lines: &mut Vec<Line<'static>>,
+    look: Look,
+    width: usize,
+    room: usize,
+    chosen: usize,
+    count: usize,
+    typing: bool,
+    chosen_row: &mut Option<usize>,
+    row: &dyn Fn(usize) -> (String, Style),
+) {
+    let first = (chosen + 1).saturating_sub(room);
+    if !typing {
+        *chosen_row = Some(1 + chosen - first);
+    }
+    for n in first..count.min(first + room) {
+        let (text, plain) = row(n);
+        let cells: Vec<_> = text.chars().take(width).collect();
+        let end = if n == chosen { width } else { cells.len() };
+        lines.push(line_of((0..end).map(|col| {
+            let style = if n == chosen && col >= 1 {
+                look.bar.patch(plain)
+            } else {
+                plain
+            };
+            (cells.get(col).copied().unwrap_or(' '), style)
+        })));
+    }
+}
+
+/// The status line above a startup outline picker.
+pub(super) fn picker_status_line(
+    look: Look,
+    width: usize,
+    text: &str,
+    refused: bool,
+) -> Line<'static> {
+    let plain = Style::new();
+    let style = if refused { look.refusal } else { plain };
+    let mut line = line_of([('═', look.rule), (' ', plain)]);
+    line.push_span(Span::styled(text.to_string(), style));
+    line.push_span(" ");
+    let used = line.width();
+    if used < width {
+        line.push_span(Span::styled("═".repeat(width - used), look.rule));
+    }
+    line
+}
+
 impl App {
     pub(super) fn draw_terminal(&mut self, frame: &mut Frame, no_color: bool) {
         self.draw(frame);
         if no_color {
-            // Strip colors before Ratatui compares frames. Otherwise Crossterm
-            // emits an empty color sequence that resets attributes such as DIM.
-            for cell in &mut frame.buffer_mut().content {
-                cell.fg = Color::Reset;
-                cell.bg = Color::Reset;
-                cell.underline_color = Color::Reset;
-            }
+            strip_colors(frame);
         }
     }
 
@@ -166,23 +222,17 @@ impl App {
         let room = height - 1;
         let mut list =
             |chosen: usize, count: usize, typing: bool, row: &dyn Fn(usize) -> (String, Style)| {
-                let first = (chosen + 1).saturating_sub(room);
-                if !typing {
-                    chosen_row = Some(1 + chosen - first);
-                }
-                for n in first..count.min(first + room) {
-                    let (text, plain) = row(n);
-                    let cells: Vec<_> = text.chars().take(width).collect();
-                    let end = if n == chosen { width } else { cells.len() };
-                    lines.push(line_of((0..end).map(|col| {
-                        let style = if n == chosen && col >= 1 {
-                            look.bar.patch(plain)
-                        } else {
-                            plain
-                        };
-                        (cells.get(col).copied().unwrap_or(' '), style)
-                    })));
-                }
+                draw_list(
+                    &mut lines,
+                    look,
+                    width,
+                    room,
+                    chosen,
+                    count,
+                    typing,
+                    &mut chosen_row,
+                    row,
+                );
             };
         match overlay {
             Some(Overlay::Choices(chosen)) => {
@@ -558,12 +608,7 @@ impl App {
                         "Move and stay: Up/Down or number selects root  Enter moves  Esc cancels"
                     }
                     Some(Listed::Headline(..)) => HEADLINE_LIST_KEYS,
-                    Some(Listed::Outline(..)) if self.outlines_by_name => {
-                        "Outlines: A-Z  Tab newest first  Up/Down  Enter open  Esc cancel"
-                    }
-                    Some(Listed::Outline(..)) => {
-                        "Outlines: newest first  Tab A-Z  Up/Down  Enter open  Esc cancel"
-                    }
+                    Some(Listed::Outline(..)) => outline_picker_keys(self.outlines_by_name),
                     _ => URL_LIST_KEYS,
                 };
                 (keys.to_string(), false)

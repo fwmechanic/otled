@@ -240,6 +240,41 @@ pub fn is_outline(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("otl"))
 }
 
+/// Existing regular `.OTL` files directly in `dir`, without following into
+/// subdirectories. A symbolic link counts as what it points to.
+pub fn outlines_in(dir: &Path) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
+    outlines_in_where(dir, |_, _| true)
+}
+
+fn outlines_in_where(
+    dir: &Path,
+    mut keep: impl FnMut(&Path, &fs::Metadata) -> bool,
+) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !is_outline(&path) {
+            continue;
+        }
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let name = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .replace(char::is_control, "?");
+                return Err(io::Error::new(e.kind(), format!("{name}: {e}")));
+            }
+        };
+        if meta.is_file() && keep(&path, &meta) {
+            paths.push((path, meta.modified().ok()));
+        }
+    }
+    Ok(paths)
+}
+
 pub struct OutlineFile {
     access: Access,
     path: PathBuf,
@@ -285,38 +320,59 @@ impl OutlineFile {
 
     pub fn other_outlines(&self) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
         let current = self.current_id();
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(self.folder())? {
-            let path = entry?.path();
-            if path == self.path || !is_outline(&path) {
-                continue;
-            }
-            let Ok(meta) = path.metadata() else { continue };
-            if meta.is_file() && Some((meta.dev(), meta.ino())) != current {
-                paths.push((path, meta.modified().ok()));
-            }
+        outlines_in_where(self.folder(), |path, meta| {
+            path != self.path.as_path() && Some((meta.dev(), meta.ino())) != current
+        })
+    }
+
+    /// Resolve an existing regular outline without creating or locking its
+    /// sidecar.
+    fn check_existing(path: &Path) -> io::Result<(bool, PathBuf, fs::Metadata)> {
+        let kept = Access::kept_path(path);
+        let resolved = versions::outline_path(path)?;
+        let meta = fs::metadata(&resolved)?;
+        if !meta.is_file() {
+            return Err(io::Error::other("Expected a regular outline file"));
         }
-        Ok(paths)
+        Ok((kept, resolved, meta))
+    }
+
+    /// Lock and read an existing outline, checking its existence and type
+    /// first so a missing entry leaves no sidecar behind.
+    fn lock_existing(kept: bool, resolved: PathBuf) -> io::Result<(OutlineFile, Vec<u8>)> {
+        let access = if kept {
+            Access::KeptVersion
+        } else {
+            Access::open(&resolved)
+        };
+        let seen = read_disk(&resolved)?.ok_or(io::ErrorKind::NotFound)?;
+        let bytes = seen.bytes.clone();
+        Ok((
+            OutlineFile {
+                access,
+                path: resolved,
+                seen: Some(seen),
+                observed_mode: None,
+                asked: None,
+            },
+            bytes,
+        ))
+    }
+
+    /// Open a path that must already name a regular outline.
+    pub fn open_existing(path: &Path) -> io::Result<(OutlineFile, Vec<u8>)> {
+        let (kept, resolved, _) = Self::check_existing(path)?;
+        Self::lock_existing(kept, resolved)
     }
 
     /// A switch requires an existing file. Keep the old lock held while
     /// acquiring the new one, and check the actual bytes under that lock.
     pub fn open_other(&self, path: &Path) -> io::Result<(OutlineFile, Vec<u8>)> {
-        let resolved = fs::canonicalize(path)?;
-        let meta = fs::metadata(&resolved)?;
+        let (kept, resolved, meta) = Self::check_existing(path)?;
         if resolved == self.path || self.current_id() == Some((meta.dev(), meta.ino())) {
             return Err(io::Error::other("Already editing this outline"));
         }
-        if !meta.is_file() {
-            return Err(io::Error::other("Expected a regular outline file"));
-        }
-        let (file, bytes) = Self::open(if Access::kept_path(path) {
-            path
-        } else {
-            &resolved
-        })?;
-        let bytes = bytes.ok_or(io::ErrorKind::NotFound)?;
-        Ok((file, bytes))
+        Self::lock_existing(kept, resolved)
     }
 
     /// The file is itself a version that a save kept: it is in a folder of
@@ -966,6 +1022,56 @@ mod tests {
     }
 
     #[test]
+    fn outlines_in_lists_regular_otl_files_without_recursing_or_locking() {
+        let dir = scratch("list-outlines");
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(dir.join("folder.OTL")).unwrap();
+        fs::write(dir.join("alpha.OTL"), b"one").unwrap();
+        fs::write(dir.join("mixed.OtL"), b"two").unwrap();
+        fs::write(dir.join("notes.txt"), b"not an outline").unwrap();
+        fs::write(sub.join("nested.OTL"), b"deep").unwrap();
+        std::os::unix::fs::symlink(dir.join("alpha.OTL"), dir.join("link.otl")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.OTL"), dir.join("gone.OTL")).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&sub, &alias).unwrap();
+
+        let listed: Vec<_> = outlines_in(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.contains(&"alpha.OTL".to_string()));
+        assert!(listed.contains(&"mixed.OtL".to_string()));
+        assert!(listed.contains(&"link.otl".to_string()));
+        assert!(!listed.iter().any(|name| name.ends_with(".lock")));
+        assert_eq!(
+            names(&dir),
+            [
+                "alias",
+                "alpha.OTL",
+                "folder.OTL",
+                "gone.OTL",
+                "link.otl",
+                "mixed.OtL",
+                "notes.txt",
+                "sub"
+            ]
+        );
+        assert_eq!(names(&sub), ["nested.OTL"]);
+
+        let through_link: Vec<_> = outlines_in(&alias)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(through_link, ["nested.OTL"]);
+        assert_eq!(names(&sub), ["nested.OTL"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn picker_recognizes_aliases_after_the_writer_replaces_a_viewed_file() {
         let dir = scratch("picker-alias");
         let path = dir.join("T.OTL");
@@ -983,6 +1089,30 @@ mod tests {
         assert_eq!(others[0].0, old);
         assert!(view.open_other(&link).is_err());
         assert_eq!(view.open_other(&old).unwrap().1, b"first");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn outline_listing_propagates_metadata_errors_but_skips_gone_entries() {
+        let dir = scratch("list-metadata-error");
+        let path = dir.join("alpha.OTL");
+        fs::write(&path, b"one").unwrap();
+        std::os::unix::fs::symlink("missing.OTL", dir.join("gone.OTL")).unwrap();
+        let (file, _) = OutlineFile::open(&path).unwrap();
+        assert!(file.other_outlines().unwrap().is_empty());
+
+        let name = "lo\nop.OTL";
+        let looping = dir.join(name);
+        std::os::unix::fs::symlink(name, &looping).unwrap();
+        let expected = looping.metadata().unwrap_err().kind();
+        for err in [
+            outlines_in(&dir).unwrap_err(),
+            file.other_outlines().unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), expected, "{err}");
+            assert!(err.to_string().starts_with("lo?op.OTL:"), "{err}");
+        }
+        drop(file);
         fs::remove_dir_all(dir).unwrap();
     }
 

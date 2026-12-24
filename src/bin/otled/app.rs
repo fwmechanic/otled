@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -34,9 +34,11 @@ use std::time::{Duration, Instant, SystemTime};
 mod autosave;
 mod display;
 mod paste;
+mod startup;
 mod url_rules;
 use autosave::Autosave;
 use paste::{kind, PasteSource, QueryReview};
+use startup::{PickerView, StartupPicker};
 
 /// Resume the original command after a confirmed overwrite.
 #[derive(Debug, PartialEq)]
@@ -121,6 +123,72 @@ impl Listed {
             let time = if by_name { None } else { *modified };
             (Reverse(time), name.to_ascii_lowercase(), name.to_owned())
         });
+    }
+}
+
+/// Outline choices from a directory's candidate enumeration, newest first
+/// unless `by_name` is set. The picker shares this with Ctrl+O.
+fn outline_choices(
+    paths: Vec<(PathBuf, Option<SystemTime>)>,
+    by_name: bool,
+) -> (Vec<Listed>, bool) {
+    let mut items: Vec<_> = paths
+        .into_iter()
+        .map(|(path, modified)| {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .replace(char::is_control, "?");
+            Listed::Outline(path, name, modified)
+        })
+        .collect();
+    Listed::sort_outlines(&mut items, by_name);
+    (items, by_name)
+}
+
+/// Move through an outline picker: the keys shared by startup and Ctrl+O.
+/// Returns true when the key changed the chosen row or the order.
+fn outline_picker_move(
+    key: &Key,
+    items: &mut [Listed],
+    chosen: &mut usize,
+    by_name: &mut bool,
+) -> bool {
+    match key.base {
+        Base::Up => {
+            *chosen = chosen.saturating_sub(1);
+            true
+        }
+        Base::Down => {
+            *chosen = (*chosen + 1).min(items.len().saturating_sub(1));
+            true
+        }
+        Base::Home => {
+            *chosen = 0;
+            true
+        }
+        Base::End => {
+            *chosen = items.len().saturating_sub(1);
+            true
+        }
+        Base::Tab if !(key.ctrl || key.alt || key.shift) => {
+            let selected = items[*chosen].clone();
+            *by_name = !*by_name;
+            Listed::sort_outlines(items, *by_name);
+            *chosen = items.iter().position(|item| item == &selected).unwrap();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What the status line says while an outline picker is open.
+fn outline_picker_keys(by_name: bool) -> &'static str {
+    if by_name {
+        "Outlines: A-Z  Tab newest first  Up/Down  Enter open  Esc cancel"
+    } else {
+        "Outlines: newest first  Tab A-Z  Up/Down  Enter open  Esc cancel"
     }
 }
 
@@ -428,7 +496,13 @@ fn open_keylog(path: &Path) -> io::Result<std::fs::File> {
 /// what is none (a modifier alone, a release); and what the editor has after
 /// it: the cursor's headline with a `|` at the cursor, the word behind an `@`
 /// that the cursor is at, and what the status line says. A paste event gives its length. The resulting headline or message can include pasted text.
-fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: SystemTime) -> String {
+fn log_line(
+    event: &Event,
+    key: Option<Key>,
+    ed: Option<&Editor>,
+    said: &str,
+    time: SystemTime,
+) -> String {
     let at = local(time);
     let millis = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -443,21 +517,24 @@ fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: Syst
     };
     let key = key.map_or("-".to_string(), |key| key.to_string());
     let shown = |text: &[u8]| text.iter().map(|&b| screen_char(b)).collect::<String>();
-    let has = match ed.typing() {
-        Some(typing) => {
-            // Beyond the text's end the cursor is behind spaces that are in
-            // no text yet.
-            let (text, pos) = (typing.text, typing.pos);
-            let (before, behind) = text.split_at(pos.min(text.len()));
-            let spaces = " ".repeat(pos.saturating_sub(text.len()));
-            let word = typing.word.map_or("at no word".to_string(), |word| {
-                format!("at the word {:?}", shown(word))
-            });
-            format!(
-                "{:?} {word}",
-                format!("{}{spaces}|{}", shown(before), shown(behind))
-            )
-        }
+    let has = match ed {
+        Some(ed) => match ed.typing() {
+            Some(typing) => {
+                // Beyond the text's end the cursor is behind spaces that are in
+                // no text yet.
+                let (text, pos) = (typing.text, typing.pos);
+                let (before, behind) = text.split_at(pos.min(text.len()));
+                let spaces = " ".repeat(pos.saturating_sub(text.len()));
+                let word = typing.word.map_or("at no word".to_string(), |word| {
+                    format!("at the word {:?}", shown(word))
+                });
+                format!(
+                    "{:?} {word}",
+                    format!("{}{spaces}|{}", shown(before), shown(behind))
+                )
+            }
+            None => "no headline's text".to_string(),
+        },
         None => "no headline's text".to_string(),
     };
     format!(
@@ -909,8 +986,142 @@ pub struct App {
     leaving: bool,
 }
 
+fn terminal_look(colors: Option<Colors>, no_color: bool) -> Look {
+    let mut look = Look::new(if no_color { None } else { colors });
+    if no_color {
+        look.query = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    look
+}
+
+/// Environment settings read once for a run, shared by the startup picker
+/// and the outline it opens.
+struct Startup {
+    wiki: Option<Result<Color, String>>,
+    keylog: KeylogStart,
+}
+
+enum KeylogStart {
+    Off,
+    Opened { file: std::fs::File, log: String },
+    Failed(String),
+}
+
+impl Startup {
+    fn from_env() -> Self {
+        let wiki = std::env::var(WIKI_COLOR).ok().map(|name| {
+            named_color(&name).ok_or_else(|| format!("{WIKI_COLOR}: \"{name}\" is no color"))
+        });
+        let keylog = match std::env::var(KEYLOG) {
+            Err(_) => KeylogStart::Off,
+            Ok(log) => match open_keylog(Path::new(&log)) {
+                Ok(file) => KeylogStart::Opened { file, log },
+                Err(why) => KeylogStart::Failed(format!("{KEYLOG}: {log}: {why}")),
+            },
+        };
+        Self { wiki, keylog }
+    }
+
+    /// Show a key-log failure on the picker's status line.
+    fn picker_apply(&self, picker: &mut StartupPicker) {
+        if let KeylogStart::Failed(why) = &self.keylog {
+            picker.refuse(why.clone());
+        }
+    }
+
+    fn keylog_file(&mut self) -> Option<&mut std::fs::File> {
+        match &mut self.keylog {
+            KeylogStart::Opened { file, .. } => Some(file),
+            KeylogStart::Failed(_) | KeylogStart::Off => None,
+        }
+    }
+
+    /// Apply the startup settings to the opened outline, handing over the key
+    /// log opened for the picker instead of opening it again.
+    fn apply(&mut self, app: &mut App, read_only: Option<&str>) {
+        if let Some(wiki) = self.wiki.take() {
+            match wiki {
+                Ok(color) => app.look = app.look.with_wiki_color(color),
+                Err(why) => app.refuse(why),
+            }
+        }
+        match std::mem::replace(&mut self.keylog, KeylogStart::Off) {
+            KeylogStart::Off => {}
+            KeylogStart::Opened { file, log } => {
+                app.keylog = Some(file);
+                app.say(format!("Logging the keys to {log}"));
+            }
+            KeylogStart::Failed(why) => app.refuse(why),
+        }
+        if let Some(reason) = read_only {
+            if app.message != reason {
+                app.message = format!("{reason}. {}", app.message);
+            }
+        }
+    }
+}
+
+/// Open the outline chosen in a startup picker.
+fn open_selected(path: &Path, indent: usize) -> Result<App, String> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(char::is_control, "?");
+    let cannot = |e: io::Error| format!("Cannot open {name}: {e}");
+    let (file, bytes) = OutlineFile::open_existing(path).map_err(cannot)?;
+    let mut app = App::new(Some(&bytes), file).map_err(cannot)?;
+    app.ed.set_indent(indent);
+    app.url_rules = url_rules::path(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
+    Ok(app)
+}
+
+/// Choose an existing outline in a directory before opening anything.
+fn run_directory(name: &str, indent: usize) -> Result<(), String> {
+    let paths = crate::file::outlines_in(Path::new(name))
+        .map_err(|e| format!("{name}: {e}").replace(char::is_control, "?"))?;
+    if paths.is_empty() {
+        return Err("No .OTL files in this directory".into());
+    }
+    let mut picker = StartupPicker::new(paths);
+    let session = Session::start(true)?;
+    let (colors, early) = session.colors();
+    let no_color = crossterm::style::Colored::ansi_color_disabled();
+    let look = terminal_look(colors, no_color);
+    let mut startup = Startup::from_env();
+    startup.picker_apply(&mut picker);
+    let mut early: VecDeque<Event> = early.into();
+    let result = (|| -> Result<(), String> {
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+            .map_err(|e| format!("the terminal failed: {e}"))?;
+        let Some(mut app) = picker.run(
+            &mut terminal,
+            &mut early,
+            PickerView { no_color, look },
+            startup.keylog_file(),
+            |path| open_selected(path, indent),
+        )?
+        else {
+            return Ok(());
+        };
+        app.look = look;
+        let read_only = app.file.read_only_reason().map(str::to_owned);
+        startup.apply(&mut app, read_only.as_deref());
+        app.run(&mut terminal, early, no_color)
+            .map_err(|e| format!("the terminal failed: {e}"))
+    })();
+    drop(session);
+    result
+}
+
 /// Open the file and edit it until the user leaves.
 pub fn run(name: &str, indent: usize) -> Result<(), String> {
+    if Path::new(name).is_dir() {
+        return run_directory(name, indent);
+    }
     let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
     let mut app = App::new(bytes.as_deref(), file).map_err(|e| format!("{name}: {e}"))?;
     app.ed.set_indent(indent);
@@ -922,32 +1133,12 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
     let session = Session::start(true)?;
     let (colors, early) = session.colors();
     let no_color = crossterm::style::Colored::ansi_color_disabled();
-    app.look = Look::new(if no_color { None } else { colors });
-    if no_color {
-        app.look.query = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    }
-    if let Ok(name) = std::env::var(WIKI_COLOR) {
-        match named_color(&name) {
-            Some(color) => app.look = app.look.with_wiki_color(color),
-            None => app.refuse(format!("{WIKI_COLOR}: \"{name}\" is no color")),
-        }
-    }
-    if let Ok(log) = std::env::var(KEYLOG) {
-        match open_keylog(Path::new(&log)) {
-            Ok(file) => {
-                app.keylog = Some(file);
-                app.say(format!("Logging the keys to {log}"));
-            }
-            Err(why) => app.refuse(format!("{KEYLOG}: {log}: {why}")),
-        }
-    }
-    if let Some(reason) = app.file.read_only_reason() {
-        if app.message != reason {
-            app.message = format!("{reason}. {}", app.message);
-        }
-    }
+    app.look = terminal_look(colors, no_color);
+    let mut startup = Startup::from_env();
+    let read_only = app.file.read_only_reason().map(str::to_owned);
+    startup.apply(&mut app, read_only.as_deref());
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .and_then(|mut terminal| app.run(&mut terminal, early, no_color))
+        .and_then(|mut terminal| app.run(&mut terminal, early.into(), no_color))
         .map_err(|e| format!("the terminal failed: {e}"));
     drop(session);
     result
@@ -1037,15 +1228,14 @@ impl App {
     fn run(
         &mut self,
         terminal: &mut Terminal<impl Backend<Error = io::Error>>,
-        early: Vec<Event>,
+        mut early: VecDeque<Event>,
         no_color: bool,
     ) -> io::Result<()> {
-        let mut early = early.into_iter();
         'redraw: while !self.leaving {
             let drawn = terminal
                 .draw(|frame| self.draw_terminal(frame, no_color))?
                 .area;
-            let event = match early.next() {
+            let event = match early.pop_front() {
                 Some(event) => event,
                 None => loop {
                     // Some PTYs report a changed size without delivering a
@@ -1103,7 +1293,7 @@ impl App {
             }
             if let Some(log) = &mut self.keylog {
                 // A log that cannot be written is no reason to stop.
-                let line = log_line(&event, key, &self.ed, &self.message, (self.now)());
+                let line = log_line(&event, key, Some(&self.ed), &self.message, (self.now)());
                 let _ = writeln!(log, "{line}");
             }
             if let Some(text) = self.copied.take() {
@@ -1166,6 +1356,9 @@ impl App {
             let ctrl = key.ctrl && !key.alt && !key.shift;
             let outlines = matches!(items.first(), Some(Listed::Outline(..)));
             self.message.clear();
+            if outlines && outline_picker_move(&key, items, chosen, &mut self.outlines_by_name) {
+                return;
+            }
             let roots = matches!(items.first(), Some(Listed::Root { .. }));
             if roots {
                 let number = self.root_number;
@@ -1196,15 +1389,9 @@ impl App {
             }
             match key.base {
                 Base::Up => *chosen = chosen.saturating_sub(1),
-                Base::Down => *chosen = (*chosen + 1).min(items.len() - 1),
-                Base::Home if outlines || roots => *chosen = 0,
-                Base::End if outlines || roots => *chosen = items.len() - 1,
-                Base::Tab if outlines && !(key.ctrl || key.alt || key.shift) => {
-                    let selected = items[*chosen].clone();
-                    self.outlines_by_name = !self.outlines_by_name;
-                    Listed::sort_outlines(items, self.outlines_by_name);
-                    *chosen = items.iter().position(|item| item == &selected).unwrap();
-                }
+                Base::Down => *chosen = (*chosen + 1).min(items.len().saturating_sub(1)),
+                Base::Home if roots => *chosen = 0,
+                Base::End if roots => *chosen = items.len().saturating_sub(1),
                 Base::Char('c') if ctrl => {
                     if let Listed::Url(url) = &items[*chosen] {
                         self.copied = Some(url.clone());
@@ -1809,19 +1996,8 @@ impl App {
             Err(e) => self.refuse(format!("Cannot list outlines: {e}")),
             Ok(paths) if paths.is_empty() => self.refuse("No other .OTL files in this directory"),
             Ok(paths) => {
-                let mut items: Vec<_> = paths
-                    .into_iter()
-                    .map(|(path, modified)| {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .replace(char::is_control, "?");
-                        Listed::Outline(path, name, modified)
-                    })
-                    .collect();
-                self.outlines_by_name = false;
-                Listed::sort_outlines(&mut items, self.outlines_by_name);
+                let (items, by_name) = outline_choices(paths, false);
+                self.outlines_by_name = by_name;
                 self.choices = Some((items, 0));
             }
         }
@@ -4391,7 +4567,13 @@ mod tests {
         let (mut app, _scratch) = app("keylog");
         app.now = || std::time::UNIX_EPOCH + Duration::from_millis(1_784_517_945_678);
         let line = |app: &App, event: Event, key: &str| {
-            log_line(&event, Key::parse(key), &app.ed, &app.message, (app.now)())
+            log_line(
+                &event,
+                Key::parse(key),
+                Some(&app.ed),
+                &app.message,
+                (app.now)(),
+            )
         };
         let pressed = |code, mods| Event::Key(KeyEvent::new(code, mods));
         // A typed character, with the cursor at a word behind an `@`.
@@ -5688,6 +5870,26 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_directory_without_outlines_is_a_cli_error() {
+        let (_app, scratch) = app("startup-empty");
+        let dir = scratch.dir.join("empty");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), b"not an outline").unwrap();
+        fs::create_dir(dir.join("folder.OTL")).unwrap();
+        let err = run(dir.to_str().unwrap(), 2).unwrap_err();
+        assert_eq!(err, "No .OTL files in this directory");
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .len(),
+            2
+        );
+        assert!(!dir.join(".notes.txt.lock").exists());
+    }
+
+    #[test]
     fn outline_picker_toggles_order_without_changing_the_selected_file() {
         let (mut app, scratch) = app("outline-order");
         for (name, time) in [("Z.OTL", 300), ("middle.OtL", 200), ("alpha.otl", 100)] {
@@ -5719,6 +5921,20 @@ mod tests {
         assert_eq!(reopened.cursor, (2, 1));
         keys(&mut app, "tab enter");
         assert!(app.name.ends_with("Z.OTL"));
+    }
+
+    #[test]
+    fn outline_picker_reports_a_metadata_error_instead_of_an_empty_list() {
+        let (mut app, scratch) = app("outline-picker-metadata");
+        std::os::unix::fs::symlink("loop.OTL", scratch.dir.join("loop.OTL")).unwrap();
+        keys(&mut app, "c-o");
+        assert!(app.refused && app.choices.is_none());
+        assert!(
+            app.message.starts_with("Cannot list outlines:"),
+            "{}",
+            app.message
+        );
+        assert!(app.message.contains("loop.OTL"), "{}", app.message);
     }
 
     #[test]

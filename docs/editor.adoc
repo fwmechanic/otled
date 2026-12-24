@@ -10,6 +10,27 @@ the editor departs from Sidekick Plus.
 The editor needs at least 20 columns and 3 rows. If you shrink the window
 further, it pauses input until you resize it.
 
+== Opening an outline
+
+Start `otled` with a filename to open it, or name a new file to create it.
+Give a directory instead to choose among its outlines. The picker lists the
+existing regular `.OTL` files directly in that directory, not in
+subdirectories. Symbolic links to regular files count, and a symbolic link
+to a directory works as that directory.
+
+The list starts newest first. Use the arrows, `home` or `end`, and `tab` to
+switch between alphabetical order and newest first; the same file stays
+selected. Press `enter` to open the chosen outline or `esc` to exit. The
+picker appears even when the directory has only one outline. No outline or
+lock is opened until you choose one.
+
+If the chosen file cannot be opened, read or parsed, the error appears on
+the status line and the picker stays open. `--indent N` and the other startup
+settings apply to the outline you choose. A directory with no `.OTL` files
+exits with `No .OTL files in this directory`. A dangling symbolic link is
+skipped, while another failure to read an entry, such as a directory without
+search permission, is reported as an error.
+
 == Inspecting a key
 
 Press *Alt+T* (`a-t`, _Tell_) in the outline or a note, then press the
@@ -198,8 +219,9 @@ Neither command pastes into a headline or note. Both work in a read-only session
 
 Press *Ctrl+O* (`c-o`) in a headline or an open note to choose another
 outline. The list shows other `.OTL` files in the current outline's
-directory, most recently modified first. Press `tab` to switch between
-alphabetical order and newest first. The same file stays selected.
+directory, most recently modified first. It uses the same list and keys as
+the startup directory picker. Press `tab` to switch between alphabetical
+order and newest first. The same file stays selected.
 Use the arrows, `home` or `end` to choose, `enter` to switch, or `esc` to
 return without saving.
 
@@ -256,11 +278,14 @@ editor for any length of time leaves the file alone. This depends on
 terminal focus reports. WezTerm supports them. If the terminal sends
 none, use the manual save keys.
 
+The startup directory picker keeps the latest terminal focus report for the
+outline you choose, so choosing one while away starts the same timer once you
+edit. The picker itself never saves.
+
 Autosave writes the whole outline, including an open note and anything
 outside a hoist. It creates a new named file on the first save and
 keeps replaced versions in `.kbackup` as usual. The dot clears quietly.
-You can still undo earlier edits. Typing after the save starts a new
-Undo step.
+You can still undo earlier edits. Typing after the save starts a new Undo step.
 
 Finish any pending command, Arg, question, or date word such as
 `@tomorrow` before switching away. Autosave waits while any of these
@@ -335,7 +360,8 @@ Each match stays within a single headline or a single line of a note.
   Treat the optional `OTLED_KEYLOG` debug log as private. It records
   keys, headline text and status messages, including full search terms.
   A paste event logs its size, but the resulting headline can reveal
-  the pasted text.
+  the pasted text. In the startup picker, the `enter` line records whether
+  the chosen outline opened, including the full error when it did not.
 * A match in a note opens its window. Press `esc` to close it, then `f3`
   or `f4` to continue from the note's last cursor position. Editing the
   outline clears that position.

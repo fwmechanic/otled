@@ -123,6 +123,7 @@ checks the resulting differences in these recordings.
   opens a link in the note ("URLs" and "WikiWords").
 - When the terminal reports focus lost for 30 seconds, otled saves a
   changed outline, including any open note, and quietly clears the dot.
+  The focus report carries across the startup directory picker too.
   Returning sooner cancels the timer. Time in the focused editor never
   triggers a save. Pending commands, questions, date words, lists and
   Help defer autosave. A failure or an outside edit pauses autosave
