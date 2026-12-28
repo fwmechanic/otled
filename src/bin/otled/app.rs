@@ -1,6 +1,6 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
-use crate::file::{is_outline, shown_filename, OutlineFile, Save};
+use crate::file::{is_outline, open_keylog, shown_filename, shown_path, OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::command::{Command as EditorCommand, Form};
@@ -17,19 +17,20 @@ use otl::tag::{self, Clock, Filter};
 use otl::url::{self, is_url};
 use otl::versions::local;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
-use std::io::{self, Read, Write};
+use std::ffi::OsStr;
+use std::io::{self, Write};
 use std::ops::Range;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 mod autosave;
@@ -38,7 +39,7 @@ mod paste;
 mod startup;
 mod url_rules;
 use autosave::Autosave;
-use paste::{kind, PasteSource, QueryReview};
+use paste::{PasteSource, QueryReview};
 use startup::{PickerView, StartupPicker};
 
 /// Resume the original command after a confirmed overwrite.
@@ -67,18 +68,15 @@ fn usable(width: u16, height: u16) -> bool {
 enum Asking {
     Export {
         name: String,
-        shown: String,
         file: Box<OutlineFile>,
     },
     Truncate {
         text: String,
+        plain: Plain,
         room: usize,
     },
     /// Tell reads a key or a two-key sequence. Other questions take Y or N.
-    Tell {
-        first: Option<Key>,
-        prompt: String,
-    },
+    Tell { first: Option<Key>, prompt: String },
     /// `c-k q` with changes not saved.
     Abandon,
     /// The save succeeded but displaced a concurrent edit. Keep its
@@ -265,8 +263,11 @@ struct LostWidths {
     text: usize,
 }
 impl LostWidths {
-    fn text(text: &[u8]) -> String {
-        text.iter().map(|&b| screen_char(b)).collect()
+    const UNDER: &str = "under: ";
+    const TOP: &str = "top level";
+
+    fn text(text: &[u8], width: usize) -> String {
+        text.iter().take(width).map(|&b| screen_char(b)).collect()
     }
     fn when(row: &Lost) -> String {
         // Of a kept version's name, the seconds are left out.
@@ -277,11 +278,12 @@ impl LostWidths {
             .collect()
     }
     fn with(row: &Lost) -> String {
-        let notes = match row.notes() {
+        let count = row.notes();
+        let notes = match count {
             1 => "1 note".to_string(),
             notes => format!("{notes} notes"),
         };
-        match (row.note_only, row.below(), row.notes()) {
+        match (row.note_only, row.below(), count) {
             (true, ..) => "old note".to_string(),
             (false, 0, 0) => String::new(),
             (false, 0, _) => "note".to_string(),
@@ -289,18 +291,17 @@ impl LostWidths {
             (false, below, _) => format!("and {below} below, {notes}"),
         }
     }
-    fn under(row: &Lost) -> String {
-        match &row.under {
-            Some(parent) => format!("under: {}", Self::text(parent)),
-            None => "top level".to_string(),
-        }
-    }
     fn measure(rows: &[Lost]) -> Self {
         let widest = |of: &dyn Fn(&Lost) -> usize| rows.iter().map(of).max().unwrap_or(0);
         let len = |s: String| s.chars().count();
         let when_width = widest(&|row| len(Self::when(row)));
         let with_width = widest(&|row| len(Self::with(row)));
-        let under_width = widest(&|row| len(Self::under(row))).min(24);
+        let under_width = widest(&|row| {
+            row.under
+                .as_ref()
+                .map_or(Self::TOP.len(), |parent| Self::UNDER.len() + parent.len())
+        })
+        .min(24);
         Self {
             when_width,
             with_width,
@@ -315,18 +316,34 @@ impl LostWidths {
             under_width,
             ..
         } = *self;
+        // Keep the title usable even in a 20-column window. The date
+        // gives way before the first ten characters of the title.
+        if width < 2 + when_width + 3 + 10 {
+            return format!(
+                "  {}",
+                Self::text(&row.lines[0].text, width.saturating_sub(2))
+            );
+        }
         let rest = 2 + when_width + 3 + 3 + with_width + 3 + under_width;
         let text_width = self.text.min(width.saturating_sub(rest)).max(10);
 
-        let said: String = Self::text(&row.lines[0].text)
-            .chars()
-            .take(text_width)
-            .collect();
+        let said = Self::text(&row.lines[0].text, text_width);
+        let under = match &row.under {
+            Some(parent) => format!(
+                "{}{}",
+                Self::UNDER,
+                Self::text(
+                    parent,
+                    width.saturating_sub(rest - under_width + text_width + Self::UNDER.len())
+                )
+            ),
+            None => Self::TOP.to_string(),
+        };
         let line = format!(
             "  {:when_width$}   {said:text_width$}   {:with_width$}   {}",
             Self::when(row),
             Self::with(row),
-            Self::under(row)
+            under
         );
         line.trim_end().to_string()
     }
@@ -342,14 +359,14 @@ fn named(text: &[u8]) -> String {
 }
 
 /// What a URL is handed to, to be opened.
-type Opener = Box<dyn FnMut(&str) -> io::Result<()>>;
+type Opener = Box<dyn FnMut(&OsStr) -> io::Result<()>>;
 
 /// Hand a URL or a file's path to the desktop, which opens it: an address in
 /// the browser, a file with the program it has for that kind of file, a folder
 /// in its file manager. otled does not wait for that, and nothing of it
 /// reaches the terminal.
 #[cfg_attr(test, allow(dead_code))]
-fn xdg_open(url: &str) -> io::Result<()> {
+fn xdg_open(url: &OsStr) -> io::Result<()> {
     let mut child = Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -417,9 +434,16 @@ const QUIET: [&str; 6] = ["\"", "'", "-", " ", "", "..."];
 /// and process exit. A process can close its pipes long before it exits.
 const HELPER_WAIT: Duration = Duration::from_secs(2);
 
-fn helper(command: &mut Command, input: Option<String>, wait: Duration) -> io::Result<Vec<u8>> {
+fn helper(command: &mut Command, input: Option<&str>, wait: Duration) -> io::Result<Vec<u8>> {
+    use rustix::fs::{fcntl_setfl, OFlags};
+    use rustix::io::{read, write, Errno};
+    use rustix::process::{kill_process_group, Pid, Signal};
+    use std::os::fd::AsFd;
+    use std::os::unix::process::CommandExt;
+
     let deadline = Instant::now() + wait;
     let mut child = command
+        .process_group(0)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -428,57 +452,84 @@ fn helper(command: &mut Command, input: Option<String>, wait: Duration) -> io::R
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdin = child.stdin.take();
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let (send, recv) = mpsc::channel();
-    std::thread::spawn(move || {
-        let read = std::thread::scope(|scope| -> io::Result<_> {
-            let write = scope.spawn(move || match (stdin, input) {
-                (Some(mut pipe), Some(text)) => pipe.write_all(text.as_bytes()),
-                _ => Ok(()),
-            });
-            let error = scope.spawn(move || {
-                let mut bytes = Vec::new();
-                stderr.read_to_end(&mut bytes).map(|_| bytes)
-            });
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes)?;
-            write.join().unwrap()?;
-            Ok((bytes, error.join().unwrap()?))
-        });
-        let _ = send.send(read);
-    });
-    let result = (|| {
-        let remaining = || deadline.saturating_duration_since(Instant::now());
-        let (bytes, why) = recv
-            .recv_timeout(remaining())
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    // A process can leave descendants holding any of the pipes. Service
+    // them together without leaving blocked threads behind on a timeout.
+    let result: io::Result<_> = (|| {
+        let mut input = input.unwrap_or_default().as_bytes();
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        for pipe in [
+            Some(stdout.as_fd()),
+            Some(stderr.as_fd()),
+            stdin.as_ref().map(AsFd::as_fd),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fcntl_setfl(pipe, OFlags::NONBLOCK)?;
+        }
+        let mut readers = [
+            (Some(stdout.as_fd()), &mut output),
+            (Some(stderr.as_fd()), &mut errors),
+        ];
+        let mut buffer = [0; 8192];
         loop {
-            if let Some(status) = child.try_wait()? {
-                return if status.success() {
-                    Ok(bytes)
-                } else {
-                    Err(io::Error::other(
-                        String::from_utf8_lossy(&why)
-                            .lines()
-                            .next()
-                            .unwrap_or("failed")
-                            .to_owned(),
-                    ))
-                };
-            }
-            if remaining().is_zero() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            std::thread::sleep(remaining().min(Duration::from_millis(2)));
+            let mut progress = false;
+            if input.is_empty() {
+                stdin = None;
+            } else if let Some(writer) = &stdin {
+                match write(writer, input) {
+                    Ok(n) => {
+                        input = &input[n..];
+                        progress = true;
+                    }
+                    Err(Errno::AGAIN | Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            for (pipe, bytes) in &mut readers {
+                let Some(reader) = *pipe else { continue };
+                match read(reader, &mut buffer[..]) {
+                    Ok(0) => *pipe = None,
+                    Ok(n) => {
+                        bytes.extend_from_slice(&buffer[..n]);
+                        progress = true;
+                    }
+                    Err(Errno::AGAIN | Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            // Reap only after EOF. Until then the child's process group
+            // number cannot be recycled, even if its leader has exited.
+            if stdin.is_none() && readers.iter().all(|(pipe, _)| pipe.is_none()) {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            }
+            if !progress {
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
         }
     })();
-    if result.is_err() {
+    let status = result.inspect_err(|_| {
+        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
         let _ = child.kill();
         let _ = child.wait();
+    })?;
+    if !status.success() {
+        let why = String::from_utf8_lossy(&errors);
+        return Err(io::Error::other(
+            why.lines().next().unwrap_or("failed").to_owned(),
+        ));
     }
-    result
+    Ok(output)
 }
 
 /// The plain forms of characters, from `iconv`, the C library's own tool,
@@ -492,7 +543,7 @@ fn iconv_plain(chars: &[char]) -> Option<Vec<String>> {
     let asked: String = chars.iter().flat_map(|&c| [c, '\n']).collect();
     let text = helper(
         Command::new("iconv").args(["-f", "UTF-8", "-t", "ASCII//TRANSLIT"]),
-        Some(asked),
+        Some(&asked),
         HELPER_WAIT,
     )
     .ok()?;
@@ -518,23 +569,6 @@ fn date_text(time: SystemTime) -> String {
         at.minute,
         DAYS[usize::from(at.weekday % 7)]
     )
-}
-
-fn open_keylog(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .mode(0o600)
-        .create(true)
-        .append(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "key logs contain headline text; use an owner-only regular file (chmod 600)",
-        ));
-    }
-    Ok(file)
 }
 
 /// A line of the log of the keys (`KEYLOG`): the time; what the terminal
@@ -845,7 +879,7 @@ fn shown_name(name: &str, home: &str) -> String {
 fn display_home(home: &str) -> String {
     Path::new(home)
         .canonicalize()
-        .map(|path| path.to_string_lossy().replace(char::is_control, "?"))
+        .map(|path| shown_path(&path))
         .unwrap_or_else(|_| home.to_owned())
 }
 
@@ -993,8 +1027,6 @@ pub struct App {
     clipboard: Clipboard,
     /// What knows the plain forms of characters: iconv.
     plainer: Plainer,
-    /// What the latest paste had made plain, for the status line to say.
-    made_plain: Plain,
     autosave: Autosave,
     /// The clock for the time and date that `c-d` types; the tests set it.
     now: fn() -> SystemTime,
@@ -1025,13 +1057,13 @@ enum KeylogStart {
 }
 
 impl Startup {
-    fn from_env() -> Self {
+    fn from_env(active: Option<&OutlineFile>) -> Self {
         let wiki = std::env::var(WIKI_COLOR).ok().map(|name| {
             named_color(&name).ok_or_else(|| format!("{WIKI_COLOR}: \"{name}\" is no color"))
         });
         let keylog = match std::env::var(KEYLOG) {
             Err(_) => KeylogStart::Off,
-            Ok(log) => match open_keylog(Path::new(&log)) {
+            Ok(log) => match open_keylog(Path::new(&log), active) {
                 Ok(file) => KeylogStart::Opened { file, log },
                 Err(why) => KeylogStart::Failed(format!("{KEYLOG}: {log}: {why}")),
             },
@@ -1055,14 +1087,14 @@ impl Startup {
 
     /// Apply the startup settings to the opened outline, handing over the key
     /// log opened for the picker instead of opening it again.
-    fn apply(&mut self, app: &mut App, read_only: Option<&str>) {
-        if let Some(wiki) = self.wiki.take() {
+    fn apply(self, app: &mut App) {
+        if let Some(wiki) = self.wiki {
             match wiki {
                 Ok(color) => app.look = app.look.with_wiki_color(color),
                 Err(why) => app.refuse(why),
             }
         }
-        match std::mem::replace(&mut self.keylog, KeylogStart::Off) {
+        match self.keylog {
             KeylogStart::Off => {}
             KeylogStart::Opened { file, log } => {
                 app.keylog = Some(file);
@@ -1070,7 +1102,7 @@ impl Startup {
             }
             KeylogStart::Failed(why) => app.refuse(why),
         }
-        if let Some(reason) = read_only {
+        if let Some(reason) = app.file.read_only_reason() {
             if app.message != reason {
                 app.message = format!("{reason}. {}", app.message);
             }
@@ -1096,65 +1128,98 @@ fn configured_app(bytes: Option<&[u8]>, file: OutlineFile, indent: usize) -> io:
     Ok(app)
 }
 
-/// Choose an existing outline in a directory before opening anything.
-fn run_directory(name: &str, indent: usize) -> Result<(), String> {
-    let paths = crate::file::outlines_in(Path::new(name))
-        .map_err(|e| format!("{name}: {e}").replace(char::is_control, "?"))?;
-    if paths.is_empty() {
-        return Err("No .OTL files in this directory".into());
+/// Validate the argument before taking the terminal. A directory opens
+/// no outline until the user chooses one.
+pub fn run(name: &str, indent: usize) -> Result<(), String> {
+    enum Start {
+        File(Box<App>),
+        Directory(StartupPicker),
     }
-    let mut picker = StartupPicker::new(paths);
+    let path = Path::new(name);
+    let cannot_open = |e: io::Error| format!("{}: {e}", shown_path(path));
+    let start = if path.is_dir() {
+        let paths = crate::file::outlines_in(path).map_err(cannot_open)?;
+        if paths.is_empty() {
+            return Err("No .OTL files in this directory".into());
+        }
+        Start::Directory(StartupPicker::new(paths))
+    } else {
+        let (file, bytes) = OutlineFile::open(path).map_err(cannot_open)?;
+        let app = configured_app(bytes.as_deref(), file, indent).map_err(cannot_open)?;
+        Start::File(Box::new(app))
+    };
+
     let session = Session::start(true)?;
     let (colors, early) = session.colors();
+    let mut early = VecDeque::from(early);
     let no_color = crossterm::style::Colored::ansi_color_disabled();
     let look = terminal_look(colors, no_color);
-    let mut startup = Startup::from_env();
-    startup.picker_apply(&mut picker);
-    let mut early: VecDeque<Event> = early.into();
-    let result = (|| -> Result<(), String> {
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
-            .map_err(|e| format!("the terminal failed: {e}"))?;
-        let Some(mut app) = picker.run(
-            &mut terminal,
-            &mut early,
-            PickerView { no_color, look },
-            startup.keylog_file(),
-            |path| open_selected(path, indent),
-        )?
-        else {
-            return Ok(());
-        };
-        app.look = look;
-        let read_only = app.file.read_only_reason().map(str::to_owned);
-        startup.apply(&mut app, read_only.as_deref());
-        app.run(&mut terminal, early, no_color)
-            .map_err(|e| format!("the terminal failed: {e}"))
-    })();
-    drop(session);
-    result
+    let mut startup = Startup::from_env(match &start {
+        Start::File(app) => Some(&app.file),
+        Start::Directory(_) => None,
+    });
+    let failed = |e: io::Error| format!("the terminal failed: {e}");
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout())).map_err(failed)?;
+    let mut app = match start {
+        Start::File(app) => app,
+        Start::Directory(mut picker) => {
+            startup.picker_apply(&mut picker);
+            let Some(app) = picker
+                .run(
+                    &mut terminal,
+                    &mut early,
+                    PickerView { no_color, look },
+                    startup.keylog_file(),
+                    |path| open_selected(path, indent),
+                )
+                .map_err(failed)?
+            else {
+                return Ok(());
+            };
+            app
+        }
+    };
+    app.look = look;
+    startup.apply(&mut app);
+    app.run(&mut terminal, early, no_color).map_err(failed)
 }
 
-/// Open the file and edit it until the user leaves.
-pub fn run(name: &str, indent: usize) -> Result<(), String> {
-    if Path::new(name).is_dir() {
-        return run_directory(name, indent);
+/// Both the picker and editor drain early input before polling. Some PTYs
+/// change size silently, so also check on timeout. Only an open outline
+/// has a save deadline. None asks the caller to redraw after a save.
+fn next_event(
+    terminal: &Terminal<impl Backend<Error = io::Error>>,
+    early: &mut VecDeque<Event>,
+    drawn: Rect,
+    mut app: Option<&mut App>,
+) -> io::Result<Option<Event>> {
+    if let Some(event) = early.pop_front() {
+        return Ok(Some(event));
     }
-    let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
-    let mut app =
-        configured_app(bytes.as_deref(), file, indent).map_err(|e| format!("{name}: {e}"))?;
-
-    let session = Session::start(true)?;
-    let (colors, early) = session.colors();
-    let no_color = crossterm::style::Colored::ansi_color_disabled();
-    app.look = terminal_look(colors, no_color);
-    let mut startup = Startup::from_env();
-    let read_only = app.file.read_only_reason().map(str::to_owned);
-    startup.apply(&mut app, read_only.as_deref());
-    let result = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .and_then(|mut terminal| app.run(&mut terminal, early.into(), no_color))
-        .map_err(|e| format!("the terminal failed: {e}"));
-    drop(session);
-    result
+    let paused = !usable(drawn.width, drawn.height)
+        || app
+            .as_ref()
+            .is_some_and(|app| !app.accepts(None, drawn.width, drawn.height));
+    let interval = Duration::from_millis(if paused { 50 } else { 500 });
+    loop {
+        // Read a queued focus gain before checking whether a save is due.
+        let wait = app
+            .as_ref()
+            .map_or(interval, |app| app.autosave.wait(Instant::now(), interval));
+        if event::poll(wait)? {
+            return event::read().map(Some);
+        }
+        if app
+            .as_deref_mut()
+            .is_some_and(|app| app.autosave_if_due(Instant::now()))
+        {
+            return Ok(None);
+        }
+        let size = terminal.size()?;
+        if (size.width, size.height) != (drawn.width, drawn.height) {
+            return Ok(Some(Event::Resize(size.width, size.height)));
+        }
+    }
 }
 
 impl App {
@@ -1189,7 +1254,7 @@ impl App {
             #[cfg(not(test))]
             opener: Box::new(xdg_open),
             #[cfg(test)]
-            opener: Box::new(|url| panic!("a test would have opened {url}")),
+            opener: Box::new(|url| panic!("a test would have opened {url:?}")),
             display_home: display_home(&home),
             home,
             #[cfg(not(test))]
@@ -1201,7 +1266,6 @@ impl App {
             plainer: Box::new(iconv_plain),
             #[cfg(test)]
             plainer: Box::new(|_| None),
-            made_plain: Plain::default(),
             autosave: Autosave::default(),
             now: SystemTime::now,
             keylog: None,
@@ -1237,60 +1301,45 @@ impl App {
         self.lost.as_ref().map(|l| Overlay::Lost(l.chosen))
     }
 
+    /// A clipped question accepts only cancellation or a change to the
+    /// proposed rule. None also covers a paste.
+    fn accepts(&self, key: Option<Key>, width: u16, height: u16) -> bool {
+        if !usable(width, height) {
+            return false;
+        }
+        let base = key.map(|k| k.base);
+        if self.overwrite_clipped(width, height) {
+            return matches!(base, Some(Base::Esc | Base::Char('n' | 'N')));
+        }
+        if self.rule_clipped(width, height) {
+            return matches!(base, Some(Base::Esc | Base::Tab));
+        }
+        true
+    }
+
     fn run(
         &mut self,
         terminal: &mut Terminal<impl Backend<Error = io::Error>>,
         mut early: VecDeque<Event>,
         no_color: bool,
     ) -> io::Result<()> {
-        'redraw: while !self.leaving {
+        while !self.leaving {
             let drawn = terminal
                 .draw(|frame| self.draw_terminal(frame, no_color))?
                 .area;
-            let event = match early.pop_front() {
-                Some(event) => event,
-                None => loop {
-                    // Some PTYs report a changed size without delivering a
-                    // resize event. Redraw before the next keystroke so it
-                    // isn't spent dismissing a stale resize prompt.
-                    let paused = !usable(drawn.width, drawn.height)
-                        || self.export_clipped(drawn.width, drawn.height)
-                        || self.rule_clipped(drawn.width, drawn.height);
-                    let wait = Duration::from_millis(if paused { 50 } else { 500 });
-                    // Read queued input first. A pending focus gain cancels
-                    // the save even if a slow redraw took us past its deadline.
-                    if event::poll(self.autosave.wait(Instant::now(), wait))? {
-                        break event::read()?;
-                    }
-                    if self.autosave_if_due(Instant::now()) {
-                        continue 'redraw;
-                    }
-                    let size = terminal.size()?;
-                    if (size.width, size.height) != (drawn.width, drawn.height) {
-                        break Event::Resize(size.width, size.height);
-                    }
-                },
+            let Some(event) = next_event(terminal, &mut early, drawn, Some(self))? else {
+                continue;
             };
             // Focus reports count even while a small window or clipped
             // prompt is suspending keyboard input.
             self.autosave.observe(&event, Instant::now());
             let size = terminal.size()?;
-            if !usable(drawn.width, drawn.height) || !usable(size.width, size.height) {
-                continue;
-            }
             let key = match &event {
                 Event::Key(ev) => term::key_of(ev),
                 _ => None,
             };
-            if (self.rule_clipped(drawn.width, drawn.height)
-                || self.rule_clipped(size.width, size.height))
-                && !matches!(key.map(|k| k.base), Some(Base::Esc | Base::Tab))
-            {
-                continue;
-            }
-            if (self.export_clipped(drawn.width, drawn.height)
-                || self.export_clipped(size.width, size.height))
-                && !matches!(key.map(|k| k.base), Some(Base::Esc | Base::Char('n' | 'N')))
+            if !self.accepts(key, drawn.width, drawn.height)
+                || !self.accepts(key, size.width, size.height)
             {
                 continue;
             }
@@ -1315,17 +1364,26 @@ impl App {
         Ok(())
     }
 
+    fn destination(&self, file: &OutlineFile) -> String {
+        shown_name(&file.display_name(), &self.display_home)
+    }
+
     /// What the status line asks while `asking` is open.
     fn question(&self, asking: &Asking) -> String {
         match asking {
-            Asking::Export { shown, .. } => format!("{shown} exists. Overwrite? (Y/N)"),
+            Asking::Export { file, .. } => {
+                format!("{} exists. Overwrite? (Y/N)", self.destination(file))
+            }
             Asking::Truncate { room, .. } => {
                 format!("Paste too long. {room} fit. T truncate, Esc cancel")
             }
             Asking::Tell { prompt, .. } => prompt.clone(),
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Displaced(path) => format!("Saved. Other edit kept at {path}  Esc closes"),
-            Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+            Asking::Overwrite(_) => format!(
+                "{} changed on disk. Overwrite it? (Y/N)",
+                self.destination(&self.file)
+            ),
             Asking::MakeHeadline(word) => {
                 format!("No headline begins with {word}. Make one? (Y/N)")
             }
@@ -1348,6 +1406,28 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        self.ed.set_clock(Clock::of((self.now)()));
+        self.handle_key(key);
+        self.report_date_failure();
+    }
+
+    // A key can leave a date word through a picker or confirmation as
+    // well as through Editor::key. Report it before taking another key.
+    fn report_date_failure(&mut self) -> bool {
+        if !self.ed.date_unfit() {
+            return false;
+        }
+        if self.message.is_empty() {
+            self.refuse(format!(
+                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
+            ));
+        } else {
+            self.refuse(format!("No room for the date. {}", self.message));
+        }
+        true
+    }
+
+    fn handle_key(&mut self, key: Key) {
         if self.query_review.is_some() {
             return self.query_review_key(key);
         }
@@ -1416,18 +1496,12 @@ impl App {
                         Listed::Url(url) => self.open(&url),
                         Listed::Outline(path, ..) => self.save(AfterSave::Switch(path), false),
                         Listed::Root { at, text, follow } => {
-                            self.ed.set_clock(Clock::of((self.now)()));
                             match self.ed.move_under_root(at, follow) {
                                 None => self.refuse("Cannot save this move at that depth"),
                                 Some(0) => self.say("Already the last child of this root"),
                                 Some(n) => {
                                     let what = if n == 1 { "headline" } else { "headlines" };
-                                    let moved = format!("Moved {n} {what} under {text}");
-                                    if self.ed.date_unfit() {
-                                        self.refuse(format!("No room for the date. {moved}"));
-                                    } else {
-                                        self.say(moved);
-                                    }
+                                    self.say(format!("Moved {n} {what} under {text}"));
                                 }
                             }
                         }
@@ -1465,7 +1539,6 @@ impl App {
             };
             if let Some(filter) = picked {
                 self.filters = None;
-                self.ed.set_clock(Clock::of((self.now)()));
                 if let Outcome::NothingFor(filter) = self.ed.filter(filter) {
                     self.say(filter.nothing());
                 }
@@ -1500,9 +1573,9 @@ impl App {
             if matches!(self.asking, Some(Asking::Truncate { .. })) {
                 match key.base {
                     Base::Char('t' | 'T') => {
-                        if let Some(Asking::Truncate { text, .. }) = self.asking.take() {
+                        if let Some(Asking::Truncate { text, plain, .. }) = self.asking.take() {
                             let inserted = self.ed.paste_field(&text, true);
-                            self.say_pasted(inserted, None);
+                            self.say_pasted(inserted, None, plain);
                         }
                     }
                     Base::Enter | Base::Esc => self.asking = None,
@@ -1533,9 +1606,6 @@ impl App {
             return;
         }
         self.message.clear();
-        // The time and date come from this program's clock, and so does the
-        // day that a typed `@wed` stands for.
-        self.ed.set_clock(Clock::of((self.now)()));
         let outcome = match self.ed.key(key) {
             Outcome::Date => self.ed.date(&date_text((self.now)())),
             outcome => outcome,
@@ -1583,21 +1653,21 @@ impl App {
                 };
                 match outcome {
                     Outcome::Import => {
-                        let (text, plain) = self.plain(&text);
+                        let (text, plain) = self.plain(&text, false);
                         let result = self.ed.import_clipboard(&text);
                         if result == Ok(Pasted::Nothing) {
                             return self.refuse("No text to import");
                         }
-                        self.made_plain = plain;
-                        self.say_pasted(result, None);
+                        self.say_pasted(result, None, plain);
                     }
                     Outcome::ClipText => {
                         let first = text.split(['\r', '\n']).next().unwrap_or_default();
-                        let (line, _) = self.plain(first);
+                        let (line, plain) = self.plain(first, false);
                         if line.is_empty() {
                             self.refuse("First clipboard line is empty");
-                        } else if let Err(error) = self.ed.clip_text(&line) {
-                            self.say_pasted(Err(error), None);
+                        } else {
+                            let result = self.ed.clip_text(&line).map(|()| Pasted::Field);
+                            self.say_pasted(result, None, plain);
                         }
                     }
                     _ => self.paste(&text),
@@ -1618,14 +1688,11 @@ impl App {
                 found,
             } => {
                 let message = find_message(direction, &text, regex, found);
-                if self.ed.date_unfit() {
-                    self.refuse(format!("No room for the date. {message}"));
-                } else if found {
+                if found {
                     self.say(message);
                 } else {
                     self.refuse(message);
                 }
-                return;
             }
             Outcome::InvalidRegex(error) => self.refuse(format!("Invalid regex: {error}")),
             Outcome::MultilineSearch => self.refuse("Select one line of text to search"),
@@ -1693,12 +1760,6 @@ impl App {
             Outcome::NoFilter => self.refuse("No filter has run yet"),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
         }
-        // A word that was to become a date, and stayed as it is.
-        if self.ed.date_unfit() && self.message.is_empty() {
-            self.refuse(format!(
-                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
-            ));
-        }
     }
 
     fn write_part(&mut self, name: &str) {
@@ -1706,10 +1767,16 @@ impl App {
     }
 
     fn export_part(&mut self, name: &str, confirmed: Option<OutlineFile>) {
-        let path = self.file.beside(name, &self.home);
+        let path = match self.file.beside(name, &self.home) {
+            Ok(path) => path,
+            Err(e) => {
+                self.ed.ask_write(name);
+                return self.refuse(format!("Not written: {name}: {e}"));
+            }
+        };
         let shown = match path.strip_prefix(self.file.folder()) {
-            Ok(beside) => beside.to_string_lossy().into_owned(),
-            Err(_) => shown_name(&path.to_string_lossy(), &self.home),
+            Ok(beside) => shown_path(beside),
+            Err(_) => shown_name(&shown_path(&path), &self.home),
         };
         let (otl, headlines) = match self.ed.portion_otl() {
             Ok(part) => part,
@@ -1732,7 +1799,6 @@ impl App {
                 Ok(file) => {
                     self.asking = Some(Asking::Export {
                         name: name.into(),
-                        shown,
                         file: Box::new(file),
                     });
                     return;
@@ -1759,23 +1825,7 @@ impl App {
             Ok(versions) => versions,
             Err(e) => return self.refuse(format!("The kept versions cannot be read: {e}")),
         };
-        let mut saves = Vec::new();
-        let mut skipped = 0;
-        for (version, pair) in otl::versions::adjacent(&versions.entries) {
-            match pair {
-                Err(_) => skipped += 1,
-                Ok(pair) => {
-                    if let Some(old) = pair.older {
-                        saves.push(lost::taken_away(
-                            &old.lines,
-                            &pair.newer.lines,
-                            &version.name,
-                        ));
-                    }
-                }
-            }
-        }
-        let rows: Vec<_> = saves.into_iter().rev().flatten().collect();
+        let (rows, skipped) = lost::from_versions(&versions.entries);
         let mut warning = String::new();
         if skipped > 0 {
             warning = format!("{skipped} unreadable of {}. ", versions.entries.len());
@@ -1946,12 +1996,12 @@ impl App {
             other => other,
         };
         if let Some(name) = target {
-            let path = match name.strip_prefix("~/") {
-                Some(rest) => Path::new(&self.home).join(rest),
-                None => self.file.folder().join(name),
+            let path = match self.file.reference(name, &self.home) {
+                Ok(path) => path,
+                Err(e) => return self.refuse(format!("Not opened: {e}")),
             };
             if path.exists() {
-                return self.open_target(name, &path.to_string_lossy());
+                return self.open_target(name, path.as_os_str());
             }
         }
         // Ordinary words need not be filenames. Only NOARG can fall back
@@ -2002,7 +2052,10 @@ impl App {
             {
                 return self.refuse("Expected an outline filename");
             }
-            let path = self.file.beside(name, &self.home);
+            let path = match self.file.beside(name, &self.home) {
+                Ok(path) => path,
+                Err(e) => return self.refuse(format!("Cannot open {name}: {e}")),
+            };
             if !is_outline(&path) {
                 return self.refuse("Expected an .OTL file");
             }
@@ -2028,22 +2081,27 @@ impl App {
         if !is_url(url) {
             return self.refuse("Not opened: not an address or a path");
         }
-        let file = url::local_path(url, &self.home);
-        if file
-            .as_deref()
-            .is_some_and(|file| !Path::new(file).exists())
-        {
+        let path = url::is_path(url);
+        let file = if path {
+            match self.file.reference(url, &self.home) {
+                Ok(file) => Some(file),
+                Err(e) => return self.refuse(format!("Not opened: {e}")),
+            }
+        } else {
+            url::local_path(url, &self.home).map(PathBuf::from)
+        };
+        if file.as_ref().is_some_and(|file| !file.exists()) {
             return self.refuse(format!("No such file: {url}"));
         }
-        // A local path goes as the whole path, since `~` is the shell's.
-        let handed = match file {
-            Some(file) if kind(url) == "path" => file,
-            _ => url.to_string(),
+        // Keep file:// URLs as URLs. Only local paths need ~/ expanded.
+        let handed = match &file {
+            Some(file) if path => file.as_os_str(),
+            _ => OsStr::new(url),
         };
-        self.open_target(url, &handed);
+        self.open_target(url, handed);
     }
 
-    fn open_target(&mut self, url: &str, handed: &str) {
+    fn open_target(&mut self, url: &str, handed: &OsStr) {
         match (self.opener)(handed) {
             Ok(()) => self.say(format!("Sent to opener {url}")),
             Err(e) => self.refuse(format!("Not opened: xdg-open: {e}")),
@@ -2062,15 +2120,20 @@ impl App {
     fn displaced(&mut self, path: &Path) {
         self.message.clear();
         let relative = path.strip_prefix(self.file.folder()).unwrap_or(path);
-        let shown = relative.to_string_lossy().replace(char::is_control, "?");
+        let shown = shown_path(relative);
         self.asking = Some(Asking::Displaced(shown));
     }
 
     fn saved(&mut self, automatic: bool, displaced: Option<&Path>) {
         self.ed.set_changed(false);
         self.autosave.reset_file();
+        if self.file.read_only_reason().is_some() {
+            self.ed.make_read_only();
+        }
         if let Some(path) = displaced {
             self.displaced(path);
+        } else if self.file.read_only_reason().is_some() {
+            self.say("Saved with read-only permissions");
         } else if !automatic {
             self.say("Saved");
         }
@@ -2100,10 +2163,8 @@ impl App {
             None
         };
 
-        if self.ed.date_unfit() {
-            return self.refuse(format!(
-                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
-            ));
+        if self.report_date_failure() {
+            return;
         }
         // Like Ctrl+4, switching writes only an edited outline. Explicit saves
         // also write cursor and fold changes, even with no changed dot.
@@ -2182,14 +2243,8 @@ mod tests {
         include_bytes!("../../../testdata/cases/view-close-all/in.OTL");
 
     pub(super) struct Scratch {
-        pub(super) dir: PathBuf,
+        pub(super) dir: crate::support::ScratchDir,
         pub(super) path: PathBuf,
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
     }
 
     impl Scratch {
@@ -2206,9 +2261,7 @@ mod tests {
 
     /// An app on a copy of the outline in a folder of its own.
     pub(super) fn app(test: &str) -> (App, Scratch) {
-        let dir = std::env::temp_dir().join(format!("otled-app-{}-{test}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::support::scratch(test);
         let path = dir.join("T.OTL");
         fs::write(&path, OUTLINE).unwrap();
         let (file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -2253,9 +2306,14 @@ mod tests {
         let mut bar = Vec::new();
         for y in 0..height {
             let mut row = String::new();
+            let mut next = 0;
             for x in 0..width {
                 let cell = &buffer[(x, y)];
-                row.push_str(cell.symbol());
+                // A wide glyph occupies its following cell too.
+                if x >= next {
+                    row.push_str(cell.symbol());
+                    next = x.saturating_add(Span::raw(cell.symbol()).width() as u16);
+                }
                 if cell.modifier.contains(Modifier::REVERSED) {
                     bar.push((x, y));
                 }
@@ -2360,8 +2418,75 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_timeout_stops_descendants_that_hold_its_pipes_open() {
+        let (_, scratch) = app("helper-pipes");
+        let lock = scratch.dir.join("busy");
+        let mut command = Command::new("sh");
+        // The child inherits both the lock and pipes. The shell can
+        // already have exited by the time the deadline is reached.
+        command
+            .args(["-c", r#"exec 3>"$1"; flock 3; sleep 4 &"#, "helper"])
+            .arg(&lock);
+        assert_eq!(
+            helper(&mut command, None, Duration::from_millis(300))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let file = fs::File::open(lock).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while file.try_lock().is_err() {
+            assert!(Instant::now() < until, "helper still holds a lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_retry_that_preserves_read_only_permissions_also_changes_the_session() {
+        let (mut app, scratch) = app("read-only-retry");
+        let mode =
+            |bits| fs::set_permissions(&scratch.path, fs::Permissions::from_mode(bits)).unwrap();
+        keys(&mut app, "x");
+        mode(0o400);
+        keys(&mut app, "c-k d");
+        assert!(app.ed.changed() && app.refused);
+        assert!(app.file.read_only_reason().is_none());
+        mode(0o600);
+        keys(&mut app, "c-k d");
+        if app.asking.is_some() {
+            keys(&mut app, "y");
+        }
+        assert!(!app.ed.changed());
+        assert_eq!(
+            fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl().unwrap());
+        assert!(app.file.read_only_reason().is_some());
+        assert!(draw(&mut app, 80, 10).rows[0].contains("Read-only"));
+        keys(&mut app, "z");
+        assert!(app.refused && !app.ed.changed());
+        mode(0o600);
+        assert!(OutlineFile::open(&scratch.path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_none());
+    }
+
+    #[test]
     fn helpers_drain_both_pipes_check_exit_status_and_time_out_after_eof() {
         let run = |script: &str, wait| helper(Command::new("sh").args(["-c", script]), None, wait);
+        let input = "x".repeat(262144);
+        assert_eq!(
+            helper(
+                Command::new("sh").args(["-c", "head -c 262144 /dev/zero >&2; cat"]),
+                Some(&input),
+                HELPER_WAIT
+            )
+            .unwrap(),
+            input.as_bytes()
+        );
         assert_eq!(
             run("head -c 262144 /dev/zero >&2; printf ok", HELPER_WAIT).unwrap(),
             b"ok"
@@ -2380,15 +2505,123 @@ mod tests {
     }
 
     #[test]
+    fn a_key_log_never_appends_to_an_outline_or_a_backup() {
+        let (_app, scratch) = app("keylog-outline");
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = scratch.dir.join("events");
+        fs::hard_link(&scratch.path, &alias).unwrap();
+        for path in [&scratch.path, &alias] {
+            assert!(open_keylog(path, None).is_err(), "{path:?}");
+        }
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
+
+        let new = scratch.dir.join("extensionless");
+        let (active, _) = OutlineFile::open(&new).unwrap();
+        assert!(open_keylog(&new, Some(&active)).is_err());
+        assert!(!new.exists());
+
+        let folder = scratch.dir.join(otl::versions::KEPT_DIR);
+        fs::create_dir(&folder).unwrap();
+        let backup = folder.join("old");
+        assert!(open_keylog(&backup, None).is_err());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn the_key_log_cannot_claim_or_append_to_an_outline_lock() {
+        let (app, scratch) = app("log-lock");
+        let sidecar = scratch.dir.join(".T.OTL.lock");
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_keylog(&sidecar, Some(&app.file)).is_err());
+        let alias = scratch.dir.join("log");
+        fs::hard_link(&sidecar, &alias).unwrap();
+        assert!(open_keylog(&alias, None).is_err());
+        assert_eq!(fs::metadata(&sidecar).unwrap().len(), 0);
+        let future = scratch.dir.join(".other.OTL.lock");
+        assert!(open_keylog(&future, None).is_err());
+        assert!(!future.exists());
+        let no_ext = scratch.dir.join("file");
+        fs::write(&no_ext, OUTLINE).unwrap();
+        fs::set_permissions(&no_ext, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_keylog(&no_ext, None).is_err());
+        drop(app);
+        assert!(OutlineFile::open(&scratch.path)
+            .unwrap()
+            .0
+            .read_only_reason()
+            .is_none());
+    }
+
+    #[test]
+    fn recovery_and_the_picker_distinguish_control_bytes_from_literal_names() {
+        let (mut app, _scratch) = app("recovery-name");
+        for (name, expected) in [
+            ("a?b.OTL", "a?b.OTL"),
+            ("a\nb.OTL", "\"a\\nb.OTL\""),
+            ("a\tb.OTL", "\"a\\tb.OTL\""),
+        ] {
+            let path = app.file.folder().join(name);
+            app.displaced(&path);
+            assert!(draw(&mut app, 100, 5).rows[0].contains(expected));
+            assert_eq!(shown_filename(&path), expected);
+            keys(&mut app, "esc");
+        }
+    }
+
+    #[test]
+    fn opening_a_relative_name_preserves_the_folders_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::support::scratch("raw-path");
+        let folder = dir.join(std::ffi::OsStr::from_bytes(b"raw-\xff"));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("chosen.OTL");
+        fs::write(&path, OUTLINE).unwrap();
+        let mut app = open_selected(&path, 2).unwrap();
+        let target = app.file.folder().join("doc.txt");
+        fs::write(&target, "test").unwrap();
+        let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = opened.clone();
+        app.opener = Box::new(move |arg| {
+            assert_eq!(Path::new(arg), target);
+            flag.set(true);
+            Ok(())
+        });
+        app.follow(Some("doc.txt"));
+        assert!(opened.get());
+        app.displaced(&folder.join(OsStr::from_bytes(b"raw-\xff.tmp")));
+        assert!(draw(&mut app, 100, 4).rows[0].contains("raw-\\xFF"));
+    }
+
+    #[test]
+    fn home_references_share_the_same_root_and_never_guess_a_missing_home() {
+        let (mut app, scratch) = app("home-path");
+        let opened = opened(&mut app);
+        let home = scratch.dir.join("home");
+        fs::create_dir(&home).unwrap();
+        app.home = home.to_str().unwrap().to_owned();
+        fs::write(home.join("a b"), b"local").unwrap();
+        app.follow(Some("~//a b"));
+        assert_eq!(*opened.borrow(), [home.join("a b").to_string_lossy()]);
+        app.home.clear();
+        app.open("~/other");
+        assert!(app.refused && app.message.contains("HOME"));
+        app.open_outline(Some("~/other"));
+        assert!(app.refused && app.message.contains("HOME"));
+        app.write_part("~/never-created/other");
+        assert!(app.refused && app.message.contains("HOME"));
+        assert!(matches!(app.ed.prompt(), Some(Prompt::Write { .. })));
+    }
+
+    #[test]
     fn a_key_log_is_private_before_the_first_event() {
         let (_app, scratch) = app("keylog-mode");
         let path = scratch.dir.join("events");
-        let log = open_keylog(&path).unwrap();
+        let log = open_keylog(&path, None).unwrap();
         assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
         drop(log);
         let link = scratch.dir.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(open_keylog(&link).is_err());
+        assert!(open_keylog(&link, None).is_err());
         let fifo = scratch.dir.join("fifo");
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
@@ -2396,10 +2629,10 @@ mod tests {
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
-        assert!(open_keylog(&fifo).is_err());
+        assert!(open_keylog(&fifo, None).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            open_keylog(&path).unwrap_err().kind(),
+            open_keylog(&path, None).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         assert!(fs::read(&path).unwrap().is_empty());
@@ -3632,14 +3865,11 @@ mod tests {
 
         // A file that is elsewhere is named with its folder, and `~/` is
         // the home folder, in the name given and in what is said.
-        let home = scratch.dir.with_extension("home");
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir(&home).unwrap();
+        let home = crate::support::scratch("export-home");
         app.home = home.to_string_lossy().to_string();
         keys(&mut app, "c-k w ~ / f a r enter");
         assert_eq!(app.message, "Wrote 1 headline to ~/far.OTL");
         let far = fs::read(home.join("far.OTL")).unwrap();
-        let _ = fs::remove_dir_all(&home);
         assert_eq!(texts(&far), ["0 D deepest"]);
 
         // The outline's own file is as it was.
@@ -3851,7 +4081,7 @@ mod tests {
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let list = opened.clone();
         app.opener = Box::new(move |url| {
-            list.borrow_mut().push(url.to_string());
+            list.borrow_mut().push(url.to_str().unwrap().to_owned());
             Ok(())
         });
         opened
@@ -4215,6 +4445,10 @@ mod tests {
         keys(&mut app, "f10 f2");
         assert_eq!(app.message, "No such file: A");
         assert!(!app.ed.argument_active());
+        keys(&mut app, "end f10 f2");
+        assert!(app.refused && app.message.contains("expected a URL"));
+        assert_eq!(*opened.borrow(), ["https://example.org"]);
+        assert!(!app.ed.argument_active());
         keys(&mut app, "end space @ w e d f2");
         assert_eq!(app.ed.current().unwrap().text, b"A top @wed");
         assert_eq!(*opened.borrow(), ["https://example.org"; 2]);
@@ -4478,7 +4712,7 @@ mod tests {
     /// line says so until the next key.
     #[test]
     fn unexpandable_dates_stop_all_save_intents() {
-        for (i, save) in ["c-k d", "f10 f10 f10 f2", "c-4", "c-o enter"]
+        for (i, save) in ["c-k d", "f10 f10 f10 f2", "c-4", "c-o enter", "c-k w"]
             .into_iter()
             .enumerate()
         {
@@ -4492,9 +4726,30 @@ mod tests {
                 "{save} {}",
                 app.message
             );
+            assert!(app.ed.prompt().is_none(), "{save} left a pending prompt");
             assert!(app.ed.changed() && !app.leaving && app.name == "T.OTL");
             assert_eq!(fs::read(scratch.path.clone()).unwrap(), OUTLINE);
         }
+    }
+
+    #[test]
+    fn a_date_warning_during_a_modal_command_cannot_block_a_later_save() {
+        let (mut app, scratch) = app("wiki-date");
+        keys(&mut app, "end");
+        app.paste(&format!("{} @wed", "x".repeat(242)));
+        keys(&mut app, "f10 U n i q u e W i k i f2 y");
+        assert_eq!(app.ed.headlines().last().unwrap().text, b"UniqueWiki");
+        assert!(
+            app.message.contains("No room for the date"),
+            "{}",
+            app.message
+        );
+        keys(&mut app, "c-4");
+        assert!(app.leaving, "{}", app.message);
+        assert_eq!(
+            fs::read(scratch.path.clone()).unwrap(),
+            app.ed.to_otl().unwrap()
+        );
     }
 
     #[test]
@@ -5054,6 +5309,7 @@ mod tests {
             rows.iter().map(|row| row.when[..13].to_string()).collect()
         };
         assert_eq!(whens.len(), 4);
+        assert!(draw(&mut app, 20, 3).rows[1].contains("B mid"));
         // The date and the time to the minute, as a kept version is named.
         let stamped = |when: &String| {
             let digit = |(at, c): (usize, char)| at == 8 && c == '_' || c.is_ascii_digit();
@@ -6085,7 +6341,7 @@ mod tests {
         keys(&mut app, "f9");
         app.paste("../T");
         keys(&mut app, "home f10 right right right right c-o");
-        assert_eq!(app.file.folder(), scratch.dir);
+        assert_eq!(app.file.folder(), scratch.dir.as_ref());
         assert_eq!(app.ed.current().unwrap().text, b"see sub/other.OTL A top");
         keys(&mut app, "f10");
         app.paste("~/sub/other");
@@ -6094,7 +6350,7 @@ mod tests {
         keys(&mut app, "f10");
         app.paste(scratch.path.to_str().unwrap());
         keys(&mut app, "c-o");
-        assert_eq!(app.file.folder(), scratch.dir);
+        assert_eq!(app.file.folder(), scratch.dir.as_ref());
     }
 
     #[test]

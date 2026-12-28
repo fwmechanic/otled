@@ -5,7 +5,6 @@ use super::{
     Outcome, Pasted, Place, Step,
 };
 use crate::command::{Command, Form};
-use crate::format::MAX_TEXT_CHARS;
 use crate::search::{Matcher, RegexTerm};
 use crate::url;
 use std::ops::Range;
@@ -321,19 +320,19 @@ impl Editor {
             Some((_, bytes)) => Some(bytes.iter().copied().map(screen_char).collect()),
             None => self.target_at_cursor(outline),
         };
-        if outline && target.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            // Leave Arg active so a filename can still be typed or canceled.
-            return Outcome::NoOutlineName;
-        }
-        self.finish_argument();
-        let Some(target) = target else {
-            return Outcome::OpenTarget(None);
-        };
+        // Only bare F2 may fall back to the note's links. A missing
+        // operand in Arg is still an explicit (empty) target.
+        let target = target.unwrap_or_default();
         let text = target.trim();
         let quoted = ['\'', '"']
             .into_iter()
             .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
         let target = quoted.unwrap_or(text).to_owned();
+        if outline && target.trim().is_empty() {
+            // Leave Arg active so a filename can still be typed or canceled.
+            return Outcome::NoOutlineName;
+        }
+        self.finish_argument();
         if outline {
             Outcome::OpenOutline(Some(target))
         } else {
@@ -401,7 +400,6 @@ impl Editor {
             Command::NextChar => self.set_pos((at.at + 1).min(self.text().len())),
             _ => return self.run(command),
         }
-        self.keep_last_column_clear();
         Outcome::Done
     }
 
@@ -516,7 +514,6 @@ impl Editor {
         };
         if let Some(place) = found {
             self.land(place);
-            self.keep_last_column_clear();
         }
         Outcome::Find {
             direction,
@@ -637,7 +634,7 @@ impl Editor {
         let pos = self.pos();
         let range = selection.map_or(pos..pos, |range| range.start.at..range.end.at);
         let len = self.text().len().max(range.end) - range.len() + part.len();
-        if len > MAX_TEXT_CHARS {
+        if len > self.lines[self.cur].limit() {
             return Outcome::Full;
         }
         let part = part.clone();
@@ -647,7 +644,6 @@ impl Editor {
             text.splice(range, part);
         });
         self.set_pos(behind);
-        self.keep_last_column_clear();
         // A cut or replacement edited the date itself. Its old positions
         // are invalid, and the replacement is a single undo step.
         self.argument = None;

@@ -8,6 +8,8 @@ use crate::compare::{compare, note_lines, Kind, NoteLine};
 use crate::note;
 use crate::outline::Headline;
 use crate::search;
+use crate::versions::{adjacent, Version};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -16,17 +18,56 @@ struct Sibling {
     previous: Option<usize>,
 }
 
+/// The immediate parent and preceding sibling at each position. Recovery
+/// uses the same relationships in the old, saved and current outlines.
+pub(crate) fn relatives(
+    lines: &[Headline],
+) -> impl Iterator<Item = (Option<usize>, Option<usize>)> + '_ {
+    let mut ancestors: Vec<usize> = Vec::new();
+    lines.iter().enumerate().map(move |(i, h)| {
+        let mut previous = None;
+        while let Some(&j) = ancestors.last() {
+            if lines[j].level < h.level {
+                break;
+            }
+            if lines[j].level == h.level {
+                previous = Some(j);
+            }
+            ancestors.pop();
+        }
+        let parent = ancestors.last().copied();
+        ancestors.push(i);
+        (parent, previous)
+    })
+}
+
+/// A headline that lost part of its note can have moved or been
+/// renamed at the same time. Keep its location after that save.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Survivor {
+    pub at: usize,
+    pub title: Vec<u8>,
+    pub under: Option<(usize, Arc<[u8]>)>,
+}
+
 /// The earlier siblings to try when restoring one row. All rows from a save
 /// share one index, with one text and one link per old headline.
 #[derive(Clone, Debug)]
 pub struct Earlier {
     index: Arc<[Sibling]>,
     start: Option<usize>,
+    pub(crate) parent: Option<usize>,
+    pub(crate) survivor: Option<Survivor>,
 }
 
 impl Earlier {
+    pub(crate) fn indexed(&self) -> impl Iterator<Item = (usize, &Vec<u8>)> {
+        std::iter::successors(self.start, |&i| self.index[i].previous)
+            .map(|i| (i, &self.index[i].text))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Vec<u8>> {
-        std::iter::successors(self.start, |&i| self.index[i].previous).map(|i| &self.index[i].text)
+        self.indexed().map(|(_, text)| text)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -36,7 +77,9 @@ impl Earlier {
 
 impl PartialEq for Earlier {
     fn eq(&self, other: &Self) -> bool {
-        self.iter().eq(other.iter())
+        self.parent == other.parent
+            && self.survivor == other.survivor
+            && self.indexed().eq(other.indexed())
     }
 }
 
@@ -53,7 +96,7 @@ pub struct Lost {
     /// The headline is still in the outline: the save took lines of its note.
     pub note_only: bool,
     /// The text of the headline it was under; none at the top level.
-    pub under: Option<Vec<u8>>,
+    pub under: Option<Arc<[u8]>>,
     /// The texts of the headlines that were before it under the same
     /// headline, the nearest first. (For a note that lost lines, the nearest
     /// is its own headline.)
@@ -88,52 +131,66 @@ impl Lost {
 /// `when` names the save.
 pub fn taken_away(old: &[Headline], new: &[Headline], when: &str) -> Vec<Lost> {
     let mut gone = vec![false; old.len()];
-    let mut note_lost = vec![false; old.len()];
+    let mut note_lost = vec![None; old.len()];
     for step in compare(old, new) {
         match (step.kind, step.old, step.new) {
             (Kind::Gone, Some(o), _) => gone[o] = true,
             (Kind::Changed { note: true, .. }, Some(o), Some(n)) => {
                 let lines = note_lines(old[o].note_bytes(), new[n].note_bytes());
-                note_lost[o] = lines.iter().any(|line| matches!(line, NoteLine::Gone(_)));
+                if lines.iter().any(|line| matches!(line, NoteLine::Gone(_))) {
+                    note_lost[o] = Some(n);
+                }
             }
             _ => {}
         }
     }
-    if !gone.iter().chain(&note_lost).any(|&lost| lost) {
+    if !gone.contains(&true) && note_lost.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let mut parents = Vec::with_capacity(old.len());
-    let mut ancestors: Vec<usize> = Vec::new();
-    let mut index = Vec::with_capacity(old.len());
-    for (i, h) in old.iter().enumerate() {
-        let mut previous = None;
-        while let Some(&j) = ancestors.last() {
-            if old[j].level < h.level {
-                break;
-            }
-            if old[j].level == h.level {
-                previous = Some(j);
-            }
-            ancestors.pop();
-        }
-        parents.push(ancestors.last().copied());
-        index.push(Sibling {
-            text: h.text.clone(),
-            previous,
-        });
-        ancestors.push(i);
-    }
+    let (parents, index): (Vec<_>, Vec<_>) = relatives(old)
+        .zip(old)
+        .map(|((parent, previous), h)| {
+            (
+                parent,
+                Sibling {
+                    text: h.text.clone(),
+                    previous,
+                },
+            )
+        })
+        .unzip();
+    let now: Vec<_> = relatives(new).map(|(parent, _)| parent).collect();
     let index: Arc<[Sibling]> = index.into();
-    let lost = |i: usize, note_only: bool| {
+    // One long parent can appear in every row, both before and after
+    // the save. Share its bytes across those rows, including note losses.
+    let mut titles = HashMap::<&[u8], Arc<[u8]>>::new();
+    // Index both versions end to end. Hash a parent's full title once,
+    // regardless of how many siblings share it.
+    let mut by_parent = HashMap::new();
+    let mut shared =
+        |at: usize, text| {
+            Arc::clone(by_parent.entry(at).or_insert_with(|| {
+                Arc::clone(titles.entry(text).or_insert_with(|| Arc::from(text)))
+            }))
+        };
+    let mut lost = |i: usize| {
+        let survivor = note_lost[i].map(|n| Survivor {
+            at: n,
+            title: new[n].text.clone(),
+            under: now[n].map(|p| (p, shared(old.len() + p, new[p].text.as_slice()))),
+        });
+        let note_only = survivor.is_some();
         let mut line = old[i].clone();
         line.marked = false;
         Lost {
             when: when.to_string(),
             lines: vec![line],
             note_only,
-            under: parents[i].map(|p| old[p].text.clone()),
+            under: parents[i].map(|p| shared(p, old[p].text.as_slice())),
             after: Earlier {
                 index: index.clone(),
+                parent: parents[i],
+                survivor,
                 start: if note_only {
                     Some(i)
                 } else {
@@ -156,23 +213,46 @@ pub fn taken_away(old: &[Headline], new: &[Headline], when: &str) -> Vec<Lost> {
                 }
                 None => {
                     with[i] = Some(all.len());
-                    all.push(lost(i, false));
+                    all.push(lost(i));
                 }
             }
-        } else if note_lost[i] {
-            all.push(lost(i, true));
+        } else if note_lost[i].is_some() {
+            all.push(lost(i));
         }
     }
     all
 }
 
-/// What the saves took away, the newest save first. `versions` are the
-/// outline's versions, oldest first, each with its name.
+/// Start with the latest save, preserving the outline order within it.
+fn newest_first(saves: impl DoubleEndedIterator<Item = Vec<Lost>>) -> Vec<Lost> {
+    saves.rev().flatten().collect()
+}
+
+/// What the saves took away from an in-memory series, oldest version first.
 pub fn all(versions: &[(String, Vec<Headline>)]) -> Vec<Lost> {
-    let saves = versions.windows(2).rev();
-    saves
-        .flat_map(|save| taken_away(&save[0].1, &save[1].1, &save[1].0))
-        .collect()
+    newest_first(
+        versions
+            .windows(2)
+            .map(|save| taken_away(&save[0].1, &save[1].1, &save[1].0)),
+    )
+}
+
+/// Stream versions from disk, keeping the losses and a count of unreadable
+/// snapshots. As in the CLI, a gap does not discard the last readable one.
+pub fn from_versions(versions: &[Version]) -> (Vec<Lost>, usize) {
+    let mut saves = Vec::new();
+    let mut skipped = 0;
+    for (version, result) in adjacent(versions) {
+        match result {
+            Err(_) => skipped += 1,
+            Ok(pair) => {
+                if let Some(old) = pair.older {
+                    saves.push(taken_away(&old.lines, &pair.newer.lines, &version.name));
+                }
+            }
+        }
+    }
+    (newest_first(saves.into_iter()), skipped)
 }
 
 #[cfg(test)]
@@ -218,6 +298,26 @@ mod tests {
         assert!(rows[0].after.is_empty());
         assert!(Arc::ptr_eq(&rows[0].after.index, &last.index));
         assert_eq!(last.iter().count(), old.len() - 1);
+    }
+
+    #[test]
+    fn losses_under_a_long_parent_share_its_title_across_both_versions() {
+        let long = "x".repeat(32_768);
+        let old = outline(&[
+            (0, &long, ""),
+            (1, "A", "note"),
+            (1, "B", "note"),
+            (1, "C", ""),
+        ]);
+        let new = outline(&[(0, &long, ""), (1, "A", ""), (1, "B", "")]);
+        let lost = taken_away(&old, &new, "today");
+        assert_eq!(lost.len(), 3);
+        let title = lost[2].under.as_ref().unwrap();
+        for row in &lost[..2] {
+            let saved = row.after.survivor.as_ref().unwrap();
+            assert!(Arc::ptr_eq(title, row.under.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(title, &saved.under.as_ref().unwrap().1));
+        }
     }
 
     #[test]

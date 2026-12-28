@@ -17,13 +17,18 @@ target/release/otl --history work.OTL
 == Makefile command reference
 
 * `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
+  Unknown attribute bits appear as a hexadecimal mask after the usual
+  letters. For example, `nism+0x02` shows that bit 1 is set. Use
+  `--show-cursor` to include the cursor flag.
   `make json FILE=path/to/file.OTL` prints JSON for outlines up to
   256 levels deep. Use `--canon` or `--text` for deeper outlines.
 * `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
   two versions as one outline. The marks are `<` moved away, `>` moved here,
   `~` changed text, level or note, `-` gone, and `+` new. For repeated
   titles, notes and levels break ties. The comparison ignores the cursor,
-  folding and block marks.
+  folding and block marks. When the bytes differ but the headlines,
+  levels and notes match, the CLI reports no content change. Use
+  `--canon` to inspect individual record fields.
 * `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
   from `.kbackup`, newest first. Each entry gives the time, counts of added
   (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
@@ -41,6 +46,9 @@ target/release/otl --history work.OTL
   ignores case in the extension. Use `--validate`, `--show-cursor` or
   `--enc` with the watcher. It rejects other output formats. When you specify
   a symlink to a file, the watcher follows the resolved file across saves.
+  If adding a timestamp and suffix would exceed the filename limit,
+  the watcher puts both snapshots under `.otl-archive/long/NAME.OTL/`.
+  Use a separate archive directory when watching a directory.
 * `make roundtrip` reads, rewrites and compares every `.OTL` under
   `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It checks both the decoder and
   the editor in memory, allowing for the editor's cursor position.

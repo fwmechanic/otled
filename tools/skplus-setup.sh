@@ -15,10 +15,9 @@ mkdir -p "$W"
 "$W/venv/bin/pip" install -q capstone python-xlib pyte
 
 if ! command -v Xvfb >/dev/null && [ ! -x "$W/xvfb/usr/bin/Xvfb" ]; then
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "$W/package.XXXXXX")
   (cd "$tmp" && apt-get download xvfb >/dev/null)
   dpkg -x "$tmp"/xvfb_*.deb "$W/xvfb"
-  rm -rf "$tmp"
 fi
 
 for t in dosbox import convert; do

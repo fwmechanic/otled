@@ -10,10 +10,20 @@ pub(crate) trait Kept: Clone + PartialEq {
     /// marks, jump targets and note histories.
     const INTERCHANGEABLE: bool = false;
 
+    fn same_item(&self, _other: &Self) -> bool {
+        true
+    }
+
     /// Whether this is the line that a change left in its place. A headline
     /// is, whatever is open or marked by now.
     fn is(&self, left: &Self) -> bool {
         self == left
+    }
+
+    /// Restore one validated stretch. Notes keep bytes, which have no
+    /// state of their own. An outline can also contain untouched rows.
+    fn restore_span(lines: &mut Vec<Self>, at: usize, there: &[Self], back: &[Self], _edit: Edit) {
+        lines.splice(at..at + there.len(), back.iter().cloned());
     }
 
     /// A move keeps the live line, including later marks and private history.
@@ -44,11 +54,26 @@ pub(crate) enum Edit {
 impl Edit {
     /// How much of each end can be unchanged. A move of identical
     /// headlines is still a move for both history and hoists.
-    pub(crate) fn limits(self, len: usize) -> (usize, usize) {
+    fn limits(self, len: usize) -> (usize, usize) {
         match self {
             Self::Move { from, to, count } => (from.min(to), len - from.max(to) - count),
             _ => (len, len),
         }
+    }
+
+    /// First changed item and exclusive ends in the old and new lists.
+    /// History includes fold and mark changes in an edited stretch.
+    /// Hoist boundaries depend only on the underlying headlines.
+    pub(crate) fn bounds<T: Kept>(
+        self,
+        old: &[T],
+        new: &[T],
+        equal: impl Fn(&T, &T) -> bool,
+    ) -> (usize, usize, usize) {
+        let (prefix, suffix) = self.limits(old.len());
+        let (first, tail) = crate::matching_ends(old, new, |a, b| a.same_item(b) && equal(a, b));
+        let tail = tail.min(suffix);
+        (first.min(prefix), old.len() - tail, new.len() - tail)
     }
 
     pub(crate) fn reversed(self) -> Edit {
@@ -94,9 +119,6 @@ impl Edit {
 #[derive(Debug, Clone)]
 struct Change<T> {
     edit: Edit,
-    /// Identity of the latest move in this revision, including across
-    /// intervening typing, undos and new branches of history.
-    last_move: usize,
     /// The first line that changed.
     at: usize,
     before: Vec<T>,
@@ -111,9 +133,6 @@ pub(crate) struct Put {
     pub edit: Edit,
     /// The first line that gave way.
     pub at: usize,
-    /// How many lines gave way, and how many came in their place.
-    pub gone: usize,
-    pub came: usize,
     /// Where the cursor goes.
     pub cursor: (usize, usize),
 }
@@ -176,7 +195,6 @@ impl<T> Stack<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct History<T> {
     done: Stack<Change<T>>,
-    move_serial: usize,
     undone: Stack<Change<T>>,
     /// Set while one typed character follows another, to how many changes there
     /// were when the first was typed: all of them make one change, the one
@@ -190,7 +208,6 @@ impl<T> Default for History<T> {
     fn default() -> History<T> {
         History {
             done: Stack::new(),
-            move_serial: 0,
             undone: Stack::new(),
             typing: None,
             was_typing: None,
@@ -206,10 +223,6 @@ impl<T> PartialEq for History<T> {
 }
 
 impl<T: Kept> History<T> {
-    pub(crate) fn last_move(&self) -> usize {
-        self.done.last().map_or(0, |change| change.last_move)
-    }
-
     /// A key is taken, or a paste: it ends the typing that was going on, unless
     /// it types a character itself (`typed`).
     pub(crate) fn key(&mut self) {
@@ -253,29 +266,13 @@ impl<T: Kept> History<T> {
             old.splice(typed.at..typed.at + typed.after.len(), typed.before);
             from = typed.from;
         }
-        // Equality ignores a note's private undo history. Keep the whole
-        // permutation even when equal headlines would trim away its ends.
-        let (prefix, suffix) = edit.limits(old.len());
-        let at = old
-            .iter()
-            .zip(new)
-            .take(prefix)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let same_end = old[at..]
-            .iter()
-            .rev()
-            .zip(new[at..].iter().rev())
-            .take(suffix)
-            .take_while(|(a, b)| a == b)
-            .count();
-        old.truncate(old.len() - same_end);
+        let (at, gone, came) = edit.bounds(&old, new, PartialEq::eq);
+        old.truncate(gone);
         let change = Change {
-            last_move: self.last_move(),
             edit,
             at,
             before: old.split_off(at),
-            after: new[at..new.len() - same_end].to_vec(),
+            after: new[at..came].to_vec(),
             from,
             to,
         };
@@ -297,7 +294,6 @@ impl<T: Kept> History<T> {
             return false;
         }
         let change = Change {
-            last_move: self.last_move(),
             edit: Edit::Splice,
             at: offset + range.start,
             before: line.splice(range, with.iter().cloned()).collect(),
@@ -309,7 +305,7 @@ impl<T: Kept> History<T> {
         true
     }
 
-    fn push_change(&mut self, mut change: Change<T>, offset: usize, new: &[T]) -> bool {
+    fn push_change(&mut self, change: Change<T>, offset: usize, new: &[T]) -> bool {
         let edit = change.edit;
         let again = self.undone.last().is_some_and(|next| {
             // Typing can recreate an in-place replacement. A move also
@@ -319,13 +315,9 @@ impl<T: Kept> History<T> {
             (!moving || next.edit == edit) && change.same_effect(next, offset, new)
         });
         if again {
-            change.last_move = self.undone.pop().unwrap().last_move;
+            self.undone.pop();
         } else {
             self.undone = Stack::new();
-            if matches!(edit, Edit::Move { .. }) {
-                self.move_serial += 1;
-                change.last_move = self.move_serial;
-            }
         }
         self.done.push(change);
         again
@@ -384,9 +376,11 @@ impl<T: Kept> History<T> {
 
 /// Whether the lines from line `at` on are those that a change left.
 fn are_there<T: Kept>(lines: &[T], at: usize, left: &[T]) -> bool {
-    lines
-        .get(at..at + left.len())
-        .is_some_and(|now| now.iter().zip(left).all(|(now, left)| now.is(left)))
+    lines.get(at..at + left.len()).is_some_and(|now| {
+        now.iter()
+            .zip(left)
+            .all(|(now, left)| now.same_item(left) && now.is(left))
+    })
 }
 
 impl<T: Kept> Change<T> {
@@ -414,7 +408,7 @@ impl<T: Kept> Change<T> {
         self.before.len() + other.after.len() == other.before.len() + self.after.len()
             && before(self)
                 .zip(before(other))
-                .all(|(left, right)| left.is(right))
+                .all(|(left, right)| left.same_item(right) && left.is(right))
     }
 
     /// Replace the expected lines with their saved values. A mismatch
@@ -437,24 +431,10 @@ impl<T: Kept> Change<T> {
                 let dest = edit.moved(at + offset);
                 lines[dest].restore_position(old, &back[dest - at]);
             }
-        } else if edit == Edit::InPlace {
-            // A batch may span unrelated lines between matches. Preserve their
-            // current state, including marks, folds and private undo histories.
-            for (line, saved) in lines[at..].iter_mut().zip(back) {
-                if !line.is(saved) {
-                    line.clone_from(saved);
-                }
-            }
         } else {
-            lines.splice(at..at + there.len(), back.iter().cloned());
+            T::restore_span(lines, at, there, back, edit);
         }
-        Some(Put {
-            edit,
-            at,
-            gone: there.len(),
-            came: back.len(),
-            cursor,
-        })
+        Some(Put { edit, at, cursor })
     }
 }
 
@@ -498,13 +478,13 @@ mod tests {
         assert!(history.fits(&now));
 
         let put = history.take_back(&mut now).expect("a change to take back");
-        assert_eq!((put.at, put.gone, put.came, put.cursor), (1, 3, 2, (1, 0)));
+        assert_eq!((put.at, put.cursor), (1, (1, 0)));
         assert_eq!(now, was);
         assert!(history.has_undone() && history.count() == 0);
         assert_eq!(history.take_back(&mut now), None);
 
         let put = history.put_back(&mut now).expect("a change to put back");
-        assert_eq!((put.at, put.gone, put.came, put.cursor), (1, 2, 3, (3, 1)));
+        assert_eq!((put.at, put.cursor), (1, (3, 1)));
         assert_eq!(now, lines("a x y z d"));
         assert_eq!(history.put_back(&mut now), None);
     }

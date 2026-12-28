@@ -22,35 +22,42 @@ impl Editor {
         self.step(|ed| ed.do_paste(text))
     }
 
+    /// The available input columns in a bounded field. An offered
+    /// value is replaced, so the full width is available.
+    pub fn paste_columns(&self) -> Option<std::ops::Range<usize>> {
+        let field = match self.prompt()? {
+            Prompt::Replace { text, with } => with.as_ref().unwrap_or(text),
+            Prompt::Write { name, .. } => name,
+            Prompt::Options { .. } => return None,
+        };
+        if field.offered() {
+            return Some(0..MAX_TEXT_CHARS);
+        }
+        let room = MAX_TEXT_CHARS.saturating_sub(field.text.len());
+        Some(field.cursor..field.cursor + room)
+    }
+
     /// Confirm truncation only after showing the available space. Insert
     /// only bytes belonging to the paste, leaving any suffix intact.
     pub fn paste_field(&mut self, text: &str, truncate: bool) -> Result<Pasted, NotPasted> {
-        let field = match &mut self.prompt {
-            Some(
-                Prompt::Replace {
-                    text: field,
-                    with: None,
-                }
-                | Prompt::Replace {
-                    with: Some(field), ..
-                }
-                | Prompt::Write { name: field, .. },
-            ) => field,
-            _ => return Ok(Pasted::Nothing),
-        };
-        let Some(line) = split_lines(text).into_iter().find(|l| !l.trim().is_empty()) else {
+        let (Some(columns), Some(line)) = (self.paste_columns(), field_line(text)) else {
             return Ok(Pasted::Nothing);
         };
-        let room =
-            MAX_TEXT_CHARS.saturating_sub(if field.offered() { 0 } else { field.text.len() });
-        let bytes = line_bytes(line, if field.offered() { 0 } else { field.cursor })?;
+        let room = columns.len();
+        let bytes = line_bytes(line, columns.start)?;
         if bytes.len() > room && !truncate {
             return Err(NotPasted::FieldFull(room));
         }
-        if room > 0 && !bytes.is_empty() {
-            field.insert(&bytes[..room.min(bytes.len())]);
+        if room == 0 || bytes.is_empty() {
+            return Ok(Pasted::Nothing);
         }
-        Ok(Pasted::Nothing)
+        let field = match &mut self.prompt {
+            Some(Prompt::Replace { text, with }) => with.as_mut().unwrap_or(text),
+            Some(Prompt::Write { name, .. }) => name,
+            _ => unreachable!("a bounded field"),
+        };
+        field.insert(&bytes[..room.min(bytes.len())]);
+        Ok(Pasted::Field)
     }
 
     pub(super) fn do_paste(&mut self, text: &str) -> Result<Pasted, NotPasted> {
@@ -59,17 +66,17 @@ impl Editor {
         }
         // A two-key command that was half typed is forgotten.
         self.prefix = None;
-        let mut lines = split_lines(text);
         // Into the text that a box asks for goes the first line that has any.
         if self.argument_form() == Form::NullArg3 {
             return Ok(Pasted::Nothing);
         }
         if self.argument_active() {
             // Terminal paste edits the field without touching the clipboard.
-            if let Some(line) = lines.iter().find(|line| !line.trim().is_empty()) {
+            if let Some(line) = field_line(text) {
                 let at = self.argument_field().map_or(0, |field| field.cursor);
                 let bytes = line_bytes(line.trim_end(), at)?;
                 self.argument_literal().insert(&bytes);
+                return Ok(Pasted::Field);
             }
             return Ok(Pasted::Nothing);
         }
@@ -79,6 +86,7 @@ impl Editor {
         if self.read_only {
             return Err(NotPasted::ReadOnly);
         }
+        let mut lines = split_lines(text);
         if let Some(note) = self.note.as_mut() {
             if text.is_empty() {
                 return Ok(Pasted::Nothing);
@@ -135,7 +143,6 @@ impl Editor {
                     text.splice(pos..pos, pasted.iter().copied());
                 });
                 self.col += pasted.len();
-                self.keep_last_column_clear();
                 Ok(Pasted::AtCursor {
                     beyond_skplus: false,
                 })
@@ -230,7 +237,6 @@ impl Editor {
             let len = headline.len();
             self.change(|text| *text = headline);
             self.set_pos(len);
-            self.keep_last_column_clear();
         }
         Ok(pasted)
     }

@@ -1137,21 +1137,16 @@ fn lines_fit(before: &[Vec<u8>], after: &[Vec<u8>]) -> bool {
     if after.iter().all(|row| row.len() <= MAX_LINE_CHARS) {
         return true;
     }
-    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-    let suffix = before[prefix..]
-        .iter()
-        .rev()
-        .zip(after[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    (prefix..after.len() - suffix).all(|i| {
-        after[i].len() <= MAX_LINE_CHARS
-            || (before.len() == after.len() && after[i].len() <= before[i].len())
-            || (after.len() > before.len()
-                && prefix + suffix < before.len()
-                && ((i == prefix && before[prefix].starts_with(&after[i]))
-                    || (i + suffix + 1 == after.len()
-                        && before[before.len() - 1 - suffix].ends_with(&after[i]))))
+    let (prefix, suffix) = crate::matching_ends(before, after, PartialEq::eq);
+    let before = &before[prefix..before.len() - suffix];
+    let after = &after[prefix..after.len() - suffix];
+    after.iter().enumerate().all(|(i, line)| {
+        line.len() <= MAX_LINE_CHARS
+            || (before.len() == after.len() && line.len() <= before[i].len())
+            // Splitting a long line or deleting across a line break can
+            // leave an intact prefix or suffix of the original row.
+            || (i == 0 && before.first().is_some_and(|old| old.starts_with(line)))
+            || (i + 1 == after.len() && before.last().is_some_and(|old| old.ends_with(line)))
     })
 }
 

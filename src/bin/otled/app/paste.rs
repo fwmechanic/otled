@@ -185,8 +185,8 @@ impl QueryReview {
 }
 
 /// What a pasted URL is called: a local path is a path.
-pub(super) fn kind(url: &str) -> &'static str {
-    match url.starts_with('/') || url.starts_with("~/") {
+fn kind(url: &str) -> &'static str {
+    match url::is_path(url) {
         true => "path",
         false => "URL",
     }
@@ -197,6 +197,7 @@ impl App {
     /// ignores a paste. A link-only paste on a headline goes to its note.
     pub(super) fn paste(&mut self, text: &str) {
         self.begin_paste(text, PasteSource::Terminal);
+        self.report_date_failure();
     }
 
     pub(super) fn begin_paste(&mut self, text: &str, source: PasteSource) {
@@ -270,7 +271,7 @@ impl App {
         match rules.save(self.url_rules.as_deref()) {
             Ok((_, Some(path))) => self.refuse(format!(
                 "Rule conflict. Rules saved. Previous file kept at {}",
-                path.display()
+                shown_path(&path)
             )),
             Ok((0, None)) => {}
             Ok((n, None)) => {
@@ -293,8 +294,9 @@ impl App {
         destination: Destination,
     ) -> bool {
         let converted;
+        let mut plain = Plain::default();
         let text = if source == PasteSource::Terminal {
-            (converted, self.made_plain) = self.plain(text);
+            (converted, plain) = self.plain(text, destination == Destination::Field);
             converted.as_str()
         } else {
             text
@@ -313,19 +315,16 @@ impl App {
                 self.ed.paste(text)
             };
             if let Err(NotPasted::FieldFull(room)) = pasted {
-                self.made_plain = Plain::default();
                 self.asking = Some(Asking::Truncate {
                     text: text.to_owned(),
+                    plain,
                     room,
                 });
                 return false;
             }
             let inserted = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
             let single = into_note && is_url(text.trim());
-            self.say_pasted(pasted, single.then(|| text.trim()));
-            if self.ed.date_unfit() {
-                self.refuse(format!("No room for the date. {}", self.message));
-            }
+            self.say_pasted(pasted, single.then(|| text.trim()), plain);
             inserted
         };
         if stripped > 0 && went_in {
@@ -412,7 +411,7 @@ impl App {
     /// before. In a web or file address such a character is written as the
     /// address itself would have it, `%C5%A0` for `Š`, since another
     /// character there would be another address. SKPlus has no paste at all.
-    pub(super) fn plain(&mut self, text: &str) -> (String, Plain) {
+    pub(super) fn plain(&mut self, text: &str, field: bool) -> (String, Plain) {
         // A tab and the ends of lines are the editor's to deal with.
         let odd = |c: char| {
             !matches!(c, '\t' | '\r' | '\n') && (own_plain(c).is_some() || cp437_byte(c).is_none())
@@ -437,37 +436,57 @@ impl App {
                 .unwrap_or_default(),
         };
         let (mut out, mut plain) = (String::with_capacity(text.len()), Plain::default());
+        // Count a conversion only if its first column will fit, including
+        // after T shortens a field paste. Measure each part of the output
+        // once and use the editor's own tab stops.
+        let columns = self.ed.paste_columns().unwrap_or(0..usize::MAX);
+        let mut col = columns.start;
         for (at, c) in text.char_indices() {
-            if !odd(c)
-                && (!in_address(at)
-                    || otl::outline::cp437_exact(c).is_some_and(|b| b > 32 && b != 127))
-            {
-                out.push(c);
+            if field && matches!(c, '\n' | '\r') {
+                // A whole line can disappear during conversion.
+                if otl::outline::field_line(&out).is_some() {
+                    break;
+                }
+                out.clear();
+                plain = Plain::default();
+                col = columns.start;
                 continue;
             }
-            if in_address(at) {
+            let start = out.len();
+            let count = col < columns.end;
+            let address = in_address(at);
+            if !odd(c)
+                && (!address || otl::outline::cp437_exact(c).is_some_and(|b| b > 32 && b != 127))
+            {
+                out.push(c);
+            } else if address {
+                plain.made += usize::from(count);
                 let mut bytes = [0; 4];
                 for b in c.encode_utf8(&mut bytes).bytes() {
                     out.push_str(&format!("%{b:02X}"));
                 }
-                plain.made += 1;
-                continue;
-            }
-            let asked = || {
-                let form = chars.binary_search(&c).ok().and_then(|at| forms.get(at));
-                form.map(|form| &form[..])
-                    .filter(|form| form.chars().all(|c| cp437_byte(c).is_some()))
-            };
-            match own_plain(c).or_else(asked) {
-                Some(form) => {
-                    out.push_str(form);
-                    match form {
-                        "?" => plain.lost += 1,
-                        form if QUIET.contains(&form) => {}
-                        _ => plain.made += 1,
+            } else {
+                let asked = || {
+                    let form = chars.binary_search(&c).ok().and_then(|at| forms.get(at));
+                    form.map(|form| &form[..])
+                        .filter(|form| form.chars().all(|c| cp437_byte(c).is_some()))
+                };
+                match own_plain(c).or_else(asked) {
+                    Some(form) => {
+                        if count {
+                            match form {
+                                "?" => plain.lost += 1,
+                                form if QUIET.contains(&form) => {}
+                                _ => plain.made += 1,
+                            }
+                        }
+                        out.push_str(form);
                     }
+                    None => out.push(c),
                 }
-                None => out.push(c),
+            }
+            if columns.end != usize::MAX {
+                col = out[start..].chars().fold(col, otl::outline::pasted_column);
             }
         }
         (out, plain)
@@ -476,8 +495,12 @@ impl App {
     /// What became of a paste, on the status line, and how many of its
     /// characters were made plain on the way. `url`: it was a URL sent to the
     /// note, for reporting its kind and length.
-    pub(super) fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
-        let plain = std::mem::take(&mut self.made_plain);
+    pub(super) fn say_pasted(
+        &mut self,
+        pasted: Result<Pasted, NotPasted>,
+        url: Option<&str>,
+        plain: Plain,
+    ) {
         let went_in = !matches!(pasted, Ok(Pasted::Nothing) | Err(_));
         self.say_what_became(pasted, url);
         // And what of it is not as it came.
@@ -514,7 +537,7 @@ impl App {
         };
         match pasted {
             Ok(Pasted::Imported) => self.say("Imported to the session clipboard"),
-            Ok(Pasted::Nothing) => {}
+            Ok(Pasted::Nothing | Pasted::Field) => {}
             Ok(Pasted::AtCursor { beyond_skplus }) => {
                 if beyond_skplus {
                     self.say(format!(
@@ -573,6 +596,66 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use std::fs;
+    #[test]
+    fn quoted_and_bracketed_long_links_survive_both_paste_paths() {
+        for (i, (left, right)) in [("\"", "\"."), ("(", ")."), ("[", "]")]
+            .into_iter()
+            .enumerate()
+        {
+            for session in [false, true] {
+                let (mut app, _scratch) = app(&format!("quoted-url-{i}-{session}"));
+                let url = format!("https://example.org/{}", "x".repeat(300));
+                let text = format!("see {left}{url}?q=1{right} next");
+                keys(&mut app, "f9");
+                if session {
+                    app.ed.import_clipboard(&text).unwrap();
+                    keys(&mut app, "ins");
+                } else {
+                    app.paste(&text);
+                }
+                assert!(app.query_review.is_some());
+                keys(&mut app, "s");
+                assert_eq!(app.ed.urls(), [url.as_str()], "{}", app.message);
+                let note = app.ed.current().unwrap().note.as_ref().unwrap();
+                let joined = String::from_utf8_lossy(note).replace("\r\n", "");
+                assert_eq!(joined, text.replace("?q=1", ""));
+                keys(&mut app, "a-bksp");
+                assert!(app.ed.urls().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fields_report_only_the_conversions_they_actually_take() {
+        for (i, prompt) in ["c-k w", "c-q a", "f10"].into_iter().enumerate() {
+            let (mut app, _scratch) = app(&format!("field-conversion-{i}"));
+            app.plainer = Box::new(|chars| {
+                Some(
+                    chars
+                        .iter()
+                        .map(|&c| if c == '€' { "EUR" } else { "?" }.to_string())
+                        .collect(),
+                )
+            });
+            keys(&mut app, prompt);
+            app.paste("\n\u{ad}\r\nabc🤔\n€");
+            assert_eq!(app.message, "1 character became ?");
+            assert!(draw(&mut app, 80, 3).rows[0].contains("1 character became ?"));
+            keys(&mut app, "esc");
+            if prompt == "f10" {
+                app.clipboard = Box::new(|| Ok("€\n🤔".into()));
+                keys(&mut app, "a-y");
+                assert_eq!(app.message, "1 character made plain");
+            } else {
+                keys(&mut app, prompt);
+                app.paste(&format!("€\t{}🤔", "x".repeat(246)));
+                assert!(matches!(app.asking, Some(Asking::Truncate { .. })));
+                keys(&mut app, "t");
+                assert_eq!(app.message, "1 character made plain");
+            }
+        }
+    }
+
     #[test]
     fn full_links_never_absorb_pasted_prose() {
         for (i, start) in ["", "f9", "ins", "append", "cr"].into_iter().enumerate() {

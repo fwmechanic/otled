@@ -150,6 +150,8 @@ checks the resulting differences in these recordings.
   - A save and its backup keep only permission bits common to the
     original file and the versions observed during the save. Removing the
     file before confirmation does not relax the saved permissions.
+    A file that lacks write permission opens read-only. If it becomes
+    read-only while the outline is open, otled refuses to replace it.
   - A save of what the file already holds writes nothing and keeps nothing;
     a manual save still says "Saved". A manual save after the cursor has
     moved or a headline was closed does write, since the file holds those.
@@ -252,7 +254,9 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   - The first headline of the outline goes back to the outline's start.
   - If the outline has neither, it goes after the cursor's headline and all
     under that, at that headline's level.
-  - A headline whose note lost lines goes after the one that is there.
+  - A headline whose note lost lines goes after the one that is there,
+    using its title after the save if the save also renamed it. Ties
+    favor the same parent and then the nearest saved position.
   - The cursor goes to it, a closed headline above it is opened, and the
     status line says where it went.
 
@@ -261,7 +265,9 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 - A headline holds 254 characters. SKPlus lets a 255th in when it is typed
   before the headline's end, saves it, and loses it at the next load
   (`type-limit-insert`, `type-limit-full-insert`); otled refuses it, so that
-  what is saved is what comes back.
+  what is saved is what comes back. If a file already has a longer
+  headline, otled keeps all of it and lets the cursor reach its end.
+  A replacement can preserve or shorten that length.
 - A character that is refused is not shown. SKPlus draws it at the cursor's
   farthest place although the headline does not have it (`type-limit-append`,
   `char-right-260-type`, `col-farthest-up-type`).
@@ -349,7 +355,9 @@ change:
 - Opening and closing headlines, marking a block and moving the cursor are
   no changes: nothing of them is taken back by itself. The headlines that a
   change comes back to are as they were then, open or closed, marked or
-  not.
+  not. A move keeps later marks and folds on surviving rows. So do
+  untouched headlines between parts of a block edit or replacement.
+  Undoing an edit that left the note alone keeps the note's own history.
 - The cursor goes where it was before the change, or after it. If that
   headline is hidden by now, what hides it is opened.
 - A note's window has the note's own undo on the same two keys ("Notes"),
@@ -666,8 +674,8 @@ headline or note line.
   in the terminal's own colors where the bar is reverse video itself. A
   headline can have the text in several places. SKPlus has its cursor in
   the question's box and leaves the place unmarked.
-- A replacement that would make a headline longer than 254 characters is not
-  made: the command ends there, with the cursor on the place, and the status
+- If a replacement would lengthen a headline beyond 254 characters,
+  the command ends there with the cursor on the place, and the status
   line says "Not replaced: a headline holds 254 characters". SKPlus makes
   the headline 255 characters long, one more than its loader keeps, cuts off
   what does not fit, and goes on (`replace-too-long`,

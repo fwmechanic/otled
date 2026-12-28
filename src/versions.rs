@@ -150,6 +150,13 @@ pub fn adjacent(versions: &[Version]) -> impl Iterator<Item = (&Version, io::Res
     })
 }
 
+/// Path::file_name strips trailing slashes and "/.", even though
+/// those spellings require a directory on disk.
+pub fn has_filename(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    path.file_name().is_some() && !bytes.ends_with(b"/") && !bytes.ends_with(b"/.")
+}
+
 /// Resolve the outline's name for both saving and finding its backups. A
 /// final symlink may name a file that has yet to be created or was removed.
 pub fn outline_path(path: &Path) -> io::Result<PathBuf> {
@@ -166,7 +173,7 @@ pub fn outline_path(path: &Path) -> io::Result<PathBuf> {
             .unwrap_or(Path::new("."));
         match fs::read_link(&path) {
             Ok(target) => path = folder.join(target),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && has_filename(&path) => {
                 let name = path.file_name().ok_or(e)?;
                 return Ok(fs::canonicalize(folder)?.join(name));
             }
@@ -299,11 +306,9 @@ mod tests {
 
     #[test]
     fn the_kept_versions_of_a_file_oldest_first() {
-        let dir = std::env::temp_dir().join(format!("otl-versions-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::support::scratch("versions");
         let file = dir.join("OUTLINE.OTL");
         // No folder: none.
-        fs::create_dir_all(&dir).unwrap();
         assert_eq!(kept(&file).unwrap(), []);
         let kept_dir = dir.join(KEPT_DIR);
         fs::create_dir(&kept_dir).unwrap();
@@ -351,6 +356,5 @@ mod tests {
             .set_modified(UNIX_EPOCH + Duration::from_secs(3600))
             .unwrap();
         assert_eq!(kept(&file).unwrap().last(), Some(&versions[0]));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

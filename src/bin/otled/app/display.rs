@@ -17,6 +17,26 @@ fn path_suffix(path: &str, room: usize) -> &str {
     &path[start..]
 }
 
+/// Break a path at terminal cell boundaries. A wide glyph can leave
+/// an unused cell at the end of a row, so total width alone cannot
+/// decide whether a confirmation fits.
+fn wrapped(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for glyph in Span::raw(text).styled_graphemes(Style::new()) {
+        let cells = Span::raw(glyph.symbol).width();
+        if used + cells > width {
+            lines.push(Line::from(std::mem::take(&mut row)));
+            used = 0;
+        }
+        row.push_str(glyph.symbol);
+        used += cells;
+    }
+    lines.push(Line::from(row));
+    lines
+}
+
 /// Strip colors before Ratatui compares frames. Otherwise Crossterm emits an
 /// empty color sequence that resets attributes such as DIM.
 pub(super) fn strip_colors(frame: &mut Frame) {
@@ -87,14 +107,19 @@ impl App {
         }
     }
 
-    // A shortened destination could identify several different files.
-    // Allow cancellation while the full overwrite target cannot be shown.
-    pub(super) fn export_clipped(&self, width: u16, height: u16) -> bool {
-        let Some(Asking::Export { shown, .. }) = &self.asking else {
-            return false;
+    fn overwrite_rows(&self, width: usize) -> Option<Vec<Line<'static>>> {
+        let detail = match self.asking.as_ref()? {
+            Asking::Export { file, .. } => format!("Exists: {}", self.destination(file)),
+            Asking::Overwrite(_) => format!("Changed: {}", self.destination(&self.file)),
+            _ => return None,
         };
-        let space = usize::from(width) * usize::from(height.saturating_sub(1));
-        Line::from(format!("Exists: {shown}")).width() > space
+        Some(wrapped(&detail, width))
+    }
+
+    // Input and rendering use the very same rows. Leave one for Y/N.
+    pub(super) fn overwrite_clipped(&self, width: u16, height: u16) -> bool {
+        self.overwrite_rows(width.into())
+            .is_some_and(|lines| lines.len() >= usize::from(height))
     }
 
     /// SKPlus's arrangement without its frame and key legend: one line at the top
@@ -105,13 +130,6 @@ impl App {
         let (width, height) = (usize::from(area.width), usize::from(area.height));
         if !usable(area.width, area.height) {
             frame.render_widget(Paragraph::new("Resize to 20x3"), area);
-            return;
-        }
-        if self.export_clipped(area.width, area.height) {
-            frame.render_widget(
-                Paragraph::new("Resize to overwrite\nN or Esc to cancel"),
-                area,
-            );
             return;
         }
         if let Some(asking) = &self.asking {
@@ -125,23 +143,24 @@ impl App {
                 && self.help.is_none()
             {
                 let (action, detail) = match asking {
-                    Asking::Export { shown, .. } => ("Overwrite? Y/N", format!("Exists: {shown}")),
+                    Asking::Export { .. } | Asking::Overwrite(_) => {
+                        let mut lines = self.overwrite_rows(width).expect("an overwrite");
+                        if lines.len() >= height {
+                            frame.render_widget(
+                                Paragraph::new("Resize to overwrite\nN or Esc to cancel"),
+                                area,
+                            );
+                        } else {
+                            lines.insert(0, Line::styled("Overwrite? Y/N", self.look.title));
+                            frame.render_widget(Paragraph::new(lines), area);
+                        }
+                        return;
+                    }
                     Asking::Displaced(path) => {
                         // Keep the identifying timestamp or temporary filename
                         // intact. Account for wide characters in local paths.
                         let mut lines = vec![Line::styled("Saved both. Esc back", self.look.title)];
-                        let mut row = String::new();
-                        let mut used = 0;
-                        for glyph in Span::raw(path.as_str()).styled_graphemes(Style::new()) {
-                            let cells = Span::raw(glyph.symbol).width();
-                            if used + cells > width {
-                                lines.push(Line::from(std::mem::take(&mut row)));
-                                used = 0;
-                            }
-                            row.push_str(glyph.symbol);
-                            used += cells;
-                        }
-                        lines.push(Line::from(row));
+                        lines.extend(wrapped(path, width));
                         if lines.len() > height {
                             lines.truncate(1);
                             lines.push(Line::from("Other edit kept."));
@@ -150,7 +169,6 @@ impl App {
                         frame.render_widget(Paragraph::new(lines), area);
                         return;
                     }
-                    Asking::Overwrite(_) => ("Overwrite? Y/N", "File changed on disk".into()),
                     Asking::Abandon => ("Abandon edits? Y/N", String::new()),
                     Asking::Truncate { room, .. } => {
                         ("T truncate Esc stop", format!("Paste too long\n{room} fit"))
@@ -446,6 +464,13 @@ impl App {
             let cells = Line::from(text.as_str()).width();
             return (Line::styled(text, self.look.title), Some(cells));
         }
+        // The question itself includes the resolved destination, even
+        // from an open note or while switching outlines.
+        let listed = listed
+            || matches!(
+                self.asking,
+                Some(Asking::Overwrite(_) | Asking::Export { .. })
+            );
         let len = |s: &str| Span::raw(s).width();
         let look = self.look;
         // A list in the outline's place (the keys, the Search Options, a
@@ -772,6 +797,47 @@ mod tests {
     use super::*;
     use std::fs;
     #[test]
+    fn compact_overwrites_show_the_resolved_file_or_accept_only_cancellation() {
+        let (mut app, scratch) = app("long-overwrite-destination");
+        keys(&mut app, "f9 x");
+        let mut different = OUTLINE.to_vec();
+        different.push(0);
+        fs::write(&scratch.path, &different).unwrap();
+        keys(&mut app, "c-4");
+        let target = app.file.display_name();
+        assert!(matches!(app.asking, Some(Asking::Overwrite(_))));
+        for width in [20, 21, 40, 160] {
+            let screen = draw(&mut app, width, 8);
+            assert!(screen.rows.join("").contains(&target), "{:?}", screen.rows);
+            assert!(app.accepts(Key::parse("y"), width, 8));
+        }
+        assert!(!app.accepts(Key::parse("y"), 20, 3));
+        assert!(!app.accepts(None, 20, 3));
+        assert!(app.accepts(Key::parse("n"), 20, 3));
+        assert!(app.accepts(Key::parse("esc"), 20, 3));
+        keys(&mut app, "n esc c-k w a enter");
+        let alias = scratch.dir.join("a.OTL");
+        let actual = scratch.dir.join("資料 moved.OTL");
+        fs::rename(&alias, &actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        keys(&mut app, "c-k w a enter");
+        assert!(matches!(app.asking, Some(Asking::Export { .. })));
+        assert!(!app.accepts(Key::parse("y"), 20, 3));
+        assert!(draw(&mut app, 160, 4).rows[0].contains("資料 moved.OTL"));
+        assert_eq!(fs::read(&scratch.path).unwrap(), different);
+    }
+
+    #[test]
+    fn wrapping_leaves_room_for_a_wide_glyph_and_keeps_its_accents() {
+        let text = format!("{}資{}e\u{301}", "a".repeat(19), "b".repeat(18));
+        assert_eq!(Span::raw(&text).width(), 40);
+        let lines = wrapped(&text, 20);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].to_string(), "e\u{301}");
+        assert!(lines.iter().all(|row| row.width() <= 20));
+    }
+
+    #[test]
     fn a_wide_directory_keeps_the_argument_cursor_after_the_text() {
         let (mut app, _scratch) = app("wide-path");
         app.name = "/資料/T.OTL".into();
@@ -807,19 +873,25 @@ mod tests {
         keys(&mut app, "esc");
         fs::write(&scratch.path, Editor::new().to_otl().unwrap()).unwrap();
         keys(&mut app, "c-4");
-        assert!(draw(&mut app, 20, 3).rows[0].contains("Overwrite? Y/N"));
+        let small = draw(&mut app, 20, 3);
+        if app.overwrite_clipped(20, 3) {
+            assert!(small.rows[0].contains("Resize to overwrite"));
+        } else {
+            assert!(small.rows[0].contains("Overwrite? Y/N"));
+            assert!(small.rows[1..].join("").contains("T.OTL"));
+        }
         assert!(draw(&mut app, 14, 2).rows[0].contains("Resize"));
-        assert!(draw(&mut app, 80, 3).rows[0].contains("Overwrite it?"));
+        assert!(draw(&mut app, 180, 3).rows[0].contains("T.OTL changed on disk. Overwrite it?"));
         assert!(!usable(14, 2) && !usable(19, 3) && !usable(20, 2) && usable(20, 3));
         keys(&mut app, "n c-k w");
         let name = format!("{}tail.OTL", "a".repeat(85));
         fs::write(scratch.dir.join(&name), OUTLINE).unwrap();
         app.paste(&name);
         keys(&mut app, "enter");
-        assert!(app.export_clipped(20, 3));
+        assert!(app.overwrite_clipped(20, 3));
         assert!(draw(&mut app, 20, 3).rows[0].contains("Resize to overwrite"));
         for width in [60, 80] {
-            let screen = draw(&mut app, width, 3);
+            let screen = draw(&mut app, width, 6);
             assert!(screen.rows[0].contains("Overwrite? Y/N"));
             assert!(screen.rows.join("").contains("tail.OTL"));
         }

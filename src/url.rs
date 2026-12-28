@@ -60,6 +60,12 @@ fn start_at(line: &[u8], at: usize) -> Option<usize> {
     scheme_at(line, at).or_else(|| path_at(line, at))
 }
 
+/// Location and prefix length of the next link, including one inside
+/// quotation marks or brackets.
+fn next_start(line: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..line.len()).find_map(|at| start_at(line, at).map(|prefix| (at, prefix)))
+}
+
 /// Where the word that is at `from` ends: at a space or the line's end.
 fn word_end(line: &[u8], from: usize) -> usize {
     line[from..]
@@ -123,9 +129,7 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
     let (mut row, mut col) = (0, 0);
     while row < lines.len() {
         let line = lines[row].as_ref();
-        let Some((start, scheme)) =
-            (col..line.len()).find_map(|at| start_at(line, at).map(|scheme| (at, scheme)))
-        else {
+        let Some((start, scheme)) = next_start(line, col) else {
             (row, col) = (row + 1, 0);
             continue;
         };
@@ -222,7 +226,12 @@ pub(crate) fn full_link(lines: &[&[u8]]) -> bool {
 }
 
 fn wide_word(word: &[u8]) -> bool {
-    word.len() >= MAX_LINE_CHARS && address_bytes(word)
+    // Keep the opening punctuation on the first row so the reader
+    // can recognize the matching closer on the last row.
+    word.len() >= MAX_LINE_CHARS
+        && next_start(word, 0).is_some_and(|(at, prefix)| {
+            at + prefix <= MAX_LINE_CHARS && word_end(word, at) > at + prefix
+        })
 }
 
 pub(crate) fn wide_address(bytes: &[u8]) -> bool {
@@ -348,6 +357,11 @@ pub fn only_urls(text: &str) -> bool {
     !text.trim().is_empty() && text.split_whitespace().all(is_url)
 }
 
+/// Whether a recognized link is a local path to expand before opening it.
+pub fn is_path(url: &str) -> bool {
+    path_at(url.as_bytes(), 0).is_some()
+}
+
 /// Whether a URL is a web address, the kind that has a query string.
 pub fn is_web(url: &str) -> bool {
     let bytes = url.as_bytes();
@@ -361,10 +375,18 @@ pub fn is_web(url: &str) -> bool {
 /// The file on this computer that a URL names, as a path: a local path as it
 /// is, with `home` for its `~`, or the path of a `file://` address that names
 /// no other computer, its `%20` and the like read as the characters they
-/// stand for. `None` for a web address, and for a file on another computer.
+/// stand for. Without an absolute home folder, a ~/ path is unresolved.
 pub fn local_path(url: &str, home: &str) -> Option<String> {
     if let Some(rest) = url.strip_prefix("~/") {
-        return Some(format!("{}/{rest}", home.trim_end_matches('/')));
+        // Repeated slashes after the tilde still start in the home
+        // folder. An empty home must not turn a relative name into /name.
+        return home.starts_with('/').then(|| {
+            format!(
+                "{}/{}",
+                home.trim_end_matches('/'),
+                rest.trim_start_matches('/')
+            )
+        });
     }
     if url.starts_with('/') {
         return Some(url.to_string());
@@ -524,6 +546,10 @@ mod tests {
             local_path("~/a", "/home/me/").as_deref(),
             Some("/home/me/a")
         );
+        assert_eq!(path("~//a").as_deref(), Some("/home/me/a"));
+        assert_eq!(local_path("~/a", "/").as_deref(), Some("/a"));
+        assert_eq!(local_path("~/a", ""), None);
+        assert_eq!(local_path("~/a", "relative"), None);
         assert_eq!(path("file:///etc/hosts").as_deref(), Some("/etc/hosts"));
         assert_eq!(path("FILE://LocalHost/tmp/x").as_deref(), Some("/tmp/x"));
         assert_eq!(

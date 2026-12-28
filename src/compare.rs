@@ -95,52 +95,41 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
     let end = (old.len(), new.len());
     for &(pi, pj) in pairs.iter().chain(std::iter::once(&end)) {
         // What is between two headlines that line up.
-        let gone: Vec<usize> = (i..pi).collect();
-        let new_here: Vec<usize> = (j..pj).collect();
-        let pair = gone.len().saturating_mul(new_here.len()) <= MOST_TO_PAIR;
-        let alike = |g: usize, c: usize| pair && alike(&old[g].text, &new[c].text);
-        let (mut g, mut c) = (0, 0);
-        while g < gone.len() || c < new_here.len() {
-            let (at_old, at_new) = (gone.get(g).copied(), new_here.get(c).copied());
-            match (at_old, at_new) {
-                (Some(o), _) if moved_to[o].is_some() => {
-                    steps.push(step(Kind::MovedAway, Some(o), moved_to[o]));
-                    g += 1;
-                }
-                (_, Some(n)) if moved_from[n].is_some() => {
-                    steps.push(step(Kind::MovedHere, moved_from[n], Some(n)));
-                    c += 1;
-                }
-                (Some(o), Some(n)) if alike(o, n) => {
-                    steps.push(both(old, new, o, n));
-                    (g, c) = (g + 1, c + 1);
-                }
-                // A headline that is like a later new one waits for it.
-                (Some(o), Some(n)) => {
-                    let later = &new_here[c + 1..];
-                    if pair
-                        && later
-                            .iter()
-                            .any(|&l| moved_from[l].is_none() && alike(o, l))
-                    {
-                        steps.push(step(Kind::New, None, Some(n)));
-                        c += 1;
-                    } else {
-                        steps.push(step(Kind::Gone, Some(o), None));
-                        g += 1;
-                    }
-                }
-                (Some(o), None) => {
-                    steps.push(step(Kind::Gone, Some(o), None));
-                    g += 1;
-                }
-                (None, Some(n)) => {
-                    steps.push(step(Kind::New, None, Some(n)));
-                    c += 1;
-                }
-                (None, None) => unreachable!(),
+        let pair = (pi - i).saturating_mul(pj - j) <= MOST_TO_PAIR;
+        let arrival = |n: usize| {
+            let from = moved_from[n];
+            let kind = if from.is_some() {
+                Kind::MovedHere
+            } else {
+                Kind::New
+            };
+            step(kind, from, Some(n))
+        };
+        for o in i..pi {
+            if moved_to[o].is_some() {
+                steps.push(step(Kind::MovedAway, Some(o), moved_to[o]));
+                continue;
+            }
+            while j < pj && moved_from[j].is_some() {
+                steps.push(arrival(j));
+                j += 1;
+            }
+            // Find the next similar title once. Emitting one arrival at
+            // a time and searching again would exceed the pairing budget.
+            let paired = if pair {
+                (j..pj).find(|&n| moved_from[n].is_none() && alike(&old[o].text, &new[n].text))
+            } else {
+                None
+            };
+            if let Some(n) = paired {
+                steps.extend((j..n).map(arrival));
+                steps.push(both(old, new, o, n));
+                j = n + 1;
+            } else {
+                steps.push(step(Kind::Gone, Some(o), None));
             }
         }
+        steps.extend((j..pj).map(arrival));
         if pi < old.len() {
             steps.push(both(old, new, pi, pj));
         }
@@ -235,7 +224,32 @@ fn alike(a: &[u8], b: &[u8]) -> bool {
     if a.is_empty() || b.is_empty() || !needed(a.len().min(b.len())) {
         return false;
     }
-    needed(lengths(a.iter(), b.iter())[b.len()] as usize)
+    let (head, tail) = crate::matching_ends(a, b, PartialEq::eq);
+    let matched = head + tail;
+    if needed(matched) {
+        return true;
+    }
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    // Imported titles have no length cap. Before comparing a long pair
+    // in order, rule out pairs without enough common bytes in any order.
+    if a.len().max(b.len()) > crate::format::MAX_TEXT_CHARS {
+        let mut counts = [0usize; 256];
+        for &byte in a {
+            counts[usize::from(byte)] += 1;
+        }
+        let mut possible = matched;
+        for &byte in b {
+            let left = &mut counts[usize::from(byte)];
+            if *left > 0 {
+                *left -= 1;
+                possible += 1;
+            }
+        }
+        if !needed(possible) {
+            return false;
+        }
+    }
+    needed(matched + lengths(a.iter(), b.iter())[b.len()] as usize)
 }
 
 /// How many headlines a save added, took away and changed.
@@ -326,15 +340,9 @@ pub fn align<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
 fn line_up(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, usize)>) {
     // What both start with and what both end with lines up as it is. After a
     // save that is nearly all of the outline.
-    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (head, tail) = crate::matching_ends(a, b, PartialEq::eq);
     pairs.extend((0..head).map(|k| (a0 + k, b0 + k)));
     let (a, b, a0, b0) = (&a[head..], &b[head..], a0 + head, b0 + head);
-    let tail = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
     let (a_mid, b_mid) = (&a[..a.len() - tail], &b[..b.len() - tail]);
     middle(a_mid, b_mid, a0, b0, pairs);
     pairs.extend((0..tail).map(|k| (a0 + a_mid.len() + k, b0 + b_mid.len() + k)));
@@ -354,6 +362,11 @@ fn middle(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, us
         }
         return;
     }
+    // Items first seen in b have higher numbers than every item in a.
+    // Entirely new sections can therefore skip the quadratic table.
+    if a.iter().max() < b.iter().min() {
+        return;
+    }
     let half = a.len() / 2;
     let before = lengths(a[..half].iter(), b.iter());
     let after = lengths(a[half..].iter().rev(), b.iter().rev());
@@ -364,6 +377,8 @@ fn middle(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, us
             cut = at;
         }
     }
+    // Keep only the cut while descending into smaller subproblems.
+    drop((before, after));
     line_up(&a[..half], &b[..cut], a0, b0, pairs);
     line_up(&a[half..], &b[cut..], a0 + half, b0 + cut, pairs);
 }
@@ -373,15 +388,14 @@ fn middle(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, us
 /// items of `b`.
 fn lengths<'a, T: PartialEq + 'a>(
     a: impl Iterator<Item = &'a T>,
-    b: impl Iterator<Item = &'a T>,
+    b: impl ExactSizeIterator<Item = &'a T> + Clone,
 ) -> Vec<u32> {
-    let b: Vec<&T> = b.collect();
     let mut row = vec![0u32; b.len() + 1];
     for x in a {
         let mut diagonal = 0; // the row before, one to the left
-        for (at, y) in b.iter().enumerate() {
+        for (at, y) in b.clone().enumerate() {
             let above = row[at + 1];
-            row[at + 1] = if x == *y {
+            row[at + 1] = if x == y {
                 diagonal + 1
             } else {
                 above.max(row[at])
@@ -437,8 +451,28 @@ mod tests {
                 pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
                 "{a:?} {b:?} {pairs:?}"
             );
-            assert_eq!(pairs.len(), longest(&a, &b), "{a:?} {b:?} {pairs:?}");
+            let common = longest(&a, &b);
+            assert_eq!(pairs.len(), common, "{a:?} {b:?} {pairs:?}");
+            assert_eq!(
+                alike(&a, &b),
+                common != 0 && 20 * common >= 6 * (a.len() + b.len())
+            );
         }
+    }
+
+    #[test]
+    fn a_long_changed_section_with_only_its_ends_in_common() {
+        let mut a = vec![b'a'; 20_000];
+        let mut b = vec![b'b'; a.len()];
+        assert!(!alike(&a, &b));
+        a[0] = b'X';
+        b[0] = b'X';
+        a[19999] = b'Y';
+        b[19999] = b'Y';
+        assert_eq!(align(&a, &b), [(0, 0), (19999, 19999)]);
+        b.copy_from_slice(&a);
+        b[10_000] = b'b';
+        assert!(alike(&a, &b));
     }
 
     #[test]
@@ -464,6 +498,17 @@ mod tests {
         }
         ed.set_changed(false);
         made
+    }
+
+    #[test]
+    fn a_renamed_headline_can_follow_a_long_run_of_additions() {
+        let old = outline(&[(0, "Project 1", "")]);
+        let mut new = vec![outline(&[(0, "unrelated", "")]).remove(0); 1024];
+        new.extend(outline(&[(0, "Project 2", "")]));
+        let steps = compare(&old, &new);
+        assert_eq!(steps.len(), new.len());
+        assert!(steps[..1024].iter().all(|s| s.kind == Kind::New));
+        assert_eq!((steps[1024].old, steps[1024].new), (Some(0), Some(1024)));
     }
 
     /// The steps as `otl --diff` marks them, with the places in both versions.

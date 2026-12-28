@@ -96,7 +96,6 @@ impl Editor {
         let from = self.here();
         self.leave_for(|ed| ed.in_view(at).is_some());
         self.jump_to(self.in_view(at).unwrap_or(0));
-        self.keep_last_column_clear();
         self.jumps.left(from);
         true
     }
@@ -130,11 +129,10 @@ impl Editor {
         let mut new = Headline::empty(0, self.lines.last().is_some_and(|h| h.no_indent));
         let behind = text.len();
         new.text = text;
-        self.lines.push(new);
+        self.insert_new(self.lines.len(), [new]);
         self.changed = true;
         self.jump_to(self.lines.len() - 1);
         self.set_pos(behind);
-        self.keep_last_column_clear();
         Outcome::Done
     }
 
@@ -156,22 +154,29 @@ impl Editor {
         if self.lines.is_empty() {
             return None;
         }
-        // Each hoist's parts that have a headline, by their first.
-        let firsts = |(depth, out): (usize, &Outside)| -> Vec<usize> {
-            let parts = out.starts().zip(&out.parts).enumerate();
-            let firsts = parts
-                .filter(|(_, (_, part))| part.len > 0)
-                .map(|(k, (start, _))| self.place(depth, k, start));
-            firsts.collect()
-        };
-        let hoisted: Vec<Vec<usize>> = self.hoists.iter().enumerate().map(firsts).collect();
+        let whole = self.headlines();
+        let mut hoisted = Vec::new();
+        for (depth, out) in self.hoists.iter().enumerate() {
+            let mut roots = Vec::new();
+            for (k, (start, part)) in out.starts().zip(&out.parts).enumerate() {
+                let first = self.place(depth, k, start);
+                for i in first..first + part.len {
+                    if whole[i].level == whole[first].level {
+                        roots.push((i, k));
+                    }
+                }
+            }
+            hoisted.push(SavedHoist {
+                roots,
+                filter: out.filter,
+            });
+        }
         let note = self.note.as_ref().map(Note::line_and_col);
         Some(Stop {
             head: self.whole(self.cur),
             pos: self.pos(),
             note: note.map(|(line, col)| (line - 1, col - 1)),
             hoisted,
-            filters: self.hoists.iter().map(|out| out.filter).collect(),
         })
     }
 
@@ -226,26 +231,41 @@ impl Editor {
             up = self.parent(p);
         }
         // The hoists of then, as far as they still stand around the place.
-        for (n, firsts) in stop.hoisted.iter().enumerate() {
+        for view in &stop.hoisted {
             let Some(head) = self.in_view(stop.head) else {
                 break;
             };
-            let filter = stop.filters.get(n).copied().flatten();
+            let filter = view.filter;
             let showing = self.showing();
             let mut spans: Vec<Span> = Vec::new();
-            let mut roots: Vec<_> = firsts
+            let mut roots: Vec<_> = view
+                .roots
                 .iter()
-                .filter_map(|&first| self.in_view(first))
+                .filter_map(|&(first, part)| Some((self.in_view(first)?, part)))
                 .collect();
             roots.sort_unstable();
-            roots.dedup();
-            for start in roots {
+            let mut previous = None;
+            for (start, part) in roots {
                 // One that is under the one before it now is a part of that,
                 // and one that is hidden now is no part, but in a filter's
                 // view, which looks in closed headlines too.
                 let seen = showing[start] || filter.is_some();
                 if seen && spans.last().is_none_or(|s| s.start + s.len <= start) {
-                    spans.push(self.span(start, self.subtree_end(start) - start));
+                    let span = self.span(start, self.subtree_end(start) - start);
+                    // Siblings that were editable together still are if
+                    // they remain adjacent under the same parent and part.
+                    if let Some(last) = spans.last_mut().filter(|last| {
+                        previous == Some(part)
+                            && last.start + last.len == start
+                            && last.level == span.level
+                            && last.of == span.of
+                    }) {
+                        last.len += span.len;
+                        last.was = last.len;
+                    } else {
+                        spans.push(span);
+                    }
+                    previous = Some(part);
                 }
             }
             if !spans
@@ -267,7 +287,6 @@ impl Editor {
         let head = self.in_view(stop.head).unwrap_or(0);
         self.jump_to(head);
         self.set_pos(stop.pos.min(self.text().len()));
-        self.keep_last_column_clear();
         if let Some((line, col)) = stop.note {
             self.open_note();
             if let Some(note) = &mut self.note {

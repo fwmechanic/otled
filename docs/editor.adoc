@@ -60,6 +60,9 @@ With the cursor on the `c` in `abcde`, Arg then `f3` searches for
 
 `otled` uses SKPlus's keys to move through the outline, edit headline text,
 and make, cut, join, delete, promote, demote or move headlines.
+New headlines hold up to 254 characters. If a file already contains a
+longer headline, you can move through the entire text, select it, and
+replace or shorten it. You cannot make it longer.
 
 [cols="1,1,1",options="header"]
 |===
@@ -207,6 +210,8 @@ Neither command pastes into a headline or note. Both work in a read-only session
 * For characters outside code page 437, `otled` uses `iconv` and its own
   substitutions to find a plain equivalent, such as `"` for a curly quote
   or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
+  The status line counts conversions in the text accepted by the field.
+  A line that becomes blank during conversion is skipped.
 
 == Undo and redo
 
@@ -214,6 +219,10 @@ Neither command pastes into a headline or note. Both work in a read-only session
   descendants, joining, moving, pasting or replacing text.  Press it again
   to undo an earlier change. `as-bksp` redoes the last change you undid.
   Inside a note these keys act on the note.
+* Undo restores the edited headline's earlier marks and open or closed
+  state. Moves and edits across several branches leave later marks and
+  folds on untouched headlines in place. An unchanged note keeps its own
+  undo and redo history even when you undo a change to its headline.
 
 == Switching outlines
 
@@ -231,7 +240,9 @@ return without saving.
   Put the cursor on the opening quote for a quoted path with spaces.
 * Relative paths start in the current outline's directory. Absolute paths
   and `~/` work too. The file must exist. Include the extension as spelled
-  on disk if it differs from the default `.OTL`.
+  on disk if it differs from the default `.OTL`. When opening or exporting
+  a file, `~//` has the same meaning as `~/`. Both require an absolute
+  home directory in `HOME`.
 
 `otled` checks the destination and saves pending changes before closing
 the current outline. If opening or saving fails, or you decline to
@@ -251,7 +262,7 @@ start fresh. To open a reference with the desktop, use `f2`.
 * Ctrl+4 (`c-4`) saves changes and exits from either a headline or an
   open note. If the outline is unchanged, otled exits without writing.
   If saving fails, otled stays open.
-* Manual saves, saving on exit and switching outlines all check whether
+* Manual saves, exports, saving on exit and switching outlines check whether
   the date word under the cursor can expand. If the date needs more room,
   shorten the headline before trying again.
 * The file format can climb at most 32,768 levels between consecutive
@@ -259,7 +270,11 @@ start fresh. To open a reference with the desktop, use `f2`.
   error. Undo the edit or reduce the depth and try again.
 * If permissions change on disk, saving keeps the more restrictive
   permission bits. This also applies if the file disappears and you
-  confirm that otled should recreate it.
+  confirm that otled should recreate it. If the resulting file is
+  read-only, the session switches to *Read-only* after saving.
+* When a file changes on disk, check the resolved path before you press
+  `y` to overwrite it. If the full destination cannot be shown, enlarge
+  the terminal or press `n` or `esc` to cancel.
 * `esc` cancels a prompt or Arg, closes a note, or shows the exit key
   on the status line when you're back in the outline.
 * `c-k q` in the outline exits without saving. If you have unsaved
@@ -268,6 +283,9 @@ start fresh. To open a reference with the desktop, use `f2`.
 * `a-h` lists what saves removed, newest first. Use Arg to type a literal
   search, then `f3` or `f4` to find entries in either direction. `enter`
   brings the selected headline back with its descendants and their notes.
+  An older note comes back as a separate headline after its surviving
+  headline, even when the save also renamed it. When titles repeat,
+  otled uses the parent and the saved position to choose a match.
   If some versions are unreadable, otled reports the gap and compares the
   readable versions on either side. Intermediate changes may be missing.
 
@@ -312,7 +330,11 @@ links. It abbreviates your home directory as `~`. From `~/SKPLUS`, opening
 `./new.OTL` shows `~/SKPLUS/new.OTL`. If space is tight, the left end of
 the path gives way first.
 
-*Opening the same outline twice.* The first `otled` session can edit.
+If you lack write permission on the file, otled opens it read-only.
+If write permission is removed while you edit, saving stops and your
+edits stay open. You can still export them to another file.
+
+*Opening the same writable outline twice.* The first `otled` session can edit.
 A second opens the last saved outline with *Read-only* on the status line.
 You can browse, search, copy text, and export to another file. To edit the
 latest version, close the writer and reopen the outline. An empty file such
@@ -362,9 +384,11 @@ Each match stays within a single headline or a single line of a note.
   forward and a `-` means backward. For example, `+Found "mid"` shows a
   literal match and `-Not found /m.d/` shows a failed regex search.
   The recovery list (`a-h`) reports its own literal search term.
-  Use an owner-only regular file for the optional `OTLED_KEYLOG` debug log.
-  otled rejects symbolic links. Keep this log private. It records
-  keys, headline text and status messages, including full search terms.
+* Use a separate owner-only regular file for the optional `OTLED_KEYLOG`
+  debug log. otled rejects symbolic links, files with multiple hard links,
+  outline and lock filenames, the path of a new outline and files directly
+  inside `.kbackup`. Keep this log private. It records keys, headline text
+  and status messages, including full search terms.
   A paste event logs its size, but the resulting headline can reveal
   the pasted text. In the startup picker, the `enter` line records whether
   the chosen outline opened, including the full error when it did not.
@@ -405,7 +429,8 @@ Press *F2* in a headline or an open note. The first match wins.
 
 To specify a target directly, press Arg, type or select a URL, path, or
 WikiWord, then press `f2`. An empty Arg uses the target starting at the
-cursor or the URL under the cursor in an open note. Links and files,
+cursor or the URL under the cursor in an open note. With no target there,
+the empty Arg stops without following another link from the note. Links and files,
 including `.OTL` files, open through `xdg-open`. Use `c-o` to switch
 outlines inside otled.
 

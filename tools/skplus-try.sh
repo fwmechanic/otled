@@ -20,20 +20,22 @@ set -euo pipefail
 NAME=$1; IN=$2; shift 2
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
-OUT=$REPO/target/skplus/out
+# shellcheck source=tools/skplus-output.sh
+source "$REPO/tools/skplus-output.sh"
+skplus_output "$NAME" "$IN"
 
 "$REPO/tools/skplus-run.sh" "$NAME" "$IN" "$@" sleep:0.4 "blink:${NAME}:1280x720+0+16" f2 sleep:0.6 f2 sleep:1 || exit 1
 echo "--- the screen after the last key"
 # The window's empty rows are left out but for the first of each run of them.
-"$REPO/tools/skplus-screen.py" read "$OUT/${NAME}"_[ab].png | sed 's/ *$//' \
+"$REPO/tools/skplus-screen.py" read "$SKPLUS_OUT/${NAME}"_[ab].png | sed 's/ *$//' \
   | awk '/^║ *║$/ { if (blank++) next } !/^║ *║$/ { blank = 0 } { print }' | cat -s
-[ -e "$OUT/$NAME.OTL" ] || exit 0
+[ -e "$SKPLUS_OUT/$NAME.OTL" ] || exit 0
 OTL=$REPO/target/release/otl
-[ -x "$OTL" ] || { echo "skplus-try: no $OTL (make build); the saved file is $OUT/$NAME.OTL" >&2; exit 1; }
+[ -x "$OTL" ] || { echo "skplus-try: no $OTL (make build); the saved file is $SKPLUS_OUT/$NAME.OTL" >&2; exit 1; }
 if [ "$IN" = new ]; then
   echo "--- the file SKPlus saved"
-  "$OTL" --text "$OUT/$NAME.OTL"
+  "$OTL" --text "$SKPLUS_OUT/$NAME.OTL"
 else
   echo "--- what differs in the file SKPlus saved"
-  "$OTL" --diff "$IN" "$OUT/$NAME.OTL"
+  "$OTL" --diff "$SKPLUS_STAGE/in.OTL" "$SKPLUS_OUT/$NAME.OTL"
 fi

@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -134,38 +138,29 @@ fn escape_headline(s: &str) -> String {
     out
 }
 
-// Format attr bits as a compact string (bits 7..0):
-// Known bits -> letters (lowercase=0, UPPER=1):
-//   0x80 -> n/N (note present)
-//   0x40 -> i/I (shown without its indent)
-//   0x20 -> c/C (cursor) -- printed only if show_cursor=true
-//   0x08 -> s/S (sibling follows later at this level)
-//   0x04 -> m/M (in the marked block)
-// Bits SKPlus never uses (0x10, 0x02, 0x01): print '1' when set; nothing when clear.
+// Capital letters mark the bits that are set. Show unrecognized bits
+// as a mask so different unknown attributes remain distinguishable.
 fn fmt_attr_bits(attr: u8, show_cursor: bool) -> String {
     let mut s = String::new();
-    for i in (0..8).rev() {
-        let mask = 1u8 << i;
-        let set = (attr & mask) != 0;
-        let letter = match mask {
-            A_NOTE => 'n',
-            A_NOINDENT => 'i',
-            A_CURSOR if show_cursor => 'c',
-            A_CURSOR => continue,
-            A_SIBFOLLOWS => 's',
-            A_MARKED => 'm',
-            _ => {
-                if set {
-                    s.push('1');
-                }
-                continue;
-            }
-        };
-        s.push(if set {
+    for (bit, letter) in [
+        (A_NOTE, 'n'),
+        (A_NOINDENT, 'i'),
+        (A_CURSOR, 'c'),
+        (A_SIBFOLLOWS, 's'),
+        (A_MARKED, 'm'),
+    ] {
+        if bit == A_CURSOR && !show_cursor {
+            continue;
+        }
+        s.push(if attr & bit != 0 {
             letter.to_ascii_uppercase()
         } else {
             letter
         });
+    }
+    let unknown = attr & !A_KNOWN;
+    if unknown != 0 {
+        s.push_str(&format!("+0x{unknown:02x}"));
     }
     s
 }
@@ -412,11 +407,7 @@ fn diff_mode(old: &Path, new: &Path, mut out: impl Write) -> io::Result<()> {
     } else if old.bytes == new.bytes {
         writeln!(out, "The two files are the same.")
     } else {
-        writeln!(
-            out,
-            "No difference in the headlines or their notes: \
-         only in the cursor's place, in what is open, or in what is marked."
-        )
+        writeln!(out, "No difference in the headlines or their notes.")
     }
 }
 
@@ -518,7 +509,7 @@ fn history(versions: &[Version], find: Option<&str>) -> String {
         lines.push(if old.bytes == new.bytes {
             format!("{name}  the same file again")
         } else if sum.nothing() {
-            format!("{name}  view only")
+            format!("{name}  no content change")
         } else {
             let counts = format!(
                 "{:>4} {:>4} {:>4}",
@@ -870,8 +861,7 @@ mod tests {
 
     #[test]
     fn history_lists_the_saves_newest_first() {
-        let dir = std::env::temp_dir().join(format!("otl-history-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::support::scratch("history");
         let kept = dir.join(versions::KEPT_DIR);
         fs::create_dir_all(&kept).unwrap();
         let copy = |name: &str, file: &str, to: PathBuf| {
@@ -893,6 +883,20 @@ mod tests {
         );
         fs::write(kept.join("T.OTL.20261205_101500"), [0x1a, 0x93, 0x1a]).unwrap();
         copy("block-delete", "out.OTL", dir.join("T.OTL"));
+        // A change in trailing bytes says nothing about the view.
+        let raw = dir.join("raw.OTL");
+        let current = dir.join("T.OTL");
+        let mut bytes = fs::read(&current).unwrap();
+        bytes.push(0);
+        fs::write(&raw, bytes).unwrap();
+        let mut diff = Vec::new();
+        diff_mode(&current, &raw, &mut diff).unwrap();
+        assert_eq!(diff, b"No difference in the headlines or their notes.\n");
+        let pair = [current, raw].map(|path| Version {
+            name: "v".into(),
+            path,
+        });
+        assert!(history(&pair, None).starts_with("v  no content change\n"));
         let file = dir.join("T.OTL").to_string_lossy().into_owned();
         let versions = versions_of(std::slice::from_ref(&file)).unwrap();
         assert!(versions.current);
@@ -972,7 +976,6 @@ mod tests {
         assert_eq!(versions_of(&alias).unwrap().entries, versions[..5]);
         // A file that is not there, and has no kept versions either.
         assert!(versions_of(&[dir.join("NONE.OTL").to_string_lossy().into_owned()]).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1030,6 +1033,17 @@ mod tests {
         let canon = render_canon(&recs, false, true);
         assert!(canon.contains("noteLen="));
         assert!(canon.contains("note\nLine1\nLine2\n/note"));
+    }
+
+    #[test]
+    fn canon_preserves_which_unknown_bits_were_set() {
+        for mask in [1, 2, 3, 16, 17, 18, 19] {
+            assert_eq!(
+                fmt_attr_bits(mask | A_CURSOR, false),
+                format!("nism+0x{mask:02x}")
+            );
+        }
+        assert_eq!(fmt_attr_bits(A_CURSOR, true), "niCsm");
     }
 
     #[test]

@@ -129,6 +129,9 @@ outside test modules and 253 tests in the default suite.
   link:testdata/cases/[recorded cases]. Rust replay tests compare the screen
   and saved bytes for compatible commands. Separate tests cover added
   features, format round trips, and invariants under randomized editing.
+  The link:tests/record.rs[recorder tests] and
+  link:tests/watch.rs[watcher tests] check file handling with simulated
+  events in private directories.
   The link:tools/otled-pty.py[PTY harness] and
   link:tools/otled-run.sh[off-screen WezTerm harness] exercise the built
   binary, including how keys and paste events arrive at the editor.

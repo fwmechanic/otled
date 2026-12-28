@@ -70,8 +70,9 @@ XVFB=$(command -v Xvfb || echo "$W/xvfb/usr/bin/Xvfb")
 
 mkdir -p "$REPO/target/otled"
 RUN=$(mktemp -d "$REPO/target/otled/$NAME.XXXXXX") || die "no folder for the run"
-cp "$FILE" "$RUN/$NAME.OTL"
-[ -z "$PASTE" ] || cp "$PASTE" "$RUN/paste.txt"
+cp -- "$FILE" "$RUN/input"
+cp -- "$RUN/input" "$RUN/$NAME.OTL"
+[ -z "$PASTE" ] || cp -- "$PASTE" "$RUN/paste.txt"
 
 # Stand-ins for what otled starts, first in its PATH: the real xdg-open can open a
 # window on the desktop even from a private X server, through the session's D-Bus,
@@ -110,6 +111,8 @@ if [ -n "$SIZE" ]; then
 fi
 # otled gets at most 4 GB, as cargo's runs do (.cargo/config.toml). The window
 # stays 30 s after otled has ended, for the last picture.
+# The child shell expands its own paths and captures otled's exit status.
+# shellcheck disable=SC2016
 PATH="$RUN/bin:$PATH" OTLED_KEYLOG="$RUN/keys.log" OTLED_RUN_BIN="$BIN" OTLED_RUN_FILE="$NAME.OTL" \
   wezterm "${CONFIG[@]}" start --always-new-process --class "$CLASS" --cwd "$RUN" -- \
   bash -c 'XDG_CONFIG_HOME="$PWD/config" prlimit --as=4294967296 --core=0 "$OTLED_RUN_BIN" "$OTLED_RUN_FILE"; echo $? > exit.txt; sleep 30' \
@@ -120,7 +123,7 @@ kill -0 "$WPID" 2>/dev/null || die "WezTerm did not start (see $RUN/wezterm.log)
 "$PY" "$REPO/tools/otled-x.py" focus "$CLASS" || die "no window to send keys to"
 
 if [ -n "$PASTE" ]; then
-  "$PY" "$REPO/tools/otled-x.py" own "$PASTE" 3600 &
+  "$PY" "$REPO/tools/otled-x.py" own "$RUN/paste.txt" 3600 &
   OPID=$!
   sleep 0.5
 fi
@@ -146,6 +149,6 @@ trap - EXIT
 [ ! -s "$RUN/opened.txt" ] || { echo "opened:"; sed 's/^/  /' "$RUN/opened.txt"; }
 [ ! -s "$RUN/clipboard.txt" ] || echo "clipboard: $(wc -c <"$RUN/clipboard.txt") bytes -> $RUN/clipboard.txt"
 if [ -e "$RUN/exit.txt" ]; then echo "otled ended: exit $(cat "$RUN/exit.txt")"; else echo "otled was still running"; fi
-if cmp -s "$FILE" "$RUN/$NAME.OTL"; then echo "file: as given"; else echo "file: differs from the one given -> $RUN/$NAME.OTL"; fi
+if cmp -s "$RUN/input" "$RUN/$NAME.OTL"; then echo "file: as given"; else echo "file: differs from the one given -> $RUN/$NAME.OTL"; fi
 echo "run: $RUN"
 if [ -e "$RUN/exit.txt" ]; then exit "$(cat "$RUN/exit.txt")"; fi

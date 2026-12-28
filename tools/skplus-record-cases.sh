@@ -49,7 +49,6 @@ recorded() {
 }
 
 plan=$(mktemp "$LOG/plan.XXXXXX")
-trap 'rm -f -- "$plan"' EXIT
 tools/skplus-cases.py >"$plan"
 todo=()
 while IFS= read -r line; do

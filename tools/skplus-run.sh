@@ -20,35 +20,40 @@
 # (default ~/SKPLUS), which is only read. The X display is $SKPLUS_DISPLAY
 # (default :97); runs on different displays can go on at the same time, each
 # with a C: drive of its own. Nothing appears on the desktop.
-set -uo pipefail
+set -euo pipefail
 [ $# -ge 2 ] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 NAME=$1; IN=$2; shift 2
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
+# shellcheck source=tools/skplus-output.sh
+source "$REPO/tools/skplus-output.sh"
+skplus_output "$NAME" "$IN"
 W=$REPO/target/skplus
 SRC=${SKPLUS_DIR:-$HOME/SKPLUS}
 export DISPLAY=${SKPLUS_DISPLAY:-:97}
 unset WAYLAND_DISPLAY
 
 die() { echo "skplus-run: $*" >&2; exit 1; }
-case $NAME in ''|.|..|*/*) die "give the run a name without a path" ;; esac
 [[ $DISPLAY =~ ^:[0-9]+$ ]] || die "expected a local X display such as :97"
 [ -x "$W/venv/bin/python" ] || die "run tools/skplus-setup.sh first"
-[ "$IN" = new ] || [ -f "$IN" ] || die "no such file: $IN"
 [ -f "$SRC/SKPOTL.EXE" ] || die "no SKPOTL.EXE in $SRC (set SKPLUS_DIR)"
 XVFB=$(command -v Xvfb || echo "$W/xvfb/usr/bin/Xvfb")
 [ -x "$XVFB" ] || die "no Xvfb; run tools/skplus-setup.sh"
 [ ! -e "/tmp/.X${DISPLAY#:}-lock" ] || die "X display $DISPLAY is in use (set SKPLUS_DISPLAY)"
 
-# A fresh C: drive each time: SKPlus writes its swap files and the outline there.
-# target/skplus/c on the default display, c96 and so on on others.
-C=$W/c; [ "$DISPLAY" = :97 ] || C=$W/c${DISPLAY#:}
-exec 9>"$C.lock" || exit 1
+# Every run gets a fresh drive. Keep the per-display lock and the
+# evidence from earlier runs, even if an earlier drive is this run's input.
+exec 9>>"$W/display-${DISPLAY#:}.lock"
 flock -n 9 || die "another SKPlus run is using $DISPLAY"
-rm -rf "$C"
-mkdir -p "$C" "$W/out"
-cp "$SRC/SKPOTL.EXE" "$C/"
-[ "$IN" = new ] || cp "$IN" "$C/OUTLINE.OTL"
+C=$SKPLUS_STAGE/drive
+mkdir "$C"
+OUT=$SKPLUS_OUT/$NAME.OTL
+cp -- "$SRC/SKPOTL.EXE" "$C/"
+if [ "$IN" != new ]; then
+  IN=$SKPLUS_STAGE/in.OTL
+  cp -- "$IN" "$C/OUTLINE.OTL"
+  chmod u+w "$C/OUTLINE.OTL"
+fi
 
 # DOSBox's keys, without the ones it keeps for itself: alt-enter is its switch to
 # the full screen, and SKPlus's Insert Headline Deeper Level. A mapper file
@@ -136,7 +141,7 @@ ems=true
 umb=true
 fcbs=16,8
 [autoexec]
-mount c $C
+mount c "$C"
 c:
 SKPOTL.EXE /G
 exit
@@ -144,8 +149,8 @@ CONF
 
 XPID=; DPID=
 cleanup() {
-  [ -z "$DPID" ] || kill "$DPID" 2>/dev/null
-  [ -z "$XPID" ] || kill "$XPID" 2>/dev/null
+  [ -z "$DPID" ] || kill "$DPID" 2>/dev/null || :
+  [ -z "$XPID" ] || kill "$XPID" 2>/dev/null || :
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -160,20 +165,26 @@ sleep 4
 kill -0 "$DPID" 2>/dev/null || die "DOSBox did not start (see $C.dosbox.log)"
 
 # The first enter picks Outlook from the opening menu, the second opens outline 1.
-SKPLUS_OUT="$W/out" "$W/venv/bin/python" "$REPO/tools/skplus-keys.py" \
+"$W/venv/bin/python" "$REPO/tools/skplus-keys.py" \
   enter sleep:1.5 enter sleep:1.5 "shot:${NAME}_0" "$@" sleep:0.6 "shot:${NAME}_1" || die "sending keys failed"
 sleep 0.5
 cleanup
 trap - EXIT
 
-rm -f "$W/out/$NAME.OTL"
 if [ ! -e "$C/OUTLINE.OTL" ]; then
+  if [[ -f $OUT || -L $OUT ]]; then mv -T -- "$OUT" "$C/previous.OTL"; fi
   echo "$NAME: SKPlus wrote no file"
-elif cp "$C/OUTLINE.OTL" "$W/out/$NAME.OTL" && [ "$IN" = new ]; then
-  echo "$NAME: new file ($(stat -c %s "$W/out/$NAME.OTL") bytes) -> $W/out/$NAME.OTL"
-elif cmp -s "$IN" "$W/out/$NAME.OTL"; then
-  echo "$NAME: file identical to the input ($(stat -c %s "$IN") bytes)"
 else
-  echo "$NAME: file differs from the input -> $W/out/$NAME.OTL"
+  # A failed copy must not publish a partial file or remove an older result.
+  [[ -s $C/OUTLINE.OTL ]] || die "SKPlus left an empty file for $NAME"
+  cp -- "$C/OUTLINE.OTL" "$C/result.OTL"
+  mv -T -- "$C/result.OTL" "$OUT"
+  if [ "$IN" = new ]; then
+    echo "$NAME: new file ($(stat -c %s "$OUT") bytes) -> $OUT"
+  elif cmp -s -- "$IN" "$OUT"; then
+    echo "$NAME: file identical to the input ($(stat -c %s -- "$IN") bytes)"
+  else
+    echo "$NAME: file differs from the input -> $OUT"
+  fi
 fi
-echo "screens: $W/out/${NAME}_0.png  $W/out/${NAME}_1.png"
+echo "screens: $SKPLUS_OUT/${NAME}_0.png  $SKPLUS_OUT/${NAME}_1.png"

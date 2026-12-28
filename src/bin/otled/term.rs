@@ -15,9 +15,17 @@ use std::time::{Duration, Instant};
 /// The terminal while the program has it. Dropping it gives the terminal back as it
 /// was, also when the program panics.
 pub struct Session {
-    /// The program draws on the terminal's second screen, and what was on the first
-    /// comes back when it ends.
+    modes: Modes,
+}
+
+/// Only undo operations that succeeded. In particular, popping an unpushed
+/// keyboard setting would change the calling program's protocol.
+#[derive(Default)]
+struct Modes {
     own_screen: bool,
+    keyboard: bool,
+    paste: bool,
+    focus: bool,
 }
 
 impl Session {
@@ -27,7 +35,9 @@ impl Session {
     pub fn start(own_screen: bool) -> Result<Session, String> {
         terminal::enable_raw_mode().map_err(|e| format!("cannot take the terminal: {e}"))?;
         // From here on a failure gives the terminal back.
-        let mut session = Session { own_screen: false };
+        let mut session = Session {
+            modes: Modes::default(),
+        };
         match terminal::supports_keyboard_enhancement() {
             Ok(true) => {}
             _ => {
@@ -44,7 +54,7 @@ impl Session {
         if own_screen {
             execute!(io::stdout(), terminal::EnterAlternateScreen)
                 .map_err(|e| format!("cannot take the screen: {e}"))?;
-            session.own_screen = true;
+            session.modes.own_screen = true;
         }
         // With every key a code, a shifted key arrives as the key and Shift; the
         // alternate keys add the character the two make ("1" and Shift: "!").
@@ -53,12 +63,15 @@ impl Session {
             | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
         execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))
             .map_err(|e| format!("cannot set up the keyboard: {e}"))?;
+        session.modes.keyboard = true;
         // A paste then arrives whole and marked as one, not as typed keys.
         execute!(io::stdout(), EnableBracketedPaste)
             .map_err(|e| format!("cannot set up pasting: {e}"))?;
+        session.modes.paste = true;
         if own_screen {
             execute!(io::stdout(), EnableFocusChange)
                 .map_err(|e| format!("cannot request focus events: {e}"))?;
+            session.modes.focus = true;
         }
         Ok(session)
     }
@@ -254,20 +267,26 @@ fn copy_sequence(text: &str) -> String {
     out
 }
 
+impl Modes {
+    fn restore(&self, mut out: impl Write) {
+        if self.focus {
+            let _ = execute!(out, DisableFocusChange);
+        }
+        if self.paste {
+            let _ = execute!(out, DisableBracketedPaste);
+        }
+        if self.keyboard {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        if self.own_screen {
+            let _ = execute!(out, terminal::LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.own_screen {
-            let _ = execute!(io::stdout(), DisableFocusChange);
-        }
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-        if self.own_screen {
-            let _ = execute!(
-                io::stdout(),
-                terminal::LeaveAlternateScreen,
-                crossterm::cursor::Show
-            );
-        }
+        self.modes.restore(io::stdout());
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -333,6 +352,40 @@ fn typed(c: char, ev: &KeyEvent) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_undoes_only_the_terminal_modes_that_were_installed() {
+        let cleanup = |modes: &Modes| {
+            let mut bytes = Vec::new();
+            modes.restore(&mut bytes);
+            bytes
+        };
+        let mut modes = Modes::default();
+        assert!(cleanup(&modes).is_empty());
+        modes.own_screen = true;
+        let screen = cleanup(&modes);
+        assert_eq!(screen, b"\x1b[?1049l\x1b[?25h");
+        modes.keyboard = true;
+        let keyboard = cleanup(&modes);
+        assert_eq!(keyboard, [b"\x1b[<1u".as_slice(), &screen].concat());
+        modes.paste = true;
+        let paste = cleanup(&modes);
+        assert_eq!(paste, [b"\x1b[?2004l".as_slice(), &keyboard].concat());
+        modes.focus = true;
+        assert_eq!(
+            cleanup(&modes),
+            [b"\x1b[?1004l".as_slice(), &paste].concat()
+        );
+        // The key tester has the keyboard and paste on the main screen.
+        assert_eq!(
+            cleanup(&Modes {
+                keyboard: true,
+                paste: true,
+                ..Modes::default()
+            }),
+            b"\x1b[?2004l\x1b[<1u"
+        );
+    }
 
     fn name(code: KeyCode, mods: KeyModifiers, state: KeyEventState) -> String {
         let mut ev = KeyEvent::new(code, mods);

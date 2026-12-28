@@ -2,7 +2,6 @@
 
 use super::display::{draw_list, picker_status_line, strip_colors};
 use super::*;
-use std::collections::VecDeque;
 
 pub(super) enum StartupAction {
     Exit,
@@ -113,35 +112,16 @@ impl StartupPicker {
         view: PickerView,
         mut keylog: Option<&mut std::fs::File>,
         mut open: impl FnMut(&Path) -> Result<App, String>,
-    ) -> Result<Option<App>, String> {
+    ) -> io::Result<Option<Box<App>>> {
         let mut autosave = Autosave::default();
         loop {
             let drawn = terminal
-                .draw(|frame| self.draw(frame, view.no_color, view.look))
-                .map_err(|e| format!("the terminal failed: {e}"))?
+                .draw(|frame| self.draw(frame, view.no_color, view.look))?
                 .area;
-            let event = match early.pop_front() {
-                Some(event) => event,
-                None => loop {
-                    let wait = Duration::from_millis(if usable(drawn.width, drawn.height) {
-                        500
-                    } else {
-                        50
-                    });
-                    if event::poll(wait).map_err(|e| format!("the terminal failed: {e}"))? {
-                        break event::read().map_err(|e| format!("the terminal failed: {e}"))?;
-                    }
-                    let size = terminal
-                        .size()
-                        .map_err(|e| format!("the terminal failed: {e}"))?;
-                    if (size.width, size.height) != (drawn.width, drawn.height) {
-                        break Event::Resize(size.width, size.height);
-                    }
-                },
+            let Some(event) = next_event(terminal, early, drawn, None)? else {
+                continue;
             };
-            let size = terminal
-                .size()
-                .map_err(|e| format!("the terminal failed: {e}"))?;
+            let size = terminal.size()?;
             let usable_now = usable(drawn.width, drawn.height) && usable(size.width, size.height);
             match self.handle_event(
                 &event,
@@ -153,7 +133,7 @@ impl StartupPicker {
             ) {
                 PickerNext::Continue => {}
                 PickerNext::Exit => return Ok(None),
-                PickerNext::Open(app) => return Ok(Some(*app)),
+                PickerNext::Open(app) => return Ok(Some(app)),
             }
         }
     }
@@ -207,21 +187,6 @@ mod tests {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    struct Temp(PathBuf);
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn temp(name: &str) -> (Temp, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("otled-startup-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        (Temp(dir.clone()), dir)
-    }
-
     fn write_at(path: &Path, seconds: u64) {
         fs::write(path, OUTLINE).unwrap();
         fs::File::open(path)
@@ -259,7 +224,7 @@ mod tests {
 
     #[test]
     fn picker_preserves_focus_for_autosave_even_while_the_window_is_too_small() {
-        let (_temp, dir) = temp("focus");
+        let dir = crate::support::scratch("focus");
         let path = dir.join("only.OTL");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -296,7 +261,7 @@ mod tests {
 
     #[test]
     fn picker_focus_gain_cancels_the_timer_along_with_focus_loss() {
-        let (_temp, dir) = temp("focus-gain");
+        let dir = crate::support::scratch("focus-gain");
         let path = dir.join("only.OTL");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -339,7 +304,7 @@ mod tests {
 
     #[test]
     fn enter_logs_the_full_open_error_once_and_esc_logs_the_cancel_once() {
-        let (_temp, dir) = temp("keylog-error");
+        let dir = crate::support::scratch("keylog-error");
         let long = format!("{}.OTL", "x".repeat(120));
         fs::write(dir.join(&long), b"invalid").unwrap();
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -385,7 +350,7 @@ mod tests {
 
     #[test]
     fn enter_logs_a_successful_selection_once_and_opens_it() {
-        let (_temp, dir) = temp("keylog-open");
+        let dir = crate::support::scratch("keylog-open");
         let path = dir.join("good.OTL");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -418,7 +383,7 @@ mod tests {
 
     #[test]
     fn startup_picker_shares_list_order_keys_and_cursor_with_ctrl_o() {
-        let (_temp, dir) = temp("order");
+        let dir = crate::support::scratch("order");
         for (name, time) in [("Z.OTL", 300), ("middle.OtL", 200), ("alpha.otl", 100)] {
             write_at(&dir.join(name), time);
         }
@@ -461,7 +426,7 @@ mod tests {
 
     #[test]
     fn startup_picker_shows_even_one_outline() {
-        let (_temp, dir) = temp("single");
+        let dir = crate::support::scratch("single");
         write_at(&dir.join("only.OTL"), 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let (rows, cursor) = screen(&mut picker, 60, 4);
@@ -472,7 +437,7 @@ mod tests {
 
     #[test]
     fn startup_picker_keeps_an_open_error_and_the_list_until_the_next_key() {
-        let (_temp, dir) = temp("error");
+        let dir = crate::support::scratch("error");
         write_at(&dir.join("A.OTL"), 200);
         write_at(&dir.join("B.OTL"), 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -493,7 +458,7 @@ mod tests {
 
     #[test]
     fn selecting_applies_indent_and_parse_errors_release_the_lock() {
-        let (_temp, dir) = temp("open");
+        let dir = crate::support::scratch("open");
         let path = dir.join("T.OTL");
         write_at(&path, 100);
         let mut app = open_selected(&path, 5).unwrap();
@@ -522,7 +487,7 @@ mod tests {
 
     #[test]
     fn selecting_a_missing_outline_leaves_no_lock_sidecar() {
-        let (_temp, dir) = temp("missing");
+        let dir = crate::support::scratch("missing");
         let path = dir.join("Gone.OTL");
         write_at(&path, 100);
         let listed = crate::file::outlines_in(&dir).unwrap();

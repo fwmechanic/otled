@@ -21,7 +21,7 @@ use crate::tag::{self, Clock, Filter};
 use crate::url::{self, urls_in_note};
 use crate::wiki;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -47,8 +47,11 @@ pub enum Back {
 }
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Headline {
+    /// Unique in one editor. Copies get a new number, moves and undo keep
+    /// it. Neither file comparisons nor the saved bytes include it.
+    id: usize,
     pub text: Vec<u8>,
     pub note: Option<Vec<u8>>,
     /// 0 for the top level.
@@ -66,15 +69,78 @@ pub struct Headline {
     note_history: History<u8>,
 }
 
+impl PartialEq for Headline {
+    fn eq(&self, other: &Self) -> bool {
+        self.is(other)
+            && self.open == other.open
+            && self.open_word == other.open_word
+            && self.marked == other.marked
+    }
+}
+
 /// For the outline's undo a headline is its text, its note and its level.
 /// Opening, closing and marking it does not make it another.
 impl Kept for Headline {
+    fn same_item(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
     fn is(&self, left: &Headline) -> bool {
         self.text == left.text
             && self.note == left.note
             && self.level == left.level
             && self.no_indent == left.no_indent
             && self.term == left.term
+    }
+
+    fn restore_span(lines: &mut Vec<Self>, at: usize, there: &[Self], back: &[Self], edit: Edit) {
+        let range = at..at + there.len();
+        // Undo restores edited headlines as they were, but a note whose
+        // bytes stayed the same can have gained its own undo or redo.
+        let restore = |live: &mut Self, was: &Self, saved: &Self| {
+            // Search can open an ancestor without editing it. Block
+            // operations can deliberately move the marks themselves.
+            let changed = if edit == Edit::InPlace {
+                !was.is(saved)
+            } else {
+                was != saved
+            };
+            if changed {
+                let history =
+                    (live.note == saved.note).then(|| std::mem::take(&mut live.note_history));
+                live.clone_from(saved);
+                if let Some(history) = history {
+                    live.note_history = history;
+                }
+            }
+        };
+        if there.len() == back.len() && there.iter().zip(back).all(|(a, b)| a.same_item(b)) {
+            // Typing and Replace All need no index, even across many rows.
+            for ((live, was), saved) in lines[range].iter_mut().zip(there).zip(back) {
+                restore(live, was, saved);
+            }
+        } else if there.is_empty() || back.is_empty() {
+            lines.splice(range, back.iter().cloned());
+        } else {
+            // Block edits can leave gaps and move equal-looking headlines.
+            // Match the surviving rows by identity in either direction.
+            let mut live: HashMap<_, _> = lines
+                .drain(range)
+                .zip(there)
+                .map(|(line, was)| (line.id, (line, was)))
+                .collect();
+            lines.splice(
+                at..at,
+                back.iter().map(|saved| {
+                    if let Some((mut line, was)) = live.remove(&saved.id) {
+                        restore(&mut line, was, saved);
+                        line
+                    } else {
+                        saved.clone()
+                    }
+                }),
+            );
+        }
     }
 
     fn restore_position(&mut self, before: &Self, after: &Self) {
@@ -91,6 +157,12 @@ impl Headline {
         self.note.as_deref().unwrap_or_default()
     }
 
+    /// An imported headline may already exceed the input limit. Keep
+    /// its tail reachable without allowing the headline to grow.
+    fn limit(&self) -> usize {
+        MAX_TEXT_CHARS.max(self.text.len())
+    }
+
     fn take_note(&mut self, rows: usize, cols: usize) -> Note {
         let mut note = Note::open(self.note.as_deref(), rows, cols);
         note.set_history(std::mem::take(&mut self.note_history));
@@ -100,6 +172,7 @@ impl Headline {
     /// A new headline: no text, open.
     fn empty(level: usize, no_indent: bool) -> Headline {
         Headline {
+            id: 0,
             text: Vec::new(),
             note: None,
             level,
@@ -119,6 +192,8 @@ pub enum Notice {
     /// A command that cannot be done where the cursor is. The next key, whichever
     /// it is, takes the box away and does nothing else.
     Cannot(&'static str),
+    /// Only a refused copy jumps to the first mark when dismissed.
+    DestinationInBlock { copy: bool },
     /// Deleting this headline would also discard an attached note, hidden
     /// descendants, or both. Only Y confirms.
     DeleteHeadline { note: bool, hidden: bool },
@@ -140,6 +215,7 @@ impl Notice {
     pub fn text(self) -> &'static str {
         match self {
             Notice::Cannot(what) => what,
+            Notice::DestinationInBlock { .. } => "Destination is in block",
             Notice::DeleteHeadline {
                 note: true,
                 hidden: true,
@@ -359,6 +435,8 @@ pub enum Pasted {
     Imported,
     /// There was nothing to paste, nothing to paste it on, or a question open.
     Nothing,
+    /// The text went into an argument, search or filename field.
+    Field,
     /// It went in at the cursor: into a headline's text, or into the open note.
     /// `beyond_skplus`: the note is now longer than SKPlus's Notepad holds.
     AtCursor { beyond_skplus: bool },
@@ -603,11 +681,16 @@ struct Stop {
     /// The line and column of the note's cursor, if the note's window was
     /// open.
     note: Option<(usize, usize)>,
-    /// The headlines that were hoisted, the outermost hoist first, by their
-    /// places in the whole outline: one for each part of a hoist.
-    hoisted: Vec<Vec<usize>>,
-    /// For each of those hoists, the filter whose view it was, if any.
-    filters: Vec<Option<Filter>>,
+    /// Outermost hoist first.
+    hoisted: Vec<SavedHoist>,
+}
+
+/// A part can grow more than one top-level headline. Remember each
+/// root's position in the whole outline and the part it belonged to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedHoist {
+    roots: Vec<(usize, usize)>,
+    filter: Option<Filter>,
 }
 
 /// The places to go back to and those to go forward to again, the nearest
@@ -641,31 +724,15 @@ impl Jumps {
         if self.back.is_empty() && self.ahead.is_empty() {
             return;
         }
-        // The stretch that differs, as the undo keeps it.
-        let most = was.len().min(now.len());
-        let start = (0..most).find(|&i| !was[i].is(&now[i])).unwrap_or(most);
-        let same_from_end = |i: &usize| !was[was.len() - 1 - i].is(&now[now.len() - 1 - i]);
-        let tail = (0..most - start)
-            .find(same_from_end)
-            .unwrap_or(most - start);
-        let (gone, came) = (was.len() - start - tail, now.len() - start - tail);
-        let moved = |i: usize| -> Option<usize> {
-            if matches!(edit, Edit::Move { .. }) {
-                return Some(edit.moved(i));
-            }
-            if i < start {
-                return Some(i);
-            }
-            if i >= start + gone {
-                return Some(i - gone + came);
-            }
-            // In the stretch: the headline with the same text, the nearest if
-            // there are several (it moved, or its level changed); or the one
-            // at the same place, if as many came as went (its text changed).
-            let alike = (start..start + came).filter(|&j| now[j].text == was[i].text);
-            let nearest = alike.min_by_key(|&j| j.abs_diff(i));
-            nearest.or((gone == came).then_some(i))
-        };
+        if was
+            .iter()
+            .map(|line| line.id)
+            .eq(now.iter().map(|line| line.id))
+        {
+            return;
+        }
+        let positions: HashMap<_, _> = now.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
+        let moved = |i: usize| positions.get(&was[i].id).copied();
         for stops in [&mut self.back, &mut self.ahead] {
             stops.retain_mut(|stop| {
                 let Some(head) = moved(stop.head) else {
@@ -674,12 +741,16 @@ impl Jumps {
                 stop.head = head;
                 // A hoist whose headlines are all gone takes the hoists
                 // inside it along.
-                let left = |firsts: &Vec<usize>| -> Vec<usize> {
-                    firsts.iter().filter_map(|&h| moved(h)).collect()
-                };
-                let hoisted = stop.hoisted.iter().map(left);
-                stop.hoisted = hoisted.take_while(|firsts| !firsts.is_empty()).collect();
-                stop.filters.truncate(stop.hoisted.len());
+                for hoist in &mut stop.hoisted {
+                    hoist.roots.retain_mut(|(root, _)| {
+                        let Some(at) = moved(*root) else { return false };
+                        *root = at;
+                        true
+                    });
+                }
+                if let Some(i) = stop.hoisted.iter().position(|view| view.roots.is_empty()) {
+                    stop.hoisted.truncate(i);
+                }
                 true
             });
         }
@@ -752,6 +823,10 @@ struct Outside {
     gaps: Vec<Vec<Headline>>,
     /// The parts in sight, in the outline's order.
     parts: Vec<Part>,
+    /// Prior first headlines of parts, by identity. When undo restores
+    /// one at a shared boundary, it belongs to that part, even if the
+    /// part is now empty or has had several different first headlines.
+    former: HashMap<usize, usize>,
     /// The headline that was on the window's first row when a key made the
     /// hoist, counted from the first of all that this holds, which is where
     /// the window is again when `a-]` leaves the hoist; the first part's
@@ -917,14 +992,12 @@ enum Refused {
 /// and where the cursor and the window were: what tells which part the
 /// command changed, and what is put back if it must not stand.
 struct Before {
-    anchor: usize,
     lines: Vec<Headline>,
     cur: usize,
     top: usize,
     col: usize,
     left: usize,
     previous: Option<usize>,
-    after_box: Option<usize>,
     search: Search,
     note: Option<Note>,
     note_visit: usize,
@@ -934,6 +1007,7 @@ struct Before {
 pub struct Editor {
     keymap: Arc<Keymap>,
     read_only: bool,
+    next_id: usize,
     /// The headlines in the file's order. An outline can have none.
     lines: Vec<Headline>,
     /// The headline the cursor is on. It is always one that shows.
@@ -977,8 +1051,6 @@ pub struct Editor {
     /// Contents at the last save. Typing can revise a history entry in place,
     /// so an undo stack length alone cannot identify the saved outline.
     saved: Option<Vec<Headline>>,
-    /// A move can exchange otherwise identical siblings with different marks.
-    saved_move: usize,
     /// F7 and F8 make marks count toward a save. Toggling a subtree
     /// with Ctrl+K L alone does not, as in SKPlus.
     marks_changed: bool,
@@ -1006,9 +1078,6 @@ pub struct Editor {
     /// corner).
     note_rows: usize,
     note_cols: usize,
-    /// Where the cursor goes once SKPlus's box is taken away (a refused *Block
-    /// Copy*).
-    after_box: Option<usize>,
     /// The marked block shows (*Block Mark Hide/Display* turns it off and on).
     /// After a load it does not: the headlines that are marked in the file are
     /// marked, but not drawn so until a command shows the block.
@@ -1053,6 +1122,7 @@ fn decode(buf: &[u8]) -> io::Result<(Vec<Headline>, Option<usize>)> {
     let mut lines = Vec::with_capacity(parsed.recs.len());
     for (r, level) in parsed.recs.iter().zip(depths(&parsed.recs)) {
         lines.push(Headline {
+            id: 0,
             text: r.chars.clone(),
             note: r.off_note.map(|at| buf[at..at + r.note_len].to_vec()),
             level,
@@ -1094,6 +1164,12 @@ impl Editor {
         Ok(editor)
     }
 
+    /// A save that preserved tighter permissions released the writer's
+    /// lock. Keep this view, but allow no more edits to this file.
+    pub fn make_read_only(&mut self) {
+        self.read_only = true;
+    }
+
     /// Leaving the outline also leaves the date word at the cursor.
     /// Wait until a destination has been selected and parsed.
     pub fn prepare_switch(&mut self) {
@@ -1126,8 +1202,12 @@ impl Editor {
         Editor::with(vec![Headline::empty(0, false)])
     }
 
-    fn with(lines: Vec<Headline>) -> Editor {
+    fn with(mut lines: Vec<Headline>) -> Editor {
+        for (id, line) in lines.iter_mut().enumerate() {
+            line.id = id;
+        }
         let mut ed = Editor {
+            next_id: lines.len(),
             keymap: Keymap::defaults(),
             read_only: false,
             history: History::default(),
@@ -1138,7 +1218,6 @@ impl Editor {
             refused: None,
             jumps: Jumps::default(),
             saved: Some(lines.clone()),
-            saved_move: 0,
             marks_changed: false,
             lines,
             cur: 0,
@@ -1159,7 +1238,6 @@ impl Editor {
             note_visit: 0,
             note_rows: SKPLUS_NOTE_ROWS,
             note_cols: SKPLUS_NOTE_COLS,
-            after_box: None,
             block_shown: false,
             search: Search::default(),
             prompt: None,
@@ -1174,6 +1252,17 @@ impl Editor {
             ed.col = ed.text_col(0);
         }
         ed
+    }
+
+    /// Only new headlines come through here. Reordering and restoring
+    /// existing headlines leaves their identity intact.
+    fn insert_new(&mut self, at: usize, added: impl IntoIterator<Item = Headline>) {
+        let numbered = added.into_iter().map(|mut line| {
+            line.id = self.next_id;
+            self.next_id += 1;
+            line
+        });
+        self.lines.splice(at..at, numbered);
     }
 
     /// The outline as an .OTL file, as SKPlus would save it: the cursor's bit on the
@@ -1215,6 +1304,11 @@ impl Editor {
 
     /// `c-k w`: ask for the name of the new file.
     fn write_asks(&mut self) -> Outcome {
+        // A failed expansion belongs to this key. Do not carry an export
+        // prompt past the warning and then write the unexpanded word.
+        if self.unfit {
+            return Outcome::Done;
+        }
         if self.lines.is_empty() {
             return Outcome::NothingToWrite;
         }
@@ -1363,7 +1457,6 @@ impl Editor {
             self.keep(Edit::Splice);
         }
         self.changed = changed;
-        self.saved_move = self.history.last_move();
         self.marks_changed = false;
         self.saved = (!changed).then(|| {
             let mut saved = self.headlines().into_owned();
@@ -1381,7 +1474,10 @@ impl Editor {
             return true;
         };
         let now = self.headlines();
-        let compare_marks = self.marks_changed || self.history.last_move() != self.saved_move;
+        // Transfers and moves can exchange equal headlines with different
+        // marks. A temporary mark alone still leaves the file clean.
+        let compare_marks =
+            self.marks_changed || now.iter().zip(saved).any(|(a, b)| !a.same_item(b));
         now.len() != saved.len()
             || now
                 .iter()
@@ -1534,36 +1630,73 @@ impl Editor {
         if self.top >= at && !self.lines.is_empty() {
             self.top += lines.len();
         }
-        self.lines.splice(at..at, lines);
+        self.insert_new(at, lines);
         self.prefix = None;
         self.changed = true;
         self.jump_to(at);
-        self.keep_last_column_clear();
         Some(back)
     }
 
     /// Where a headline that is brought back goes: the place in the list of
     /// headlines, its level there, and what the place is.
     fn place_of(&self, lost: &Lost) -> (usize, usize, Back) {
-        // The headlines that may be the one it was under: each with where
-        // those under it are, and their level. At the top level, the outline.
-        let homes: Vec<(usize, usize, usize)> = match &lost.under {
-            None => vec![(0, self.lines.len(), 0)],
-            Some(text) => (0..self.lines.len())
-                .filter(|&p| !text.is_empty() && self.lines[p].text == *text)
-                .map(|p| (p + 1, self.subtree_end(p), self.lines[p].level + 1))
-                .collect(),
+        let after = |i: usize| {
+            let h = &self.lines[i];
+            (self.subtree_end(i), h.level, Back::After(h.text.clone()))
         };
-        for &(from, to, level) in &homes {
-            for text in lost.after.iter().filter(|text| !text.is_empty()) {
-                let is = |i: &usize| self.lines[*i].level == level && self.lines[*i].text == *text;
-                if let Some(before) = (from..to).find(is) {
-                    return (self.subtree_end(before), level, Back::After(text.clone()));
+        // Only a sibling under the chosen parent can anchor a deletion.
+        // A missing parent must not turn its children into top-level rows.
+        let home = lost
+            .after
+            .parent
+            .zip(lost.under.as_deref())
+            .and_then(|(at, name)| {
+                self.lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| h.text == name)
+                    .min_by_key(|(i, _)| i.abs_diff(at))
+                    .map(|(i, _)| i)
+            });
+        let mut survivor = None;
+        let mut parent_distance = Vec::new();
+        let mut siblings: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, (parent, _)) in crate::lost::relatives(&self.lines).enumerate() {
+            let title = &self.lines[i].text;
+            if let Some(saved) = &lost.after.survivor {
+                // A shortened note has its own surviving title. Rank only
+                // parents that contain an actual candidate. Compare each
+                // potential parent's text once, even for many children.
+                parent_distance.push(match &saved.under {
+                    Some((at, name)) if title.as_slice() == name.as_ref() => i.abs_diff(*at),
+                    _ => usize::MAX,
+                });
+                if title == &saved.title {
+                    let distance = match parent {
+                        Some(p) => parent_distance[p],
+                        None if saved.under.is_none() => 0,
+                        None => usize::MAX,
+                    };
+                    let rank = (distance, i.abs_diff(saved.at), i);
+                    survivor = Some(survivor.map_or(rank, |best| rank.min(best)));
+                }
+            }
+            if parent == home && (home.is_some() || lost.under.is_none()) {
+                siblings.entry(title).or_default().push(i);
+            }
+        }
+        if let Some((_, _, i)) = survivor {
+            return after(i);
+        }
+        for (at, text) in lost.after.indexed() {
+            if let Some(indices) = siblings.get(text) {
+                if let Some(&i) = indices.iter().min_by_key(|i| i.abs_diff(at)) {
+                    return after(i);
                 }
             }
         }
-        match (&lost.under, homes.first()) {
-            (Some(text), Some(&(from, _, level))) => (from, level, Back::Under(text.clone())),
+        match (&lost.under, home) {
+            (Some(text), Some(i)) => (i + 1, self.lines[i].level + 1, Back::Under(text.to_vec())),
             (None, _) if lost.after.is_empty() => (0, 0, Back::AtStart),
             _ if self.lines.is_empty() => (0, 0, Back::AfterCursor),
             _ => {
@@ -1584,7 +1717,9 @@ impl Editor {
     }
 
     fn has_children(&self, i: usize) -> bool {
-        self.subtree_end(i) > i + 1
+        self.lines
+            .get(i + 1)
+            .is_some_and(|next| next.level > self.lines[i].level)
     }
 
     fn parent(&self, i: usize) -> Option<usize> {
@@ -1604,9 +1739,11 @@ impl Editor {
 
     /// The headline that shows before `i`, if any.
     fn prev_showing(&self, i: usize) -> Option<usize> {
-        let mut shown = i.checked_sub(1)?;
-        // Of the headline before and those it is under, the outermost closed one
-        // hides the rest. (Those that `i` is under too are open, as `i` shows.)
+        Some(self.visible_at(i.checked_sub(1)?))
+    }
+
+    /// A row, or the outermost closed ancestor hiding it.
+    fn visible_at(&self, mut shown: usize) -> usize {
         let mut up = self.parent(shown);
         while let Some(p) = up {
             if !self.lines[p].open {
@@ -1614,7 +1751,7 @@ impl Editor {
             }
             up = self.parent(p);
         }
-        Some(shown)
+        shown
     }
 
     fn last_showing(&self) -> usize {
@@ -1934,12 +2071,7 @@ impl Editor {
             } else {
                 Edit::Splice
             };
-            let anchor = if input == Input::Run(Command::BlockDelete) {
-                self.lines.iter().position(|h| h.marked).unwrap_or(self.cur)
-            } else {
-                self.cur
-            };
-            self.edit_step(edit, anchor, |ed| ed.do_key(key, input, form))
+            self.edit_step(edit, |ed| ed.do_key(key, input, form))
         };
         if let Some(word) = here.filter(|_| policy == DatePolicy::OnLeaving) {
             if self.word_here() != Some(word) {
@@ -2046,7 +2178,7 @@ impl Editor {
             return;
         };
         let (start, end) = (word.at, Self::word_end(self.text(), word.at));
-        if self.text().len() - (end - start) + date.len() > MAX_TEXT_CHARS {
+        if self.text().len() - (end - start) + date.len() > self.lines[self.cur].limit() {
             self.unfit = true;
             return;
         }
@@ -2064,7 +2196,6 @@ impl Editor {
                 _ if pos >= end => pos - end + start + is,
                 _ => pos.min(start + is),
             });
-            ed.keep_last_column_clear();
         });
     }
 
@@ -2149,16 +2280,15 @@ impl Editor {
             }
             self.set_pos(pos);
         }
-        self.keep_last_column_clear();
         Outcome::Done
     }
 
     /// One step: what `act` does to the headlines is one change (`step`).
     fn one_step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
-        self.edit_step(Edit::Splice, self.cur, act)
+        self.edit_step(Edit::Splice, act)
     }
 
-    fn edit_step<T>(&mut self, edit: Edit, anchor: usize, act: impl FnOnce(&mut Editor) -> T) -> T {
+    fn edit_step<T>(&mut self, edit: Edit, act: impl FnOnce(&mut Editor) -> T) -> T {
         let in_note = self.note.is_some() && self.notice.is_none() && self.prompt.is_none();
         let visit = self.note_visit;
         if !in_note {
@@ -2166,11 +2296,14 @@ impl Editor {
         }
         self.history.key();
         self.refused = None;
-        let structure = (edit == Edit::Splice).then(|| (self.made, self.before(anchor)));
+        let structure = (edit == Edit::Splice).then(|| (self.made, self.before()));
         let done = act(self);
         if let Some((made, before)) = structure {
             self.follow_parts(made, before);
         }
+        // All changes to the cursor or the current title pass here,
+        // including note switches, selection edits and modal answers.
+        self.keep_last_column_clear();
         if !(in_note && self.note.is_some() && self.note_visit == visit) {
             let closing = in_note && self.note.is_none();
             let continuation = self.search.resume;
@@ -2185,17 +2318,15 @@ impl Editor {
 
     /// What is in sight before a command, if the innermost hoist has several
     /// parts (`follow_parts`).
-    fn before(&self, anchor: usize) -> Option<Before> {
+    fn before(&self) -> Option<Before> {
         let several = self.hoists.last().is_some_and(|out| out.parts.len() > 1);
         several.then(|| Before {
-            anchor,
             lines: self.lines.clone(),
             cur: self.cur,
             top: self.top,
             col: self.col,
             left: self.left,
             previous: self.previous,
-            after_box: self.after_box,
             search: self.search.clone(),
             note: self.note.clone(),
             note_visit: self.note_visit,
@@ -2215,7 +2346,13 @@ impl Editor {
         let from = std::mem::replace(&mut self.kept_cursor, cursor);
         let now = self.headlines();
         let moving = matches!(edit, Edit::Move { .. });
-        if !moving && *now == *self.kept {
+        if !moving
+            && now.len() == self.kept.len()
+            && now
+                .iter()
+                .zip(&self.kept)
+                .all(|(a, b)| a.same_item(b) && a == b)
+        {
             return;
         }
         let mut now = now.into_owned();
@@ -2226,7 +2363,10 @@ impl Editor {
         }
         let was = std::mem::replace(&mut self.kept, now);
         let same = was.len() == self.kept.len()
-            && was.iter().zip(&self.kept).all(|(was, now)| was.is(now));
+            && was
+                .iter()
+                .zip(&self.kept)
+                .all(|(was, now)| was.same_item(now) && was.is(now));
         if moving || !same {
             self.search.resume = None;
             self.jumps.follow(edit, &was, &self.kept);
@@ -2404,9 +2544,7 @@ impl Editor {
             self.show_cursor();
             // Nothing that waited has changed, so the headline is there; the
             // window starts on one that shows.
-            let showing = self.showing();
-            let top = top.min(self.cur).min(self.lines.len() - 1);
-            self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
+            self.top = self.visible_at(top.min(self.cur));
         }
         self.keep_last_row_clear();
     }
@@ -2539,6 +2677,7 @@ impl Editor {
         self.hoists.push(Outside {
             gaps,
             parts,
+            former: HashMap::new(),
             top,
             filter,
         });
@@ -2556,13 +2695,11 @@ impl Editor {
         self.cur = inside(self.cur).unwrap_or(0);
         self.top = inside(self.top).unwrap_or(0);
         self.previous = self.previous.and_then(inside);
-        self.after_box = self.after_box.and_then(inside);
         if self.lines.is_empty() {
             self.col = 0;
             return;
         }
-        self.col = self.text_col(self.cur) + in_text;
-        self.keep_last_column_clear();
+        self.set_pos(in_text);
     }
 
     /// The headlines that waited outside the innermost hoist are back around
@@ -2580,11 +2717,19 @@ impl Editor {
         self.cur = at(self.cur);
         self.top = at(self.top);
         self.previous = self.previous.map(at);
-        self.after_box = self.after_box.map(at);
-        let Outside { gaps, parts, .. } = out;
+        let Outside {
+            gaps,
+            parts,
+            filter,
+            ..
+        } = out;
         self.lines = put_around(&parts, gaps, std::mem::take(&mut self.lines));
-        self.col = self.text_col(self.cur) + in_text;
-        self.keep_last_column_clear();
+        // A filter may have started inside a closed branch. A link can
+        // leave it without opening that branch again.
+        if filter.is_some() {
+            self.top = self.visible_at(self.top);
+        }
+        self.set_pos(in_text);
     }
 
     /// After a command that can change the structure, adjust the lengths
@@ -2596,9 +2741,7 @@ impl Editor {
     /// the command is taken back, and `key` says why (`Refused`).
     ///
     /// The headlines that changed are told by comparing, as the undo tells
-    /// them. Where a headline is like its neighbor that can be read in more
-    /// than one way: it is read as near the cursor as it can be, since that
-    /// is where a command works. Headlines that came with nothing going, at
+    /// them. Identity distinguishes equal neighbors. New headlines at
     /// the edge of two parts, are the part's that the cursor was in; those
     /// that came behind all that is in sight are the last part's.
     fn follow_parts(&mut self, made: usize, before: Option<Before>) {
@@ -2627,8 +2770,14 @@ impl Editor {
             return;
         }
         // The part, and each part that it lies in.
-        for out in self.hoists.iter_mut().rev() {
-            let part = &mut out.parts[k];
+        for depth in (0..self.hoists.len()).rev() {
+            let out = &self.hoists[depth];
+            if by < 0 {
+                let start = out.starts().nth(k).expect("the affected part");
+                let id = self.kept[self.place(depth, k, start)].id;
+                self.hoists[depth].former.insert(id, k);
+            }
+            let part = &mut self.hoists[depth].parts[k];
             part.len = part.len.saturating_add_signed(by);
             k = part.of;
         }
@@ -2642,20 +2791,9 @@ impl Editor {
         before: &Before,
     ) -> Result<Option<(usize, isize)>, Refused> {
         let (was, now) = (&before.lines, &self.lines);
-        let mut first = was.iter().zip(now).take_while(|(a, b)| a.is(b)).count();
-        let same_end = was[first..]
-            .iter()
-            .rev()
-            .zip(now[first..].iter().rev())
-            .take_while(|(a, b)| a.is(b))
-            .count();
-        let (mut gone, mut came) = (was.len() - same_end, now.len() - same_end);
+        let (first, gone, came) = Edit::Splice.bounds(was, now, Headline::is);
         if first == gone && first == came {
             return Ok(None);
-        }
-        // Use the first marked row for block deletion and the cursor otherwise.
-        while first > before.anchor && was[gone - 1].is(&now[came - 1]) {
-            (first, gone, came) = (first - 1, gone - 1, came - 1);
         }
         let parts = out.starts().zip(&out.parts);
         let parts: Vec<(usize, usize)> = parts
@@ -2702,7 +2840,6 @@ impl Editor {
         self.col = before.col;
         self.left = before.left;
         self.previous = before.previous;
-        self.after_box = before.after_box;
         self.search = before.search;
         self.note = before.note;
         self.note_visit = before.note_visit;
@@ -2724,22 +2861,24 @@ impl Editor {
     /// are in the part if they are under its first headline. On its level
     /// they are beside it: in the part only with `beside`, which is for a
     /// change put back, since a headline can be made there while hoisted.
-    /// In a hoist of several parts, headlines that came where a part was
-    /// that has none left are that part's, and with `beside` those that came
-    /// right before a part's first, on its level.
+    /// Undo and redo can also restore an empty part or a former first
+    /// headline. Recovery outside a live part leaves the hoist.
     fn on_whole<T>(&mut self, beside: bool, act: impl FnOnce(&mut Editor) -> (T, Edit)) -> T {
         if self.hoists.is_empty() {
             return act(self).0;
         }
         // Where each hoist's parts are in the whole outline.
         let mut hoists = Vec::new();
-        for (depth, out) in self.hoists.iter().enumerate() {
+        for depth in 0..self.hoists.len() {
+            let out = &self.hoists[depth];
             let parts = out.starts().zip(&out.parts).enumerate();
             let parts = parts.map(|(k, (start, part))| {
                 let start = self.place(depth, k, start);
                 (start, start + part.len, part.clone())
             });
-            hoists.push((parts.collect::<Vec<_>>(), out.top, out.filter));
+            let parts = parts.collect::<Vec<_>>();
+            let out = &mut self.hoists[depth];
+            hoists.push((parts, out.top, out.filter, std::mem::take(&mut out.former)));
         }
         while !self.hoists.is_empty() {
             self.leave();
@@ -2749,28 +2888,14 @@ impl Editor {
 
         // What changed: from the first headline that differs to the last.
         let now = &self.lines;
-        let (prefix, suffix) = edit.limits(was.len());
-        let first = was
-            .iter()
-            .zip(now)
-            .take(prefix)
-            .take_while(|(a, b)| a.is(b))
-            .count();
-        let same_end = was[first..]
-            .iter()
-            .rev()
-            .zip(now[first..].iter().rev())
-            .take_while(|(a, b)| a.is(b))
-            .count()
-            .min(suffix);
-        let (gone, came) = (was.len() - same_end, now.len() - same_end);
+        let (first, gone, came) = edit.bounds(&was, now, Headline::is);
         let nothing = first == gone && first == came;
         // The whole outline is `self.lines` until the first hoist is entered
         // again; the cursor's place in it then.
         let whole = self.lines.clone();
         let cursor = self.cur;
         let level = |i: usize| whole[i].level;
-        for (parts, top, filter) in hoists {
+        for (parts, top, filter, mut former) in hoists {
             let (several, count) = (parts.len() > 1, parts.len());
             // A replacement may touch several disjoint parts. Keep this
             // hoist only if every changed headline belongs to it. A later
@@ -2791,7 +2916,17 @@ impl Editor {
             let fixed = nothing || edit == Edit::InPlace;
             let mut held = fixed;
             let mut spans = Vec::with_capacity(count);
-            for (start, end, part) in parts {
+            let restoring = if first == gone && came > first {
+                former
+                    .remove(&whole[first].id)
+                    .filter(|&k| parts[k].0 == first)
+            } else {
+                None
+            };
+            for (k, (start, end, part)) in parts.into_iter().enumerate() {
+                if !fixed && first < gone && start == first && start < end {
+                    former.insert(was[first].id, k);
+                }
                 // The part with what came in it, and the part behind what
                 // came and went.
                 let grown = || (start, end + came - gone);
@@ -2810,6 +2945,9 @@ impl Editor {
                     } else {
                         None
                     }
+                } else if end == first && restoring.is_some_and(|owner| k < owner) {
+                    // The insertion belongs to a later part at this boundary.
+                    Some((start, end))
                 } else if first < start || first == start && held {
                     // Headlines came, and none went: before this part.
                     Some(after())
@@ -2823,7 +2961,10 @@ impl Editor {
                     let under = whole[first..came].iter().all(|h| h.level > level(start));
                     held = beside || under;
                     Some(if held { grown() } else { (start, end) })
-                } else if several && (start == end || beside && level(first) == level(came)) {
+                } else if beside
+                    && (restoring == Some(k)
+                        || several && (start == end || level(first) == level(came)))
+                {
                     // Where a part was that has no headline left, or right
                     // before a part's first, as its new first.
                     held = true;
@@ -2873,13 +3014,12 @@ impl Editor {
             if let Some(out) = self.hoists.last_mut() {
                 out.top = top;
                 out.filter = filter;
+                out.former = former;
             }
         }
         if !self.hoists.is_empty() {
             // The window starts on a headline that shows, and has the cursor.
-            let showing = self.showing();
-            let top = self.top.min(self.cur);
-            self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
+            self.top = self.visible_at(self.top.min(self.cur));
             self.keep_last_row_clear();
         }
         done
@@ -2891,22 +3031,13 @@ impl Editor {
     /// hides it is opened. The dot is on unless the outline is now what the
     /// file holds.
     fn after_put(&mut self, put: Put) -> Outcome {
-        let Put {
-            edit,
-            at,
-            gone,
-            came,
-            cursor,
-        } = put;
+        let Put { edit, at, cursor } = put;
         self.changed = self.differs_from_save();
-        // A headline that gave way is no place to go back to, unless as many
-        // came as went: then they are the same headlines, changed.
-        let moved = |i: usize| match i {
-            i if matches!(edit, Edit::Move { .. }) => Some(edit.moved(i)),
-            i if i < at => Some(i),
-            i if i >= at + gone => Some(i - gone + came),
-            i if gone == came => Some(i),
-            _ => None,
+        // A block can move or remove several disjoint ranges at once.
+        // Keep the previous position and top row on surviving headlines.
+        let moved = |i: usize| {
+            let was = self.kept.get(i)?;
+            self.lines.iter().position(|h| h.same_item(was))
         };
         self.previous = self.previous.and_then(moved);
         if self.lines.is_empty() {
@@ -2921,12 +3052,10 @@ impl Editor {
                 up = self.parent(p);
             }
             self.cur = cur;
-            self.set_pos(cursor.1.min(MAX_TEXT_CHARS));
+            self.set_pos(cursor.1);
             // The window starts on a headline that shows, and has the cursor.
-            let showing = self.showing();
-            self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
+            self.top = self.visible_at(top);
             self.keep_last_row_clear();
-            self.keep_last_column_clear();
         }
         self.jumps.follow(edit, &self.kept, &self.lines);
         self.kept.clone_from(&self.lines);
@@ -2958,11 +3087,7 @@ impl Editor {
 
     fn take_key(&mut self, key: Key, input: Input, form: Form) -> Outcome {
         if let Some(notice) = self.notice.take() {
-            let outcome = self.answer(notice, key);
-            if let Some(to) = self.after_box.take() {
-                self.land_in_block(to);
-            }
-            return outcome;
+            return self.answer(notice, key);
         }
         if self.prompt.is_some() {
             return self.prompt_key(key);
@@ -3161,7 +3286,6 @@ impl Editor {
             Command::SearchOptions => self.prompt = Some(Prompt::Options { row: 0 }),
             _ => unreachable!("not an outline edit: {command:?}"),
         }
-        self.keep_last_column_clear();
         Outcome::Done
     }
 
@@ -3193,16 +3317,16 @@ impl Editor {
             } if enter => {
                 self.search.replace_text = std::mem::take(&mut text.text);
                 self.search.with = std::mem::take(&mut with.text);
-                let outcome = self.replace();
-                self.keep_last_column_clear();
-                return outcome;
+                return self.replace();
             }
             Prompt::Write { name, .. } if enter => {
                 // Without a name there is no file to write.
-                if name.text.is_empty() {
-                    return Outcome::Done;
-                }
-                return Outcome::Write(name.text.iter().map(|&b| screen_char(b)).collect());
+                let name: String = name.text.iter().map(|&b| screen_char(b)).collect();
+                return if name.trim().is_empty() {
+                    Outcome::Done
+                } else {
+                    Outcome::Write(name)
+                };
             }
             Prompt::Replace {
                 text: field,
@@ -3477,13 +3601,14 @@ impl Editor {
             ..at
         };
         let Some(line) = at.note else {
-            let text = &mut self.lines[at.head].text;
-            if text.len() - found + with.len() > MAX_TEXT_CHARS {
+            let h = &mut self.lines[at.head];
+            if h.text.len() - found + with.len() > h.limit() {
                 if all {
                     self.land(at);
                 }
                 return Err(Outcome::ReplaceFull);
             }
+            let text = &mut h.text;
             let before = text.clone();
             text.splice(at.at..at.at + found, with.iter().copied());
             while text.last() == Some(&b' ') {
@@ -3605,11 +3730,11 @@ impl Editor {
     /// it, on that headline's level, or one deeper if headlines show under it.
     /// Not into the block itself, which is where the cursor is on one of its
     /// headlines with another one following: SKPlus says so and does nothing.
-    fn block_destination(&mut self, block: &[usize]) -> Option<(usize, usize)> {
+    fn block_destination(&mut self, block: &[usize], copy: bool) -> Option<(usize, usize)> {
         let cur = self.cur;
         let at = self.next_showing(cur).unwrap_or(self.lines.len());
         if block.contains(&cur) && block.contains(&at) {
-            self.notice = Some(Notice::Cannot("Destination is in block"));
+            self.notice = Some(Notice::DestinationInBlock { copy });
             return None;
         }
         let h = &self.lines[cur];
@@ -3622,19 +3747,16 @@ impl Editor {
     /// are on `level`. With `notes` each takes its note along.
     fn block_for(&self, block: &[usize], level: usize, notes: bool) -> Vec<Headline> {
         let mut out = Vec::with_capacity(block.len());
-        // The headlines the one at hand is under, each with its level and, if
-        // it is of the block, the level it goes to.
-        let mut above: Vec<(usize, Option<usize>)> = Vec::new();
+        // For each ancestor, the destination level of its next
+        // selected descendant. An unselected ancestor adds no level.
+        let mut below = Vec::new();
+        let mut selected = block.iter().copied().peekable();
         for (i, h) in self.lines.iter().enumerate() {
-            while above.last().is_some_and(|&(up, _)| up >= h.level) {
-                above.pop();
-            }
-            let to = block.binary_search(&i).is_ok().then(|| {
-                let up = above.iter().rev().find_map(|&(_, to)| to);
-                up.map_or(level, |up| up + 1)
-            });
-            above.push((h.level, to));
-            if let Some(to) = to {
+            below.truncate(h.level);
+            let to = below.last().copied().unwrap_or(level);
+            let included = selected.next_if_eq(&i).is_some();
+            below.push(to + usize::from(included));
+            if included {
                 let mut copy = h.clone();
                 copy.level = to;
                 copy.marked = true;
@@ -3654,17 +3776,16 @@ impl Editor {
     fn take_out(&mut self, gone: &[bool]) -> Vec<Option<usize>> {
         let mut to = Vec::with_capacity(gone.len());
         let mut kept = Vec::new();
-        let mut above: Vec<(usize, bool)> = Vec::new();
+        let mut removed = Vec::new();
         for (i, mut h) in std::mem::take(&mut self.lines).into_iter().enumerate() {
-            while above.last().is_some_and(|&(up, _)| up >= h.level) {
-                above.pop();
-            }
-            above.push((h.level, gone[i]));
+            removed.truncate(h.level);
+            let up = removed.last().copied().unwrap_or(0);
+            removed.push(up + usize::from(gone[i]));
             if gone[i] {
                 to.push(None);
                 continue;
             }
-            h.level -= above.iter().filter(|&&(_, gone)| gone).count();
+            h.level -= up;
             to.push(Some(kept.len()));
             kept.push(h);
         }
@@ -3686,8 +3807,7 @@ impl Editor {
             return;
         }
         let block = self.block();
-        let Some((at, level)) = self.block_destination(&block) else {
-            self.after_box = self.lines.iter().position(|h| h.marked);
+        let Some((at, level)) = self.block_destination(&block, true) else {
             return;
         };
         let copies = self.block_for(&block, level, false);
@@ -3697,7 +3817,7 @@ impl Editor {
         if let Some(previous) = self.previous.as_mut().filter(|p| **p >= at) {
             *previous += copies.len();
         }
-        self.lines.splice(at..at, copies);
+        self.insert_new(at, copies);
         self.changed = true;
         if let Some(first) = self.lines.iter().position(|h| h.marked) {
             self.land_in_block(first);
@@ -3725,7 +3845,7 @@ impl Editor {
     /// a level up. A previous position on a headline of the block is none.
     fn block_transfer(&mut self) {
         let block = self.block();
-        let Some((at, level)) = self.block_destination(&block) else {
+        let Some((at, level)) = self.block_destination(&block, false) else {
             return;
         };
         let before = self.lines.clone();
@@ -3764,18 +3884,18 @@ impl Editor {
         let top_row = self.rows_between(0, self.top);
         let mut gone = vec![false; self.lines.len()];
         for i in 0..self.lines.len() {
-            if self.lines[i].marked {
+            if !gone[i] && self.lines[i].marked {
                 let end = if self.lines[i].open {
                     i + 1
                 } else {
                     self.subtree_end(i)
                 };
-                gone[i..end].iter_mut().for_each(|gone| *gone = true);
+                gone[i..end].fill(true);
             }
         }
         let to = self.take_out(&gone);
         if self.lines.is_empty() {
-            self.lines.push(Headline::empty(0, false));
+            self.insert_new(0, [Headline::empty(0, false)]);
         }
         self.previous = self.previous.and_then(|p| to[p]);
         let last = self.last_showing();
@@ -3887,7 +4007,12 @@ impl Editor {
         // A letter with `ctrl` or `alt` is not that letter.
         let plain = !key.ctrl && !key.alt;
         match (notice, key.base) {
-            (Notice::Cannot(_), _) => {}
+            (Notice::Cannot(_) | Notice::DestinationInBlock { copy: false }, _) => {}
+            (Notice::DestinationInBlock { copy: true }, _) => {
+                if let Some(first) = self.lines.iter().position(|h| h.marked) {
+                    self.land_in_block(first);
+                }
+            }
             (Notice::DeleteHeadline { .. } | Notice::Replace, Base::Char(c)) if !plain => {
                 // `c-u` ends a *Search Replace* as `esc` does, and SKPlus says so.
                 if notice == Notice::Replace && c == 'u' && key.ctrl && !key.alt {
@@ -3899,7 +4024,6 @@ impl Editor {
             }
             (Notice::DeleteHeadline { hidden, .. }, Base::Char('y' | 'Y')) => {
                 self.remove_headline(hidden);
-                self.keep_last_column_clear();
             }
             // Nothing is deleted. SKPlus shows its dot after a No all the same.
             (Notice::DeleteHeadline { .. }, Base::Char('n' | 'N') | Base::Esc) => {}
@@ -3907,9 +4031,7 @@ impl Editor {
                 return replaced(self.replacing.take().map_or(0, |run| run.done));
             }
             (Notice::Replace, Base::Char('a' | 'A')) => {
-                let outcome = self.replace_rest();
-                self.keep_last_column_clear();
-                return outcome;
+                return self.replace_rest();
             }
             (Notice::Replace, Base::Char('y' | 'Y')) => {
                 let Some(run) = self.replacing.as_mut() else {
@@ -3928,18 +4050,14 @@ impl Editor {
                     run.done += 1;
                 }
                 self.land(behind);
-                let outcome = self.replace_on();
-                self.keep_last_column_clear();
-                return outcome;
+                return self.replace_on();
             }
             // `enter` is No: SKPlus's box has an N in it to begin with.
             (Notice::Replace, Base::Char('n' | 'N') | Base::Enter) => {
                 if let Some(run) = self.replacing.as_mut() {
                     run.from = run.at.next();
                 }
-                let outcome = self.replace_on();
-                self.keep_last_column_clear();
-                return outcome;
+                return self.replace_on();
             }
             (Notice::DeleteHeadline { .. } | Notice::Replace, _) => self.notice = Some(notice),
         }
@@ -3957,14 +4075,14 @@ impl Editor {
 
     /// The cursor's column on headline `i`, kept where it is on the screen as
     /// far as that headline lets it: not left of the start of its text, and
-    /// not right of its farthest place, the one after the 254th character. So
+    /// not right of its farthest place (normally after the 254th character). So
     /// from the farthest place of a deeper headline the cursor comes two
     /// columns left for each level it goes up (`col-farthest-up`,
     /// `col-farthest-up-type`, `col-farthest-up-left`,
     /// `col-farthest-up-left-type`).
     fn col_on(&self, i: usize) -> usize {
         let start = self.text_col(i);
-        self.col.clamp(start, start + MAX_TEXT_CHARS)
+        self.col.clamp(start, start + self.lines[i].limit())
     }
 
     fn previous_headline(&mut self) {
@@ -4143,6 +4261,11 @@ impl Editor {
     /// column, and two columns from its left edge. SKPlus goes by that alone, so
     /// its window never comes all the way back (about_skplus/otled_differences.md).
     fn keep_last_column_clear(&mut self) {
+        // Deleting or leaving an imported long headline can also move
+        // the farthest valid column to the left.
+        if !self.lines.is_empty() {
+            self.col = self.col_on(self.cur);
+        }
         let last = self.cols - 2;
         if self.col <= last {
             self.left = 0;
@@ -4191,7 +4314,7 @@ impl Editor {
     }
 
     fn next_char(&mut self) {
-        if self.pos() < MAX_TEXT_CHARS {
+        if self.pos() < self.lines[self.cur].limit() {
             self.col += 1;
         }
     }
@@ -4217,9 +4340,7 @@ impl Editor {
             return Outcome::Done;
         }
         self.history.typed();
-        let outcome = self.put(byte);
-        self.keep_last_column_clear();
-        outcome
+        self.put(byte)
     }
 
     fn put(&mut self, byte: u8) -> Outcome {
@@ -4383,7 +4504,7 @@ impl Editor {
             // if the block shows.
             let mut new = Headline::empty(h.level, h.no_indent);
             new.marked = h.marked && self.block_shown;
-            self.lines.insert(at, new);
+            self.insert_new(at, [new]);
             at
         } else {
             let mut head = h.clone();
@@ -4401,7 +4522,7 @@ impl Editor {
             tail.text.drain(..pos);
             tail.open = shows;
             tail.marked = in_block;
-            self.lines.insert(cur, head);
+            self.insert_new(cur, [head]);
             cur + 1
         };
         // The upper of the two is the previous position (`run` has set it): the
@@ -4422,7 +4543,7 @@ impl Editor {
         h.open = true;
         let mut new = Headline::empty(h.level + 1, h.no_indent);
         new.marked = h.marked && self.block_shown;
-        self.lines.insert(cur + 1, new);
+        self.insert_new(cur + 1, [new]);
         self.changed = true;
         self.land_on(cur + 1);
         self.one_row_down(row);
@@ -4465,7 +4586,7 @@ impl Editor {
         self.lines.drain(from..to);
         self.forget(from, to);
         if self.lines.is_empty() {
-            self.lines.push(Headline::empty(0, false));
+            self.insert_new(0, [Headline::empty(0, false)]);
             self.previous = was_previous.then_some(0);
         }
         self.changed = true;
@@ -4630,7 +4751,7 @@ impl Editor {
             }
         }
         self.expand_before_edit();
-        self.edit_step(edit, start, |ed| {
+        self.edit_step(edit, |ed| {
             let row = ed.cursor_row();
             let pos = ed.pos();
             if follow {
@@ -4644,7 +4765,6 @@ impl Editor {
             ed.cur = if follow { dest } else { edit.moved(neighbor) };
             ed.set_pos(if follow { pos } else { 0 });
             ed.top = ed.backward(ed.cur, row.min(ed.rows - 2));
-            ed.keep_last_column_clear();
             ed.changed = true;
         });
         Some(count)
@@ -4804,6 +4924,21 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
+/// A field takes just the first nonblank line of a paste.
+pub fn field_line(text: &str) -> Option<&str> {
+    text.split(['\r', '\n']).find(|s| !s.trim().is_empty())
+}
+
+/// The column after a pasted character. Each takes one CP437 byte
+/// except for a tab, which reaches the next tab stop.
+pub fn pasted_column(col: usize, c: char) -> usize {
+    if c == '\t' {
+        (col / TAB + 1) * TAB
+    } else {
+        col + 1
+    }
+}
+
 /// A pasted line as bytes of code page 437, each character taken as a typed one
 /// is. A tab becomes spaces up to the next tab stop; the line starts in column
 /// `col`, from 0.
@@ -4811,7 +4946,7 @@ fn line_bytes(line: &str, col: usize) -> Result<Vec<u8>, NotPasted> {
     let mut bytes = Vec::new();
     for c in line.chars() {
         if c == '\t' {
-            let stop = ((col + bytes.len()) / TAB + 1) * TAB;
+            let stop = pasted_column(col + bytes.len(), c);
             bytes.resize(stop - col, b' ');
         } else {
             bytes.push(cp437_byte(c).ok_or(NotPasted::NoSuchChar(c))?);
@@ -5447,7 +5582,7 @@ mod tests {
 
         // A paste appends the first nonempty line. Esc keeps the saved search.
         keys(&mut ed, "f10 text:o");
-        assert_eq!(ed.paste("\n  one \nmore"), Ok(Pasted::Nothing));
+        assert_eq!(ed.paste("\n  one \nmore"), Ok(Pasted::Field));
         assert_eq!(argument(&ed), b"o  one");
         assert_eq!(ed.paste("caf€"), Err(NotPasted::NoSuchChar('€')));
         assert_eq!(argument(&ed), b"o  one");
@@ -5540,6 +5675,53 @@ mod tests {
         assert!(ed.changed()); // by the x typed at the start only
         assert_eq!(ed.headlines().len(), 1);
         assert_eq!(ed.headlines()[0].text, b"x");
+    }
+
+    #[test]
+    fn recovery_ignores_siblings_under_another_parent_with_the_same_title() {
+        let old = dotted(&["P", ".X", "P", ".X", ".Lost"]);
+        let mut now = dotted(&["P", ".X", "P"]);
+        let rows = crate::lost::taken_away(&old.lines, &now.lines, "then");
+        let lost = rows.iter().find(|r| r.lines[0].text == b"Lost").unwrap();
+        assert_eq!(now.bring_back(lost), Some(Back::Under(b"P".to_vec())));
+        assert_eq!(shape(&now), ["P", ".X", "P", ".Lost"]);
+        keys(&mut now, "a-bksp");
+        assert_eq!(shape(&now), ["P", ".X", "P"]);
+    }
+
+    #[test]
+    fn recovery_prefers_the_nearest_sibling_across_identically_named_parents() {
+        let old = dotted(&["P", ".A", "P", ".A", ".B", ".C", "Z"]);
+        let mut ed = dotted(&["P", ".A", "P", ".A", ".B", "Z"]);
+        let lost = crate::lost::taken_away(&old.lines, &ed.lines, "then");
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::After(b"B".to_vec())));
+        assert_eq!(ed.lines, old.lines);
+    }
+
+    #[test]
+    fn recovery_puts_the_old_note_after_its_renamed_headline_and_children() {
+        let mut old = dotted(&["A", "Project 1", ".task", "Z"]);
+        old.lines[1].note = Some(b"lost".to_vec());
+        let mut ed = dotted(&["A", "Project 2", ".task", "Z"]);
+        let lost = crate::lost::taken_away(&old.lines, &ed.lines, "then");
+        assert!(lost[0].note_only);
+        assert_eq!(
+            ed.bring_back(&lost[0]),
+            Some(Back::After(b"Project 2".to_vec()))
+        );
+        assert_eq!(ed.cur, 3);
+        assert_eq!(ed.lines[3], old.lines[1]);
+    }
+
+    #[test]
+    fn recovery_keeps_a_lost_note_next_to_the_right_duplicate() {
+        let mut old = dotted(&["Item", "Item", "Z"]);
+        old.lines[1].note = Some(b"lost".to_vec());
+        let mut ed = dotted(&["Item", "Item", "Z"]);
+        let lost = crate::lost::taken_away(&old.lines, &ed.lines, "then");
+        assert!(lost[0].note_only);
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::After(b"Item".to_vec())));
+        assert_eq!(ed.cur, 2);
     }
 
     /// A headline that a save took away comes back where it was, as far as
@@ -6616,6 +6798,13 @@ mod tests {
         // The whole outline is sound, and so is what a hoist leaves in sight,
         // which the cursor and the window are in.
         let whole = ed.headlines();
+        let mut identities = HashSet::new();
+        check(
+            whole
+                .iter()
+                .all(|h| h.id < ed.next_id && identities.insert(h.id)),
+            "duplicate or unknown headline identity",
+        )?;
         for lines in [&whole[..], &ed.lines[..]] {
             check(!lines.is_empty(), "no headline")?;
             check(
@@ -6669,7 +6858,11 @@ mod tests {
         for stop in ed.jumps.back.iter().chain(&ed.jumps.ahead) {
             let on = |&i: &usize| i < whole.len();
             check(
-                on(&stop.head) && stop.hoisted.iter().flatten().all(on),
+                on(&stop.head)
+                    && stop
+                        .hoisted
+                        .iter()
+                        .all(|view| view.roots.iter().all(|(i, _)| on(i))),
                 "a place to go back to is on no headline",
             )?;
         }
@@ -6706,7 +6899,7 @@ mod tests {
             "the cursor is left of the text",
         )?;
         check(
-            ed.pos() <= MAX_TEXT_CHARS,
+            ed.pos() <= ed.lines[ed.cur].limit(),
             "the cursor is beyond a headline's end",
         )?;
         check(
@@ -7460,6 +7653,282 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_block_copy_cannot_move_the_cursor_after_an_unrelated_question() {
+        let mut ed = dotted(&["Parent", ".Child"]);
+        keys(&mut ed, "down c-k l up c-kp- c-k c");
+        assert!(ed.notice().is_none() && !ed.changed());
+        keys(&mut ed, "c-y y");
+        assert_eq!(shape(&ed), [""]);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn leaving_a_filter_for_a_link_keeps_the_window_on_visible_rows() {
+        let mut ed = dotted(&["Parent", ".@261207 WikiWord", "Next", "WikiWord"]);
+        keys(&mut ed, "c-kp-");
+        assert_eq!(ed.filter(Filter::Today), Outcome::Done);
+        assert!(ed.go_to_headline(3));
+        assert!(!ed.lines[0].open);
+        sound(&ed).unwrap();
+        keys(&mut ed, "a-left a-right");
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn deleting_one_of_two_identical_siblings_preserves_each_notes_undo() {
+        let mut lines = dotted(&["Twin", "Twin"]).lines;
+        lines[0].note = Some(b"a".to_vec());
+        lines[1].note = Some(b"ab".to_vec());
+        let mut ed = Editor::with(lines);
+        keys(&mut ed, "f9 end b esc c-y y a-bksp f9");
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!(note_text(&ed, 0), "a");
+        keys(&mut ed, "esc down f9");
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
+        assert_eq!(note_text(&ed, 1), "ab");
+    }
+
+    #[test]
+    fn a_jump_follows_the_surviving_twin_across_deletion_and_undo() {
+        let mut ed = dotted(&["see WikiWord", "see WikiWord", "WikiWord"]);
+        keys(&mut ed, "down end");
+        assert!(ed.go_to_headline(2));
+        keys(&mut ed, "c-pgup c-y");
+        assert_eq!(ed.jumps.back.last().map(|stop| stop.head), Some(0));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.jumps.back.last().map(|stop| stop.head), Some(1));
+        keys(&mut ed, "as-bksp a-left");
+        assert_eq!((ed.cur, ed.pos()), (0, 12));
+    }
+
+    #[test]
+    fn redo_restores_a_new_first_headline_to_its_original_part() {
+        let mut ed = dotted(&["A", "B", "Outside"]);
+        keys(&mut ed, "c-k l down c-k l c-k [ home enter");
+        assert_eq!(in_sight(&ed), ["A", "", "B+"]);
+        for _ in 0..2 {
+            keys(&mut ed, "a-bksp as-bksp");
+            assert_eq!(ed.hoists[0].part_at(1), ed.hoists[0].part_at(2));
+        }
+        assert_eq!(keys(&mut ed, "c-up"), [Outcome::Done]);
+        assert_eq!(in_sight(&ed), ["A", "B+", ""]);
+    }
+
+    #[test]
+    fn redo_before_a_single_hoisted_headline_stays_inside_the_hoist() {
+        for filter in [false, true] {
+            let mut ed = dotted(&["A", "B @261207", "Outside"]);
+            keys(&mut ed, "down");
+            if filter {
+                assert_eq!(ed.filter(Filter::Today), Outcome::Done);
+            } else {
+                keys(&mut ed, "a-[");
+            }
+            keys(&mut ed, "home enter");
+            let before = in_sight(&ed);
+            assert_eq!(before.len(), 2);
+            keys(&mut ed, "a-bksp as-bksp");
+            assert_eq!(in_sight(&ed), before);
+            assert_eq!(ed.hoisted_by(), filter.then_some(Filter::Today));
+            sound(&ed).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_outside_an_empty_part_leaves_the_hoist() {
+        let old = dotted(&["A", "Q", ".B", "R", "Z"]);
+        let mut ed = dotted(&["A", "Q", ".B", "Z"]);
+        let lost = crate::lost::taken_away(&old.lines, &ed.lines, "then");
+        keys(&mut ed, "c-k l down down c-k l c-k [ c-y");
+        assert_eq!(in_sight(&ed), ["A"]);
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::After(b"Q".to_vec())));
+        assert!(ed.hoisted().is_none());
+        assert_eq!(shape(&ed), ["A", "Q", "R", "Z"]);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn hoisting_away_from_an_imported_long_headline_limits_the_new_column() {
+        let mut ed = dotted(&["short", &"x".repeat(MAX_TEXT_CHARS + 1)]);
+        keys(&mut ed, "c-k l down end");
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS + 1);
+        keys(&mut ed, "c-k [");
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.text(), b"short");
+        assert!(ed.cursor_col() < ed.cols);
+    }
+
+    #[test]
+    fn imported_headlines_allow_dates_without_growth_and_clamp_after_shrinking() {
+        let mut ed = dotted(&[&format!("{} @sunday", "x".repeat(MAX_TEXT_CHARS - 7))]);
+        assert_eq!(ed.text().len(), MAX_TEXT_CHARS + 1);
+        keys(&mut ed, "end c-4");
+        assert!(!ed.date_unfit());
+        assert!(ed.text().ends_with(b" @261213"));
+
+        let mut ed = dotted(&[&format!("{} y", "x".repeat(MAX_TEXT_CHARS))]);
+        keys(&mut ed, "end bksp");
+        assert_eq!(ed.text().len(), MAX_TEXT_CHARS);
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn moving_to_another_note_clamps_the_headline_window_before_drawing() {
+        let mut heads = dotted(&[&"x".repeat(400), "next"]).lines;
+        for head in &mut heads {
+            head.note = Some(b"content".to_vec());
+        }
+        let mut ed = Editor::with(heads);
+        keys(&mut ed, "end f9 c-q z esc");
+        assert_eq!(ed.text(), b"next");
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert!(ed.cursor_col() < ed.cols);
+    }
+
+    #[test]
+    fn reversing_a_selection_can_trim_an_imported_long_headline() {
+        let mut ed = dotted(&[&format!(" {}", "x".repeat(MAX_TEXT_CHARS))]);
+        keys(&mut ed, "f10 end c-s");
+        assert_eq!(ed.text(), &[b'x'; MAX_TEXT_CHARS]);
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn a_jump_back_restores_siblings_added_within_one_part() {
+        for from_first in [false, true] {
+            let mut ed = dotted(&["A", "WikiWord"]);
+            keys(&mut ed, "a-[ end enter text:see space text:WikiWord");
+            if from_first {
+                keys(&mut ed, "up");
+            }
+            assert!(ed.go_to_headline(2));
+            keys(&mut ed, "a-left");
+            assert_eq!(in_sight(&ed), ["A", "see WikiWord"]);
+            assert!(matches!(ed.hoisted(), Some(Hoisted::Headline(_))));
+            assert_eq!(ed.cur, usize::from(!from_first));
+            if from_first {
+                keys(&mut ed, "down");
+            }
+            assert_eq!(keys(&mut ed, "c-up"), [Outcome::Done]);
+            assert_eq!(in_sight(&ed), ["see WikiWord", "A"]);
+            sound(&ed).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_repeat_insertion_cannot_replay_changes_to_a_different_headline() {
+        let mut ed = dotted(&["A", "WikiWord"]);
+        keys(&mut ed, "end enter x a-bksp a-bksp enter");
+        assert!(ed.go_to_headline(2));
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        assert_eq!(ed.cur, 1);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn recovery_prefers_the_nearest_matching_parent_and_sibling() {
+        for original in [
+            &["P", ".A", ".A", ".C", "Z"][..],
+            &["P", ".A", "P", ".A", ".C", "Z"],
+            &["P", "P", ".C", "Z"],
+            &["", ".C", "Z"],
+            &["P", ".", ".C", "Z"],
+        ] {
+            let old = dotted(original);
+            let mut now = original.to_vec();
+            now.remove(now.len() - 2);
+            let mut ed = dotted(&now);
+            let lost = crate::lost::taken_away(&old.lines, &ed.lines, "then");
+            assert!(ed.bring_back(&lost[0]).is_some(), "{original:?}");
+            assert_eq!(shape(&ed), original, "{original:?}");
+            sound(&ed).unwrap();
+        }
+    }
+
+    #[test]
+    fn undo_restores_a_part_after_its_original_root_was_removed() {
+        let mut ed = dotted(&["A", "B", "Outside"]);
+        keys(
+            &mut ed,
+            "c-k l down c-k l c-k [ end enter x up c-y c-y a-bksp",
+        );
+        assert_eq!(in_sight(&ed), ["A", "x"]);
+        assert_eq!(keys(&mut ed, "c-up"), [Outcome::AcrossParts]);
+    }
+
+    #[test]
+    fn different_transfers_of_identical_headlines_do_not_share_redo() {
+        let mut ed = dotted(&["Twin", "Twin", "Twin"]);
+        keys(
+            &mut ed,
+            "c-k l c-pgdn c-k v c-pgup x a-bksp a-bksp c-pgup down c-k l c-pgdn c-k v",
+        );
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+        sound(&ed).unwrap();
+    }
+
+    #[test]
+    fn undoing_a_transfer_keeps_the_previous_position_on_the_right_headline() {
+        let mut ed = dotted(&["A", "B", "C"]);
+        keys(&mut ed, "c-k l down down c-k v a-bksp c-q p");
+        assert_eq!(ed.text(), b"B");
+    }
+
+    #[test]
+    fn a_transfer_of_identical_twins_can_move_a_saved_mark() {
+        let mut ed = dotted(&["Twin", "Twin"]);
+        keys(&mut ed, "f7");
+        ed.set_changed(false);
+        keys(&mut ed, "down c-k v");
+        assert!(ed.changed() && ed.lines[1].marked);
+        keys(&mut ed, "a-bksp");
+        assert!(!ed.changed() && ed.lines[0].marked);
+        keys(&mut ed, "as-bksp");
+        assert!(ed.changed() && ed.lines[1].marked);
+    }
+
+    #[test]
+    fn recovery_ranks_the_parents_of_the_actual_surviving_candidates() {
+        let mut old = dotted(&["P", ".X", "P", ".Item"]);
+        old.lines[3].note = Some(b"lost".to_vec());
+        let new = dotted(&["P", ".X", "P", ".Item"]);
+        let lost = crate::lost::taken_away(&old.lines, &new.lines, "then");
+        let mut ed = dotted(&["Q", ".Item", "P", ".X", "P", ".Item"]);
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::After(b"Item".to_vec())));
+        assert_eq!(ed.cur, 6);
+        assert_eq!(ed.lines[6].note_bytes(), b"lost");
+    }
+
+    #[test]
+    fn recovery_prefers_the_surviving_notes_parent_after_later_insertions() {
+        let mut old = dotted(&["P", ".Item", "Q", ".Item"]);
+        old.lines[3].note = Some(b"lost".to_vec());
+        let new = dotted(&["P", ".Item", "Q", ".Item"]);
+        let lost = crate::lost::taken_away(&old.lines, &new.lines, "then");
+        let mut ed = dotted(&["first", "second", "P", ".Item", "Q", ".Item"]);
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::After(b"Item".to_vec())));
+        assert_eq!(ed.cur, 6);
+    }
+
+    #[test]
+    fn undo_restores_a_deleted_part_even_when_the_preceding_part_is_adjacent() {
+        let mut ed = dotted(&["A", "B", "Outside"]);
+        keys(&mut ed, "c-k l down c-k l c-k [ c-y");
+        assert_eq!(in_sight(&ed), ["A"]);
+        for _ in 0..2 {
+            keys(&mut ed, "a-bksp");
+            assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+            assert_eq!(keys(&mut ed, "c-up"), [Outcome::AcrossParts]);
+            keys(&mut ed, "as-bksp");
+            assert_eq!(in_sight(&ed), ["A"]);
+            sound(&ed).unwrap();
+        }
+    }
+
+    #[test]
     fn deleting_the_other_twin_does_not_replay_edits_on_its_sibling() {
         let mut ed = dotted(&["Twin", "Twin"]);
         keys(&mut ed, "c-k l c-y x a-bksp a-bksp");
@@ -7739,6 +8208,60 @@ mod tests {
         keys(&mut ed, "a-]");
         assert_eq!(in_sight(&ed)[0], "Parent");
         assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn undo_restores_the_edited_headlines_own_mark() {
+        let mut ed = dotted(&["Title"]);
+        keys(&mut ed, "x f7");
+        assert!(ed.lines[0].marked);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["Title"]);
+        assert!(!ed.lines[0].marked);
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_the_gap_between_deleted_headlines() {
+        let mut ed = dotted(&["A", "Gap", ".Kid", "B", "Outside"]);
+        keys(
+            &mut ed,
+            "c-k l down down down c-k l c-k y c-pgup c-kp- c-k l",
+        );
+        assert_eq!(shape(&ed), ["Gap+", ".Kid", "Outside"]);
+        assert!(ed.lines[0].marked);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["A", "Gap+", ".Kid", "B", "Outside"]);
+        assert!(ed.lines[1].marked);
+        keys(&mut ed, "as-bksp");
+        assert_eq!(shape(&ed), ["Gap+", ".Kid", "Outside"]);
+        assert!(ed.lines[0].marked);
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn undo_of_a_title_change_keeps_the_unchanged_notes_redo() {
+        let mut ed = dotted(&["Title"]);
+        keys(&mut ed, "x f9 a a-bksp esc a-bksp");
+        assert_eq!(shape(&ed), ["Title"]);
+        keys(&mut ed, "f9 as-bksp esc");
+        assert_eq!(ed.lines[0].note_bytes(), b"a");
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    #[test]
+    fn replace_undo_leaves_the_unmatched_parent_it_opened_alone() {
+        let mut ed = dotted(&["x", "Parent", ".x", "x"]);
+        keys(
+            &mut ed,
+            "down c-kp- c-pgup c-q a x enter y enter a c-pgup down f7",
+        );
+        assert!(ed.lines[1].marked && ed.lines[1].open);
+        for (key, value) in [("a-bksp", "x"), ("as-bksp", "y")] {
+            keys(&mut ed, key);
+            assert_eq!(shape(&ed), [value, "Parent", &format!(".{value}"), value]);
+            assert!(ed.lines[1].marked);
+            assert_eq!(sound(&ed), Ok(()));
+        }
     }
 
     #[test]
@@ -8553,6 +9076,21 @@ mod tests {
     }
 
     #[test]
+    fn the_extra_character_saved_by_skplus_can_be_reached_deleted_and_restored() {
+        let data = include_bytes!("../testdata/cases/type-limit-insert/out.OTL");
+        let mut ed = Editor::from_otl(data).unwrap();
+        let len = ed.text().len();
+        assert_eq!(len, MAX_TEXT_CHARS + 1);
+        keys(&mut ed, "end left right");
+        assert_eq!(ed.pos(), len);
+        keys(&mut ed, "bksp a-bksp");
+        assert_eq!((ed.text().len(), ed.pos()), (len, len));
+        assert_eq!(keys(&mut ed, "text:x"), [Outcome::Full]);
+        keys(&mut ed, "f10 left del");
+        assert_eq!(ed.text().len(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
     fn arg_end_reaches_the_end_of_an_imported_note_line() {
         let mut ed = Editor::new();
         let long = vec![b'x'; MAX_LINE_CHARS + 8];
@@ -8562,6 +9100,38 @@ mod tests {
         assert_eq!(ed.note().unwrap().lines()[0], long[1..]);
         keys(&mut ed, "a-bksp");
         assert_eq!(ed.note().unwrap().lines()[0], long);
+    }
+
+    #[test]
+    fn deleting_across_a_note_boundary_can_shorten_an_imported_long_line() {
+        for (long_first, delete) in [(true, "del"), (false, "kp-")] {
+            let long = "x".repeat(260);
+            let input = if long_first {
+                format!("{long}\r\ny")
+            } else {
+                format!("y\r\n{long}")
+            };
+            let mut lines = dotted(&["Title"]).lines;
+            lines[0].note = Some(input.as_bytes().to_vec());
+            let mut ed = Editor::with(lines);
+            if long_first {
+                keys(&mut ed, "f9 end left f10 c-pgdn");
+            } else {
+                keys(&mut ed, "f9 f10 down right");
+            }
+            let expected = if long_first {
+                Outcome::Done
+            } else {
+                Outcome::CutText
+            };
+            assert_eq!(keys(&mut ed, delete), [expected]);
+            assert_eq!(ed.note().unwrap().lines(), &[vec![b'x'; 259]]);
+            if !long_first {
+                assert_eq!(ed.text_clipboard, [b"y".to_vec(), b"x".to_vec()]);
+            }
+            keys(&mut ed, "a-bksp");
+            assert_eq!(ed.note().unwrap().bytes().unwrap(), input.as_bytes());
+        }
     }
 
     #[test]
@@ -10250,10 +10820,13 @@ mod tests {
         assert_eq!(name(&ed), Some((Portion::Whole, String::new())));
         assert_eq!(keys(&mut ed, "enter"), [Outcome::Done]);
         assert_eq!(name(&ed), None);
+        keys(&mut ed, "c-k w space space");
+        assert_eq!(keys(&mut ed, "enter"), [Outcome::Done]);
+        assert_eq!(name(&ed), None);
         keys(&mut ed, "c-k w text:co bksp esc");
         assert_eq!(name(&ed), None);
         keys(&mut ed, "c-k w text:co");
-        assert_eq!(ed.paste("py.OTL\nmore"), Ok(Pasted::Nothing));
+        assert_eq!(ed.paste("py.OTL\nmore"), Ok(Pasted::Field));
         assert_eq!(name(&ed), Some((Portion::Whole, "copy.OTL".to_string())));
         assert_eq!(
             keys(&mut ed, "enter"),

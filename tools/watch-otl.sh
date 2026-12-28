@@ -13,7 +13,6 @@
 set -o pipefail
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" )
 have() { command -v "$1" &>/dev/null; }
 
 usage() {
@@ -64,7 +63,6 @@ done
 EXTRA_ARGS=(--canon "${EXTRA_ARGS[@]}")
 printf '\x1a\x93\x1a\x1a' | "$OTL" "${EXTRA_ARGS[@]}" - >/dev/null || usage
 
-abspath() { cd "$(dirname "$1")" && pwd -P; }
 is_otl() {
   case "$1" in
     *.[oO][tT][lL]) return 0 ;;
@@ -72,49 +70,107 @@ is_otl() {
   esac
 }
 
-# Per-dir state: baseline store
-STATE_DIR() { local d; d="$(abspath "$1")"; printf %s "$d/.otl-watch"; }
-ARCH_DIR()  {
-  local d; d="$(abspath "$1")"
-  printf %s "${OTL_ARCHDIR:-$d/.otl-archive}"
+# Watching the archive itself would create an endless chain of archives.
+# Check the effective folder again at publication in case a link changed.
+check_archive() {
+  if [[ -z $FILE && $1 -ef $DIR ]]; then
+    die "Choose an archive folder outside the files watched in this directory."
+  fi
+}
+
+# NAME_MAX counts bytes. A valid source name may have no room for
+# the suffix of the baseline or the longer half of the archive pair.
+fits_name() {
+  local LC_ALL=C limit
+  limit=$(getconf NAME_MAX "$1") || return 1
+  [[ $limit == undefined ]] || (( ${#2} <= limit ))
+}
+
+# Only the fixed names we created inside one private work directory.
+clear_work() {
+  (cd -- "$1" && rm -f -- bin raw previous current warn) && rmdir -- "$1"
+}
+
+# Lock the baseline and work on a single copy of this event.
+baseline_folder() {
+  if [[ -L $1 ]] || ! mkdir -p -- "$1" || [[ $1 -ef $DIR ]]; then
+    die "Cannot use $1 as a baseline folder."
+  fi
+}
+
+start_event() {
+  baseline_folder "$STATE"
+  exec 9<"$STATE" && flock 9 || return 1
+  local name=${1##*/}
+  base="$STATE/$name.bin"
+  if ! fits_name "$STATE" "$name.bin"; then
+    baseline_folder "$STATE/long"
+    base="$STATE/long/$name"
+  fi
+  if [[ -L $base || -e $base && ! -f $base || $base -ef $1 ]]; then
+    die "Cannot use $base as a baseline for $1."
+  fi
+  work=$(mktemp -d "$STATE/.event.XXXXXX") || return 1
+  trap 'clear_work "$work"' EXIT
+}
+
+# The CLI accepts UTF-8 arguments. Keep raw Unix filenames in the
+# shell by reading every snapshot on standard input.
+snapshot() {
+  local file=$1
+  shift
+  "$OTL" "$@" - <"$file"
 }
 
 # Build/refresh baseline for a file (if missing)
 ensure_baseline() (
-  local file="$1"
+  local file=$1 base work
   [ -f "$file" ] || return 0
-  local sdir; sdir="$(STATE_DIR "$file")"
-  mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
-  local base="$sdir/$(basename "$file").bin"
+  umask 077
+  start_event "$file" || return 1
   [ -f "$base" ] && return 0
-  local tmp
-  tmp=$(mktemp "$sdir/.baseline.XXXXXX") || return 1
-  if cp -- "$file" "$tmp" && "$OTL" --canon "$tmp" >/dev/null 2>&1; then
-    mv -- "$tmp" "$base"
-  else
-    rm -f -- "$tmp"
+  cp -- "$file" "$work/bin" || return 1
+  if snapshot "$work/bin" --canon >/dev/null 2>&1; then
+    mv -T -- "$work/bin" "$base"
   fi
 )
 
 # Serialize archive names across watchers that share OTL_ARCHDIR.
 archive_pair() (
-  local arch=$1 file=$2 bin=$3 canon=$4
-  mkdir -p -- "$arch" || return 1
-  if [[ ! $arch -ef $5 ]]; then
-    exec 8<"$arch" && flock 8 || return 1
+  local file=$1 bin=$2 canon=$3
+  mkdir -p -- "$ARCH" || return 1
+  check_archive "$ARCH"
+  if [[ ! $ARCH -ef $STATE ]]; then
+    exec 8<"$ARCH" && flock 8 || return 1
   fi
   local name stem ext ts serial=1 suffix="" bin_out canon_out
-  name=$(basename "$file"); stem=${name%.*}; ext=${name##*.}
+  name=${file##*/}; stem=${name%.*}; ext=${name##*.}
   is_otl "$file" || { stem=$name; ext=OTL; }
-  ts=$(date +%Y%m%d_%H%M%S_%3N)
+  ts=$(date +%Y%m%d_%H%M%S_%3N) || return 1
+  local dir=$ARCH prefix=$stem.
   while :; do
-    bin_out="$arch/${stem}.${ts}${suffix}.${ext}"
-    canon_out="$arch/${stem}.${ts}${suffix}.canon.txt"
+    if [[ $dir == "$ARCH" ]] && ! fits_name "$ARCH" "$prefix$ts$suffix.canon.txt"; then
+      dir="$ARCH/long/$name"
+      mkdir -p -- "$dir" || return 1
+      check_archive "$dir"
+      prefix=
+    fi
+    bin_out="$dir/$prefix$ts$suffix.$ext"
+    canon_out="$dir/$prefix$ts$suffix.canon.txt"
     [[ ! -e $bin_out && ! -L $bin_out && ! -e $canon_out && ! -L $canon_out ]] && break
     suffix="-$((++serial))"
   done
-  if ! cp -- "$bin" "$bin_out" || ! cp -- "$canon" "$canon_out"; then
-    rm -f -- "$bin_out" "$canon_out"
+  # Stage both copies before publishing either. Cleanup is confined to
+  # this scratch directory even if a destination appeared during copying.
+  local stage
+  stage=$(mktemp -d "$dir/.pair.XXXXXX") || return 1
+  trap 'clear_work "$stage"' EXIT
+  cp -- "$bin" "$stage/bin" && cp -- "$canon" "$stage/raw" || return 1
+  # A no-clobber move can report success on a skipped file. Check that
+  # it moved, including on filesystems that do not support hard links.
+  if ! mv -nT -- "$stage/raw" "$canon_out" || [[ -e $stage/raw ]] ||
+     ! mv -nT -- "$stage/bin" "$bin_out" || [[ -e $stage/bin ]]; then
+    printf 'Could not publish the archive pair for %q\n' "$file" >&2
     return 1
   fi
   printf 'Archived: %q\n' "$bin_out" "$canon_out"
@@ -122,17 +178,13 @@ archive_pair() (
 
 # Read a single completed snapshot for display, archiving and the next baseline.
 handle_file_event() (
-  local file=$1 sdir base work arch
+  local file=$1 base work
   [ -f "$file" ] || return 0
-  sdir=$(STATE_DIR "$file")
-  mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
-  base="$sdir/$(basename "$file").bin"
   umask 077
-  work=$(mktemp -d "$sdir/.event.XXXXXX") || return 1
-  trap 'rm -f -- "$work/bin" "$work/raw" "$work/previous" "$work/current" "$work/warn"; rmdir -- "$work"' EXIT
+  start_event "$file" || return 1
   local tries=12
   until cp -- "$file" "$work/bin" &&
-        "$OTL" "${EXTRA_ARGS[@]}" "$work/bin" >"$work/raw" 2>"$work/warn"; do
+        snapshot "$work/bin" "${EXTRA_ARGS[@]}" >"$work/raw" 2>"$work/warn"; do
     if (( --tries == 0 )); then
       printf 'Could not read a complete outline from %q\n' "$file" >&2
       return 1
@@ -141,17 +193,16 @@ handle_file_event() (
   done
 
   if [[ ${ALWAYS_ARCHIVE:-} == 1 ]] || ! cmp -s -- "$base" "$work/bin"; then
-    arch=$(ARCH_DIR "$file")
-    archive_pair "$arch" "$file" "$work/bin" "$work/raw" "$sdir" || return 1
+    archive_pair "$file" "$work/bin" "$work/raw" || return 1
   fi
 
   local label
-  printf -v label '%q' "$(basename "$file")"
+  printf -v label '%q' "${file##*/}"
   printf '\n=== %s -- %q ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$file"
   : >"$work/previous"
-  if [[ -f $base ]] && ! "$OTL" "${EXTRA_ARGS[@]}" --canon-no-notes "$base" >"$work/previous" 2>/dev/null; then
+  if [[ -f $base ]] && ! snapshot "$base" "${EXTRA_ARGS[@]}" --canon-no-notes >"$work/previous" 2>/dev/null; then
     echo 'Previous snapshot could not be read for the diff.' >&2
-  elif ! "$OTL" "${EXTRA_ARGS[@]}" --canon-no-notes "$work/bin" >"$work/current" 2>/dev/null; then
+  elif ! snapshot "$work/bin" "${EXTRA_ARGS[@]}" --canon-no-notes >"$work/current" 2>/dev/null; then
     echo 'Current snapshot could not be rendered for the diff.' >&2
   elif cmp -s -- "$work/previous" "$work/current"; then
     echo 'Canonical diff: (none)'
@@ -163,47 +214,48 @@ handle_file_event() (
     echo 'Validator:'
     sed 's/^/  /' "$work/warn"
   fi
-  mv -f -- "$work/bin" "$base"
+  mv -fT -- "$work/bin" "$base"
 )
 
 # -------- main --------
-if [ -d "$TARGET" ]; then
-  DIR="$(cd "$TARGET" && pwd -P)"
-  if [[ -n ${OTL_ARCHDIR:-} && $OTL_ARCHDIR -ef $DIR ]]; then
-    die "Choose an archive folder outside the files watched in this directory."
-  fi
-  # Baselines for existing *.OTL files
-  shopt -s nullglob dotglob
-  for f in "$DIR"/*.[oO][tT][lL]; do ensure_baseline "$f"; done
-  shopt -u nullglob dotglob
-
-  printf 'Watching directory: %q\n' "$DIR"
-  printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'
-  printf 'Archive base: %q\n' "${OTL_ARCHDIR:-$DIR/.otl-archive}"
-  echo
-
-  inotifywait -m -q -e close_write -e moved_to --format '%e %w%f' -- "$DIR" \
-  | while read -r ev path; do
-      is_otl "$path" || continue
-      handle_file_event "$path"
-    done
-
-elif [ -f "$TARGET" ]; then
-  FILE="$(realpath -e -- "$TARGET")" || die "Cannot resolve $TARGET"
-  ensure_baseline "$FILE"
-  printf 'Watching file: %q\n' "$FILE"
-  printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'
-  printf 'Archive base: %q\n' "$(ARCH_DIR "$FILE")"
-  echo
-
-  # Watch the file's directory, not the file: a save that writes a new file and
-  # moves it over the old one (as otled's does) leaves a watch on the old file
-  # watching nothing.
-  inotifywait -m -q -e close_write -e moved_to --format '%w%f' -- "$(dirname "$FILE")" \
-  | while read -r path; do
-      [ "$path" = "$FILE" ] || continue
-      handle_file_event "$path"
-    done
+# A save replaces the inode. Watch the resolved directory in both modes
+# and select one name or all outline names. NUL separates filenames, since
+# blanks, backslashes and even newlines can be part of a name.
+IFS= read -r -d '' resolved < <(realpath -ze -- "$TARGET") || die "Cannot resolve $TARGET"
+FILE=
+if [[ -d $resolved ]]; then
+  DIR=$resolved
+elif [[ -f $resolved ]]; then
+  FILE=$resolved
+  DIR=${FILE%/*}
+  DIR=${DIR:-/}
 else
   die "Target is neither a file nor a directory: $TARGET"
 fi
+STATE=${DIR%/}/.otl-watch
+ARCH=${OTL_ARCHDIR:-${DIR%/}/.otl-archive}
+check_archive "$ARCH"
+if [[ -n $FILE ]]; then
+  ensure_baseline "$FILE" || die "Cannot prepare the baseline for $FILE"
+  printf 'Watching file: %q\n' "$FILE"
+else
+  shopt -s nullglob dotglob
+  for f in "${DIR%/}"/*.[oO][tT][lL]; do
+    ensure_baseline "$f" || die "Cannot prepare the baseline for $f"
+  done
+  shopt -u nullglob dotglob
+  printf 'Watching directory: %q\n' "$DIR"
+fi
+printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'
+printf 'Archive base: %q\n\n' "$ARCH"
+
+inotifywait -m -q -e close_write -e moved_to --format '%f%0' --no-newline -- "$DIR" \
+| while IFS= read -r -d '' name; do
+    path="${DIR%/}/$name"
+    if [[ -n $FILE ]]; then
+      [[ $path == "$FILE" ]] || continue
+    else
+      is_otl "$name" || continue
+    fi
+    handle_file_event "$path"
+  done

@@ -1,6 +1,10 @@
 //! Terminal outliner for Sidekick Plus files. Open the outline and its
 //! session lock before handing input, display and saves to the application.
 
+#[cfg(test)]
+#[path = "../../../tests/support/mod.rs"]
+mod support;
+
 mod app;
 mod file;
 mod keytest;

@@ -179,6 +179,11 @@ never scrambles. I have no such file and `otl` rejects them (code only).
   FFFF or FFFE, a terminator other than FF, more or fewer than one cursor,
   records in the first section, bytes after the end.
 - Text and notes are decoded as code page 437 unless `--enc` says otherwise.
+  The library's ASCII writer substitutes one `?` per non-ASCII character.
+- The record writer derives bit 80h from the presence of a note, including
+  an empty one. It checks the text terminator and the 16-bit note length
+  before appending the record. The canonical dump shows unused attribute
+  bits as a hexadecimal mask.
 
 ## Evidence
 

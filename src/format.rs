@@ -147,6 +147,10 @@ pub struct TextRead {
     pub plain_spaces: usize,
 }
 
+fn ends_text(byte: u8) -> bool {
+    byte == TEXT_END || byte < 0x10
+}
+
 /// Unpack a headline's text the way SKPlus's reader does: 80h takes the next byte as
 /// it stands, a byte above 80h is a character with a space after it, FFh or a byte
 /// below 10h ends the text.
@@ -159,7 +163,7 @@ pub fn read_text(buf: &[u8], start: usize) -> io::Result<TextRead> {
         let b = *buf
             .get(i)
             .ok_or_else(|| cut_short("the file ends inside a headline's text"))?;
-        if b == TEXT_END || b < 0x10 {
+        if ends_text(b) {
             return Ok(TextRead {
                 bytes,
                 end: i,
@@ -392,7 +396,10 @@ pub fn encode_str(s: &str, enc: &str) -> Vec<u8> {
             .chars()
             .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
             .collect(),
-        "ascii" => s.bytes().map(|b| b & 0x7f).collect(),
+        "ascii" => s
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+            .collect(),
         _ => s
             .chars()
             .map(|c| {
@@ -445,11 +452,18 @@ pub fn push_record(
     delta: i16,
     note: Option<&[u8]>,
 ) -> io::Result<()> {
+    if !ends_text(term) {
+        return Err(invalid("invalid .OTL headline terminator"));
+    }
     let length = u16::try_from(note.unwrap_or_default().len())
         .map_err(|_| invalid("note is too long for an .OTL file"))?;
     buf.extend(encode_text(text));
     buf.push(term);
-    buf.push(attr);
+    buf.push(if note.is_some() {
+        attr | A_NOTE
+    } else {
+        attr & !A_NOTE
+    });
     buf.extend_from_slice(&open_word.to_le_bytes());
     buf.extend_from_slice(&delta.to_le_bytes());
     if let Some(note) = note {
@@ -498,7 +512,6 @@ impl OtlWriter {
     pub fn record(&mut self, r: Record<'_>) -> io::Result<()> {
         let mut attr = 0;
         for (on, bit) in [
-            (r.note.is_some(), A_NOTE),
             (r.no_indent, A_NOINDENT),
             (r.cursor, A_CURSOR),
             (r.sibling, A_SIBFOLLOWS),
@@ -567,11 +580,6 @@ mod tests {
     // One record, text packed as SKPlus packs it and ended with FF.
     fn rec_bytes(text: &str, attr: u8, open_word: u16, delta: i16, note: Option<&[u8]>) -> Vec<u8> {
         let mut v = Vec::new();
-        let note = if (attr & A_NOTE) != 0 {
-            Some(note.unwrap_or(&[]))
-        } else {
-            None
-        };
         push_record(
             &mut v,
             text.as_bytes(),
@@ -643,6 +651,34 @@ mod tests {
         assert_eq!(tree[0].children.len(), 2);
         assert_eq!(tree[0].children[0].text, "Child1");
         assert_eq!(tree[0].children[1].text, "Child2");
+    }
+
+    #[test]
+    fn ascii_encoding_replaces_each_non_ascii_character_once() {
+        assert_eq!(encode_str("Café π", "ascii"), b"Caf? ?");
+    }
+
+    #[test]
+    fn records_derive_the_note_flag_and_validate_the_terminator_before_writing() {
+        let mut buf = Vec::new();
+        for (attr, note) in [(A_NOTE, None), (0, Some(&b""[..])), (0, Some(&b"body"[..]))] {
+            push_record(&mut buf, b"x", 0, attr, WORD_OPEN, 0, note).unwrap();
+        }
+        let len = buf.len();
+        for term in [0x10, SECTION_END, TEXT_ESCAPE, 0xfe] {
+            assert!(push_record(&mut buf, b"x", term, 0, WORD_OPEN, 0, None).is_err());
+            assert_eq!(buf.len(), len);
+        }
+        buf.push(SECTION_END);
+        let (records, end) = read_section(&buf, 0, "cp437").unwrap();
+        assert_eq!(end, buf.len());
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.note.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some(""), Some("body")]
+        );
     }
 
     #[test]

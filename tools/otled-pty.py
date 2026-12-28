@@ -33,24 +33,25 @@ TOKENs, as for tools/otled-run.sh:
   sleep:0.5                                 wait that many seconds
 and two that are this tool's own:
   paste:FILE                                terminal paste of FILE (c-v and a-y read
-                                            the last FILE named, or nothing)
+                                            the last FILE pasted, or nothing)
   raw:\\x1b[57441;2u                         these bytes as they are (Python's escapes)
 
 What this cannot show is what a terminal makes of a key: the bytes here are the
 ones WezTerm was seen to send. For that, and for pictures, tools/otled-run.sh.
 """
 import fcntl
+import math
 import os
 import pty
 import re
 import select
-import shutil
 import signal
 import struct
 import sys
 import tempfile
 import termios
 import time
+from functools import partial
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -103,21 +104,44 @@ def key_bytes(name):
     return ("\x1b[%d%su" % (ord(rest), with_mods)).encode()
 
 
+def paste_bytes(run, text):
+    """Publish this clipboard only when its turn comes in the input stream."""
+    (run / "paste.txt").write_bytes(text)
+    # WezTerm sends a paste's line ends as carriage returns.
+    return b"\x1b[200~" + text.replace(b"\r\n", b"\r").replace(b"\n", b"\r") + b"\x1b[201~"
+
+
+def delay(value):
+    try:
+        seconds = float(value)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    except ValueError:
+        pass
+    sys.exit("otled-pty: expected a finite, nonnegative delay: %s" % value)
+
+
+def size(value):
+    m = re.fullmatch(r"([0-9]{1,5})x([0-9]{1,5})", value)
+    if m:
+        cols, rows = map(int, m.groups())
+        if 1 <= cols <= 65535 and 1 <= rows <= 65535:
+            return cols, rows
+    sys.exit("otled-pty: not a size: %s (as in 100x30)" % value)
+
+
 def sends(tokens, run):
-    """The tokens as a list of things to do: bytes to write, or seconds to wait."""
+    """Validate the tokens before forking. Defer clipboard changes until delivery."""
     out = []
     for tok in tokens:
         if tok.startswith("sleep:"):
-            out.append(float(tok[6:]))
+            out.append(delay(tok[6:]))
         elif tok.startswith("away:"):
-            out.extend([b"\x1b[O", float(tok[5:]), b"\x1b[I"])
+            out.extend([b"\x1b[O", delay(tok[5:]), b"\x1b[I"])
         elif tok.startswith("text:"):
             out.extend(key_bytes("space" if ch == " " else ch) for ch in tok[5:])
         elif tok.startswith("paste:"):
-            text = Path(tok[6:]).read_bytes()
-            (run / "paste.txt").write_bytes(text)
-            # WezTerm sends a paste's line ends as carriage returns.
-            out.append(b"\x1b[200~" + text.replace(b"\r\n", b"\r").replace(b"\n", b"\r") + b"\x1b[201~")
+            out.append(partial(paste_bytes, run, Path(tok[6:]).read_bytes()))
         elif tok.startswith("raw:"):
             out.append(tok[4:].encode("latin-1").decode("unicode_escape").encode("latin-1"))
         else:
@@ -138,6 +162,30 @@ def stand_ins(run):
         path.chmod(0o755)
 
 
+# Keyboard flags, terminal attributes, the two colors and terminal status.
+ANSWERS = {
+    b"\x1b[?u": b"\x1b[?0u",
+    b"\x1b[c": b"\x1b[?62;c",
+    b"\x1b]10;?": b"\x1b]10;rgb:b2b2/b2b2/b2b2\x1b\\",
+    b"\x1b]11;?": b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+    b"\x1b[5n": b"\x1b[0n",
+}
+QUERIES = re.compile(b"|".join(map(re.escape, ANSWERS)))
+OVERLAP = max(map(len, ANSWERS)) - 1
+
+
+def answers(seen, start):
+    """Reply in order, once per question, even across two or more reads."""
+    return b"".join(ANSWERS[q.group()] for q in QUERIES.finditer(seen, max(start - OVERLAP, 0))
+                    if q.end() > start)
+
+
+def send(fd, data):
+    pending = memoryview(data)
+    while pending:
+        pending = pending[os.write(fd, pending):]
+
+
 def drive(binary, run, file, todo, cols, rows):
     """Runs otled on the file; gives all it wrote and its exit status (None if
     it had to be stopped)."""
@@ -148,14 +196,13 @@ def drive(binary, run, file, todo, cols, rows):
         os.chdir(run)
         # At most 4 GB, as cargo's runs get (.cargo/config.toml).
         os.execvpe("prlimit", ["prlimit", "--as=4294967296", "--core=0", str(binary), file], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    seen = b""
+    seen = bytearray()
     alive = True
 
     def pump(wait):
-        nonlocal seen, alive
-        until = time.time() + wait
-        while alive and time.time() < until:
+        nonlocal alive
+        until = time.monotonic() + wait
+        while alive and time.monotonic() < until:
             ready, _, _ = select.select([fd], [], [], 0.02)
             if fd not in ready:
                 continue
@@ -166,45 +213,40 @@ def drive(binary, run, file, todo, cols, rows):
             if not data:
                 alive = False
                 return
-            seen += data
-            # crossterm asks for the keyboard's flags and what the terminal is;
-            # otled asks for the two colors (gray on black here) and the status.
-            if b"\x1b[?u" in data:
-                os.write(fd, b"\x1b[?0u")
-            if b"\x1b[c" in data:
-                os.write(fd, b"\x1b[?62;c")
-            if b"\x1b]10;?" in data:
-                os.write(fd, b"\x1b]10;rgb:b2b2/b2b2/b2b2\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\")
-            if b"\x1b[5n" in data:
-                os.write(fd, b"\x1b[0n")
+            start = len(seen)
+            seen.extend(data)
+            send(fd, answers(seen, start))
 
-    pump(0.6)
-    for step in todo:
-        if not alive:
-            break
-        if isinstance(step, float):
-            pump(step)
-        else:
-            os.write(fd, step)
-            pump(0.05)
-    pump(0.3)
-    if not alive:
-        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        pump(0.6)
+        for step in todo:
+            if not alive:
+                break
+            if isinstance(step, float):
+                pump(step)
+            else:
+                send(fd, step() if callable(step) else step)
+                pump(0.05)
+        pump(0.3)
+    finally:
         os.close(fd)
-        return seen, status
-    os.close(fd)  # the terminal is gone: otled goes by itself, or is told to
-    for sig in (None, signal.SIGTERM, signal.SIGKILL):
-        if sig:
-            os.kill(pid, sig)
-        if gone(pid, 2):
-            break
-    return seen, None
+        if alive:
+            # The terminal is gone. Reap the child even on a driver error.
+            for sig in (None, signal.SIGTERM, signal.SIGKILL):
+                if sig:
+                    os.kill(pid, sig)
+                if gone(pid, 2):
+                    break
+        else:
+            status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    return seen, None if alive else status
 
 
 def gone(pid, seconds):
     """Waits that long for the process to end."""
-    until = time.time() + seconds
-    while time.time() < until:
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
         if os.waitpid(pid, os.WNOHANG)[0] != 0:
             return True
         time.sleep(0.05)
@@ -224,10 +266,7 @@ def main():
     args = sys.argv[1:]
     cols, rows = 80, 24
     if args[:1] == ["-g"] and len(args) > 1:
-        m = re.fullmatch(r"(\d+)x(\d+)", args[1])
-        if not m:
-            sys.exit("otled-pty: not a size: %s (as in 100x30)" % args[1])
-        cols, rows = int(m.group(1)), int(m.group(2))
+        cols, rows = size(args[1])
         args = args[2:]
     if len(args) < 2 or args[0].startswith("-"):
         sys.exit(__doc__.split("\n\n")[1].strip("\n"))
@@ -242,7 +281,8 @@ def main():
     (REPO / "target/otled").mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=name + ".", dir=REPO / "target/otled"))
     file = name + ".OTL"
-    shutil.copyfile(given, run / file)
+    original = given.read_bytes()
+    (run / file).write_bytes(original)
     stand_ins(run)
     todo = sends(tokens, run)
     seen, status = drive(binary.resolve(), run, file, todo, cols, rows)
@@ -258,7 +298,7 @@ def main():
     if (run / "opened.txt").exists():
         print("opened:\n" + "".join("  " + line for line in (run / "opened.txt").open()), end="")
     print("otled ended: exit %d" % status if status is not None else "otled was still running")
-    same = (run / file).read_bytes() == given.read_bytes()
+    same = (run / file).read_bytes() == original
     print("file: as given" if same else "file: differs from the one given -> %s" % (run / file))
     if text is None and status is None:
         print("no screen.txt: no pyte (tools/skplus-setup.sh puts it in target/skplus/venv)")
