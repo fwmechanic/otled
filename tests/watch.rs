@@ -10,7 +10,7 @@ fn outline(last_line: &str) -> Vec<u8> {
     ed.paste(&format!("first line\n/note\n{last_line}"))
         .unwrap();
     ed.key(Key::parse("esc").unwrap());
-    ed.to_otl()
+    ed.to_otl().unwrap()
 }
 
 #[test]
@@ -29,6 +29,13 @@ fn archives_new_files_and_equal_length_note_edits_once() {
     let old = outline("private A");
     let new = outline("private B");
     fs::write(dir.join("existing.OtL"), &old).unwrap();
+    fs::write(dir.join(".hidden.OTL"), &old).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        dir.join("pipe.OTL"),
+        rustix::fs::Mode::RUSR,
+    )
+    .unwrap();
     let changed = temp.join("changed.OTL");
     fs::write(&changed, &new).unwrap();
 
@@ -40,6 +47,7 @@ fn archives_new_files_and_equal_length_note_edits_once() {
         r#"#!/bin/bash
 set -eu
 dir=${!#}
+printf 'CLOSE_WRITE %s/.hidden.OTL\n' "$dir"
 cp -- "$changed" "$dir/new.otL"
 cp -- "$changed" "$dir/existing.OtL"
 printf 'MOVED_TO %s/new.otL\nCLOSE_WRITE %s/existing.OtL\nCLOSE_WRITE %s/existing.OtL\n' "$dir" "$dir" "$dir"
@@ -50,7 +58,8 @@ printf 'MOVED_TO %s/new.otL\nCLOSE_WRITE %s/existing.OtL\nCLOSE_WRITE %s/existin
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
-    let run = Command::new("bash")
+    let run = Command::new("timeout")
+        .args(["10", "bash"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/watch-otl.sh"))
         .arg(&dir)
         .env("PATH", &path)
@@ -88,6 +97,23 @@ printf 'MOVED_TO %s/new.otL\nCLOSE_WRITE %s/existing.OtL\nCLOSE_WRITE %s/existin
             .unwrap();
         assert!(fs::read_to_string(canon).unwrap().contains("private B"));
     }
+    fs::write(&events, "#!/bin/bash\nexit 7\n").unwrap();
+    let run = Command::new("bash")
+        .arg("tools/watch-otl.sh")
+        .arg(dir.join("existing.OtL"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(7));
+    let run = Command::new("bash")
+        .arg("tools/watch-otl.sh")
+        .arg(dir.join("existing.OtL"))
+        .arg("--canon-no-notes")
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("canonical archive"));
     // Follow the target through an atomic replacement in a different folder.
     fs::rename(dir.join("existing.OtL"), dir.join("extensionless")).unwrap();
     let explicit = temp.join("alias.OTL");

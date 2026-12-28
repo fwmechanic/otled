@@ -87,15 +87,13 @@ impl Lost {
 /// What the save that made `new` of `old` took away, in the outline's order.
 /// `when` names the save.
 pub fn taken_away(old: &[Headline], new: &[Headline], when: &str) -> Vec<Lost> {
-    let note = |h: &Headline| -> Vec<u8> { h.note.clone().unwrap_or_default() };
     let mut gone = vec![false; old.len()];
     let mut note_lost = vec![false; old.len()];
     for step in compare(old, new) {
         match (step.kind, step.old, step.new) {
             (Kind::Gone, Some(o), _) => gone[o] = true,
             (Kind::Changed { note: true, .. }, Some(o), Some(n)) => {
-                let (was, is) = (note(&old[o]), note(&new[n]));
-                let lines = note_lines(&was, &is);
+                let lines = note_lines(old[o].note_bytes(), new[n].note_bytes());
                 note_lost[o] = lines.iter().any(|line| matches!(line, NoteLine::Gone(_)));
             }
             _ => {}

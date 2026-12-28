@@ -9,6 +9,7 @@
 use crate::command::{Command, Input};
 use crate::history::History;
 use crate::outline::{cp437_byte, screen_char};
+use crate::search::{Direction, Matcher};
 use crate::url::{self, Url};
 use crate::wiki;
 use std::ops::Range;
@@ -79,7 +80,7 @@ pub struct Note {
     edited: bool,
     /// The changes made to the note, for `a-bksp` and `as-bksp`. The note's
     /// headline keeps them while the window is closed.
-    history: History<Vec<u8>>,
+    history: History<u8>,
 }
 
 #[derive(Default)]
@@ -96,10 +97,7 @@ impl Note {
     /// Open a headline's note, or a new one for a headline without: the cursor at
     /// the start of its first line.
     pub(crate) fn open(text: Option<&[u8]>, rows: usize, cols: usize) -> Note {
-        let lines: Vec<Vec<u8>> = lines_of(text.unwrap_or(b""))
-            .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect();
+        let lines = owned_lines(text.unwrap_or_default());
         let mut note = Note {
             history: History::default(),
             lines,
@@ -149,24 +147,101 @@ impl Note {
         });
     }
 
-    /// *Search Replace* in a note: `with` takes the place of the `len`
-    /// characters at `col` of line `row`, and the cursor goes behind it. The
-    /// line is not cut at the margin. If the line or the note comes out longer
-    /// than it can be, nothing is replaced. The note's undo takes it back.
-    pub(crate) fn replace(&mut self, row: usize, col: usize, len: usize, with: &[u8]) -> Step {
+    /// Replace one match or the rest of this note in one pass. Keep each
+    /// match separately undoable. Stop at the first one that does not fit.
+    pub(crate) fn replace(
+        &mut self,
+        start: (usize, usize),
+        matcher: Matcher<'_>,
+        with: &[u8],
+        all: bool,
+    ) -> (Step, usize) {
         self.edited = false;
-        self.history.key();
-        if self
-            .lines
-            .get(row)
-            .is_none_or(|line| line.len() < col + len)
-        {
-            return Step::Done;
+        let len = matcher.what.len();
+        let mut size = self.size();
+        let mut offset = 0;
+        let mut count = 0;
+        let mut step = Step::Done;
+        'rows: for (row, line) in self.lines.iter_mut().enumerate() {
+            if row >= start.0 {
+                let mut from = if row == start.0 { start.1 } else { 0 };
+                while let Some(col) = matcher.find(line, from, Direction::Forward) {
+                    let end = col + len;
+                    let next_size = size - len + with.len();
+                    if line.len() - len + with.len() > MAX_LINE_CHARS.max(line.len()) {
+                        step = Step::LineFull;
+                    } else if next_size > MAX_NOTE_BYTES {
+                        step = Step::NoteFull;
+                    }
+                    if step != Step::Done {
+                        (self.row, self.col) = (row, col);
+                        break 'rows;
+                    }
+                    let to = (row, col + with.len());
+                    // A deletion can join a bare CR and LF. Redo and the
+                    // next search must resume on the newly created row.
+                    let joined = with.is_empty()
+                        && col > 0
+                        && line[col - 1] == b'\r'
+                        && line.get(end) == Some(&b'\n');
+                    let after = if joined { (row + 1, 0) } else { to };
+                    if self.history.replace(
+                        line,
+                        offset,
+                        col..end,
+                        with,
+                        (self.row, self.col),
+                        after,
+                    ) {
+                        self.edited = true;
+                        self.changed = true;
+                    }
+                    count += 1;
+                    size = next_size;
+                    (self.row, self.col) = to;
+                    from = to.1;
+                    if !all || joined {
+                        break 'rows;
+                    }
+                }
+            }
+            offset += line.len() + LINE_END.len();
         }
-        self.change(|note| {
-            note.lines[row].splice(col..col + len, with.iter().copied());
-            (note.row, note.col) = (row, col + with.len());
-        })
+        self.normalize_lines();
+        self.follow();
+        (step, count)
+    }
+
+    /// An edit can bring two previously separate control bytes together.
+    /// Keep the open rows, stored bytes and search positions in agreement.
+    fn normalize_lines(&mut self) {
+        if !self.lines.iter().any(|line| find(line, LINE_END).is_some()) {
+            return;
+        }
+        let row = self.row;
+        let previous = self.previous.0;
+        let mut rows = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let parts = lines_of(line);
+            let position = |col: usize| {
+                let mut start = 0;
+                for (n, part) in parts.iter().enumerate() {
+                    if col <= start + part.len() || n + 1 == parts.len() {
+                        return (rows.len() + n, col.saturating_sub(start));
+                    }
+                    start += part.len() + LINE_END.len();
+                }
+                unreachable!()
+            };
+            if row == i {
+                (self.row, self.col) = position(self.col);
+            }
+            if previous == i {
+                self.previous = position(self.previous.1);
+            }
+            rows.extend(parts.into_iter().map(<[u8]>::to_vec));
+        }
+        self.lines = rows;
     }
 
     /// The columns of the window's row that show `cols` of line `row`: where
@@ -188,16 +263,16 @@ impl Note {
 
     /// The changes made to the note so far, for its headline to keep while the
     /// window is closed, and the same given back when it opens again.
-    pub(crate) fn take_history(&mut self) -> History<Vec<u8>> {
+    pub(crate) fn take_history(&mut self) -> History<u8> {
         self.history.key();
         std::mem::take(&mut self.history)
     }
 
-    pub(crate) fn set_history(&mut self, history: History<Vec<u8>>) {
+    pub(crate) fn set_history(&mut self, history: History<u8>) {
         self.history = history;
     }
 
-    pub(crate) fn history_snapshot(&self) -> History<Vec<u8>> {
+    pub(crate) fn history_snapshot(&self) -> History<u8> {
         let mut history = self.history.clone();
         history.key();
         history
@@ -211,7 +286,7 @@ impl Note {
     /// and so did taking back the one that can be put back.
     #[cfg(test)]
     pub(crate) fn history_fits(&self) -> bool {
-        self.history.fits(&self.lines)
+        self.history.fits(&self.lines.join(LINE_END))
     }
 
     fn size(&self) -> usize {
@@ -438,6 +513,7 @@ impl Note {
         if changed {
             self.changed = true;
             self.edited = true;
+            self.normalize_lines();
         }
         // The cursor's farthest place, also behind a longer line from a file.
         self.clamp_column();
@@ -445,7 +521,12 @@ impl Note {
         let beyond = before.size() <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES;
         if changed {
             let (from, to) = ((before.row, before.col), (self.row, self.col));
-            self.history.record(before.lines, from, &self.lines, to);
+            self.history.record(
+                before.lines.join(LINE_END),
+                from,
+                &self.lines.join(LINE_END),
+                to,
+            );
         }
         if beyond {
             return Step::BeyondSkplus;
@@ -456,9 +537,9 @@ impl Note {
     /// `a-bksp`: take back the latest change to the note. The cursor goes where
     /// it was before that change.
     fn undo(&mut self) -> Step {
-        let size = self.size();
-        match self.history.take_back(&mut self.lines) {
-            Some(put) => self.after_put_back(put.cursor, size),
+        let mut bytes = self.lines.join(LINE_END);
+        match self.history.take_back(&mut bytes) {
+            Some(put) => self.after_put_back(put.cursor, &bytes),
             None => Step::NothingToUndo,
         }
     }
@@ -466,18 +547,20 @@ impl Note {
     /// `as-bksp`: make again the change that `a-bksp` took back last. The cursor
     /// goes where it was after that change.
     fn redo(&mut self) -> Step {
-        let size = self.size();
-        match self.history.put_back(&mut self.lines) {
-            Some(put) => self.after_put_back(put.cursor, size),
+        let mut bytes = self.lines.join(LINE_END);
+        match self.history.put_back(&mut bytes) {
+            Some(put) => self.after_put_back(put.cursor, &bytes),
             None => Step::NothingToRedo,
         }
     }
 
     /// The note is as it was before a change, or after it again, and the
     /// cursor goes to `cursor`: that is a change of the text like any other,
-    /// and `size` was the note's size before it. A previous position stays
+    /// and `bytes` is its restored text. A previous position stays
     /// within the note.
-    fn after_put_back(&mut self, cursor: (usize, usize), size: usize) -> Step {
+    fn after_put_back(&mut self, cursor: (usize, usize), bytes: &[u8]) -> Step {
+        let size = self.size();
+        self.lines = owned_lines(bytes);
         (self.row, self.col) = cursor;
         self.changed = true;
         self.edited = true;
@@ -1027,6 +1110,10 @@ impl Note {
     }
 }
 
+fn owned_lines(text: &[u8]) -> Vec<Vec<u8>> {
+    lines_of(text).into_iter().map(<[u8]>::to_vec).collect()
+}
+
 /// The lines of a note as the file holds it, as `Note::open` takes them.
 pub(crate) fn lines_of(text: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
@@ -1447,6 +1534,27 @@ mod tests {
     }
 
     #[test]
+    fn manually_repeating_a_replacement_preserves_later_redo() {
+        for (start, to, manual, result) in
+            [("x", "xy", "end y", "xyz"), ("xx", "", "home del", "zx")]
+        {
+            let mut n = note(start.as_bytes());
+            let matcher = Matcher {
+                what: b"x",
+                options: &Default::default(),
+            };
+            assert_eq!(
+                n.replace((0, 0), matcher, to.as_bytes(), false),
+                (Step::Done, 1)
+            );
+            keys(&mut n, "z a-bksp a-bksp");
+            keys(&mut n, manual);
+            assert_eq!(keys(&mut n, "as-bksp"), [Step::Done]);
+            assert_eq!(n.lines[0], result.as_bytes());
+        }
+    }
+
+    #[test]
     fn imported_rows_do_not_lend_space_to_neighbors() {
         let mut split = note(&[b'q'; 300]);
         keys(&mut split, "end left enter");
@@ -1467,7 +1575,19 @@ mod tests {
             keys(&mut n, "down end a b")[2..],
             [Step::LineFull, Step::LineFull]
         );
-        assert_eq!(n.replace(1, 247, 1, b"bb"), Step::LineFull);
+        assert_eq!(
+            n.replace(
+                (1, 247),
+                Matcher {
+                    what: b"y",
+                    options: &Default::default()
+                },
+                b"bb",
+                false
+            )
+            .0,
+            Step::LineFull
+        );
         assert_eq!(n.paste(&[b"z".to_vec()]), Step::LineFull);
         assert_eq!(n.lines[1].len(), 248);
     }

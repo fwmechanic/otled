@@ -11,7 +11,7 @@
 
 use crate::versions;
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -82,12 +82,15 @@ pub struct Clock {
 impl Clock {
     /// A time as this machine's clock has it.
     pub fn of(time: SystemTime) -> Clock {
-        let utc = match time.duration_since(UNIX_EPOCH) {
-            Ok(after) => after.as_secs() as i64,
-            Err(before) => -(before.duration().as_secs() as i64),
-        };
-        let ahead = i64::from(versions::local(time).ahead);
-        Clock { utc, ahead }
+        let at = versions::local_time(time);
+        Clock {
+            utc: at.unix_timestamp(),
+            ahead: i64::from(at.offset().whole_seconds()),
+        }
+    }
+
+    fn moment(self, day: Day, minute: u32) -> i64 {
+        day.count() * DAY_SECONDS - self.ahead + 60 * i64::from(minute)
     }
 
     /// The day, and the minute of that day, on a clock that is `ahead`
@@ -121,6 +124,21 @@ pub enum Zone {
 }
 
 impl Zone {
+    fn business_hours(self, day: Day, clock: Clock) -> Option<Range<i64>> {
+        if day.weekday() >= 5 {
+            return None;
+        }
+        // The four US zones only change offset on Sundays. At 18:00 UTC
+        // all four have reached this calendar day.
+        let date = day.count() * DAY_SECONDS;
+        let midnight = date
+            - self.ahead(Clock {
+                utc: date + 18 * 3600,
+                ..clock
+            });
+        Some(midnight + 9 * 3600..midnight + 17 * 3600)
+    }
+
     /// How many seconds the zone's clock is ahead of the world's at a moment.
     /// The four zones have the United States' daylight time, an hour ahead
     /// from 2:00 on the second Sunday of March to 2:00 on the first Sunday of
@@ -519,9 +537,7 @@ impl Filter {
         let this_week = |day: Day| monday <= day && day <= monday.plus(6);
         // The moment that a date names, by the world's clock: its day's
         // first minute here, or its time of day.
-        let moment = |day: Day, minute: Option<u32>| {
-            day.count() * DAY_SECONDS - clock.ahead + 60 * i64::from(minute.unwrap_or(0))
-        };
+        let moment = |day: Day, minute: Option<u32>| clock.moment(day, minute.unwrap_or(0));
         let Some((from, to)) = self.period(clock) else {
             return match (self, kind) {
                 (Filter::Overdue, Kind::Date(day, _)) => verdict(day < today),
@@ -552,13 +568,8 @@ impl Filter {
                 let at = |utc: i64| Clock { utc, ..clock };
                 let day_at = |utc: i64| zone.shows(at(utc)).0.count();
                 (day_at(from)..=day_at(to - 1)).any(|count| {
-                    // No zone's clock changes on a working day: the zone is
-                    // as far ahead all day as it is at 18:00 by the world's
-                    // clock, which is that day in each of the four.
-                    let ahead = zone.ahead(at(count * DAY_SECONDS + 18 * 3600));
-                    let midnight = count * DAY_SECONDS - ahead;
-                    Day::from_count(count).weekday() < 5
-                        && shares(midnight + 9 * 3600, midnight + 17 * 3600)
+                    zone.business_hours(Day::from_count(count), clock)
+                        .is_some_and(|hours| shares(hours.start, hours.end))
                 })
             }
         })
@@ -667,9 +678,7 @@ pub fn describe(kind: Kind, done: bool, clock: Clock) -> String {
         None => named(day, today),
     };
     // The seconds from now to the moment that a day and a time of day name.
-    let until = |day: Day, minute: u32| {
-        day.count() * DAY_SECONDS - clock.ahead + 60 * i64::from(minute) - clock.utc
-    };
+    let until = |day: Day, minute: u32| clock.moment(day, minute) - clock.utc;
     // How far off a moment is that is ahead, and one that has passed: by the
     // calendar, or by the clock if it is less than a day.
     let ahead = |day: Day, seconds: i64| match seconds >= DAY_SECONDS {
@@ -752,23 +761,16 @@ pub fn describe(kind: Kind, done: bool, clock: Clock) -> String {
                 Some(name) => format!("business hours, {name}"),
                 None => "business hours".to_string(),
             };
-            let (day, minute) = zone.shows(clock);
-            let working = |day: Day| day.weekday() < 5;
-            if working(day) && (9 * 60..17 * 60).contains(&minute) {
-                let left = short(i64::from(17 * 60 - minute));
+            let day = zone.shows(clock).0;
+            let hours = (0..=7)
+                .filter_map(|n| zone.business_hours(day.plus(n), clock))
+                .find(|hours| hours.end > clock.utc)
+                .expect("every week has working days");
+            if hours.contains(&clock.utc) {
+                let left = short((hours.end - clock.utc + 59) / 60);
                 return format!("{what}: open, {left} left");
             }
-            // The zone's next working day that has its 9:00 ahead.
-            let later = i64::from(!(working(day) && minute < 9 * 60));
-            let opens = (day.count() + later..)
-                .find(|&count| working(Day::from_count(count)))
-                .unwrap_or(day.count());
-            // As far ahead as the zone is on that day (see `judges`).
-            let zone_ahead = zone.ahead(Clock {
-                utc: opens * DAY_SECONDS + 18 * 3600,
-                ..clock
-            });
-            let seconds = opens * DAY_SECONDS - zone_ahead + 9 * 3600 - clock.utc;
+            let seconds = hours.start - clock.utc;
             format!("{what}: closed, opens in {}", short(seconds / 60))
         }
         Kind::Season(season) => {
@@ -838,14 +840,14 @@ pub fn typed_day(word: &[u8], today: Day) -> Option<Day> {
         [month, day] => {
             let (month, day) = (digits(month, 2)?, digits(day, 2)?);
             // February 29 can be some years ahead.
-            (today.year..today.year + 8)
+            (today.year..=today.year + 8)
                 .filter_map(|year| Day::new(year, month, day))
                 .find(|day| *day >= today)
         }
         [month, day, year] if matches!(year.len(), 2 | 4) => {
             let (month, day, number) = (digits(month, 2)?, digits(day, 2)?, digits(year, 4)?);
             let year = if year.len() == 2 {
-                2000 + number
+                CENTURY as u32 + number
             } else {
                 number
             };
@@ -1470,6 +1472,7 @@ mod tests {
         assert_eq!(typed("12/7"), Some(today));
         assert_eq!(typed("12/6"), Some(day(2027, 12, 6)));
         assert_eq!(typed("1/5"), Some(day(2027, 1, 5)));
+        assert_eq!(typed_day(b"2/29", day(2096, 3, 1)), Some(day(2104, 2, 29)));
         assert_eq!(typed("02/29"), Some(day(2028, 2, 29)));
         // With a year they are that day, ahead or not.
         assert_eq!(typed("12/9/27"), Some(day(2027, 12, 9)));
@@ -1526,6 +1529,13 @@ mod tests {
         let now = Clock::of(SystemTime::now());
         assert!(now.today() >= day(2026, 1, 1));
         assert!(now.ahead.abs() <= 14 * 3600);
+        use std::time::{Duration, UNIX_EPOCH};
         assert_eq!(Clock::of(UNIX_EPOCH).utc, 0);
+        let just_before = UNIX_EPOCH - Duration::from_nanos(1);
+        assert_eq!(Clock::of(just_before).utc, -1);
+        assert_eq!(
+            versions::stamp(just_before),
+            versions::stamp(UNIX_EPOCH - Duration::from_secs(1))
+        );
     }
 }

@@ -155,10 +155,7 @@ impl App {
                     Asking::Truncate { room, .. } => {
                         ("T truncate Esc stop", format!("Paste too long\n{room} fit"))
                     }
-                    Asking::MakeHeadline => (
-                        "Make headline? Y/N",
-                        self.wiki_word.clone().unwrap_or_default(),
-                    ),
+                    Asking::MakeHeadline(word) => ("Make headline? Y/N", word.clone()),
                     Asking::Tell { prompt, .. } => ("Tell", prompt.clone()),
                 };
                 let mut lines = vec![Line::styled(action, self.look.title)];
@@ -808,7 +805,7 @@ mod tests {
         keys(&mut app, "down down down");
         assert!(draw(&mut app, 20, 3).rows[2].contains("NO"));
         keys(&mut app, "esc");
-        fs::write(&scratch.path, Editor::new().to_otl()).unwrap();
+        fs::write(&scratch.path, Editor::new().to_otl().unwrap()).unwrap();
         keys(&mut app, "c-4");
         assert!(draw(&mut app, 20, 3).rows[0].contains("Overwrite? Y/N"));
         assert!(draw(&mut app, 14, 2).rows[0].contains("Resize"));

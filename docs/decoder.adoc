@@ -17,7 +17,8 @@ target/release/otl --history work.OTL
 == Makefile command reference
 
 * `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
-  `make json FILE=path/to/file.OTL` prints JSON.
+  `make json FILE=path/to/file.OTL` prints JSON for outlines up to
+  256 levels deep. Use `--canon` or `--text` for deeper outlines.
 * `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
   two versions as one outline. The marks are `<` moved away, `>` moved here,
   `~` changed text, level or note, `-` gone, and `+` new. For repeated
@@ -36,7 +37,9 @@ target/release/otl --history work.OTL
   link:../tools/watch-otl.sh[watcher]. It watches `~/SKPLUS` by default and
   needs `inotifywait`, `diff` and `flock`. A new file or changed bytes
   create a binary snapshot and a full canonical dump. The displayed diff
-  omits note bodies. Extension matching ignores case. When you specify
+  omits note bodies. The watcher includes hidden regular files and
+  ignores case in the extension. Use `--validate`, `--show-cursor` or
+  `--enc` with the watcher. It rejects other output formats. When you specify
   a symlink to a file, the watcher follows the resolved file across saves.
 * `make roundtrip` reads, rewrites and compares every `.OTL` under
   `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It checks both the decoder and

@@ -992,7 +992,7 @@ mod tests {
         let (mut app, _scratch) = app("mixed-queries");
         keys(&mut app, "f9");
         let text = "See (https://a.example/x?a=1#top), https://b.example/x?b=2, and https://c.example/x?c=3.";
-        let original = app.ed.to_otl();
+        let original = app.ed.to_otl().unwrap();
         for (answers, expected) in [
             ("s r k", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
             ("k r s", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
@@ -1004,14 +1004,14 @@ mod tests {
             assert!(shown.rows[0].contains("S strip  K keep"));
             assert!(shown.rows[1].contains("A always  R rest"));
             assert!(shown.rows[2].contains("1/3"));
-            assert_eq!(app.ed.to_otl(), original);
+            assert_eq!(app.ed.to_otl().unwrap(), original);
             keys(&mut app, answers);
             assert!(app.query_review.is_none());
             let note = app.ed.headlines()[0].note.clone().unwrap();
             let note = String::from_utf8(note).unwrap();
             assert_eq!(note.trim_end_matches("\r\n").replace("\r\n", " "), expected);
             keys(&mut app, "a-bksp");
-            assert_eq!(app.ed.to_otl(), original);
+            assert_eq!(app.ed.to_otl().unwrap(), original);
         }
         app.paste(text);
         keys(&mut app, "s");
@@ -1019,7 +1019,7 @@ mod tests {
         app.paste("another paste");
         keys(&mut app, "esc");
         assert!(app.query_review.is_none());
-        assert_eq!(app.ed.to_otl(), original);
+        assert_eq!(app.ed.to_otl().unwrap(), original);
 
         app.plainer = Box::new(|chars| {
             assert_eq!(chars, ['“', '”']);
@@ -1082,7 +1082,7 @@ mod tests {
             .paste("é https://a.example/?x=1\nhttps://b.example/?y=2")
             .unwrap();
         keys(&mut app, "esc");
-        let mut bytes = app.ed.to_otl();
+        let mut bytes = app.ed.to_otl().unwrap();
         let at = bytes.windows(3).position(|w| w == b"\x82 h").unwrap();
         bytes[at + 1] = b'\t';
         app.ed = Editor::from_otl(&bytes).unwrap();

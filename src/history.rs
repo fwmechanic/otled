@@ -1,11 +1,15 @@
-//! The changes made to a list of lines while otled runs, for an undo that SKPlus
+//! The changes made to a list while otled runs, for an undo that SKPlus
 //! does not have: `a-bksp` takes the latest change back and `as-bksp` puts it
-//! back. The lines are those of a note, or the headlines of an outline. No
+//! back. The items are the bytes of a note or the headlines of an outline. No
 //! command knows of it: whoever owns the lines says what they were before a
 //! key and what they are after it, and the stretch that differs is kept.
 
-/// A line that a history keeps: a line of a note, or a headline.
+/// An item in the history of a note or outline.
 pub(crate) trait Kept: Clone + PartialEq {
+    /// Equal bytes are interchangeable. Equal headlines can carry distinct
+    /// marks, jump targets and note histories.
+    const INTERCHANGEABLE: bool = false;
+
     /// Whether this is the line that a change left in its place. A headline
     /// is, whatever is open or marked by now.
     fn is(&self, left: &Self) -> bool {
@@ -17,6 +21,10 @@ pub(crate) trait Kept: Clone + PartialEq {
     fn restore_position(&mut self, _before: &Self, _after: &Self) {}
 }
 
+impl Kept for u8 {
+    const INTERCHANGEABLE: bool = true;
+}
+#[cfg(test)]
 impl Kept for Vec<u8> {}
 
 /// An in-place edit preserves the identity and order of all lines. Equal
@@ -262,7 +270,7 @@ impl<T: Kept> History<T> {
             .take_while(|(a, b)| a == b)
             .count();
         old.truncate(old.len() - same_end);
-        let mut change = Change {
+        let change = Change {
             last_move: self.last_move(),
             edit,
             at,
@@ -271,16 +279,44 @@ impl<T: Kept> History<T> {
             from,
             to,
         };
-        let are = |a: &[T], b: &[T]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is(b));
+        self.push_change(change, 0, new)
+    }
+
+    /// Record a known range without copying the rest of the note.
+    pub(crate) fn replace(
+        &mut self,
+        line: &mut Vec<T>,
+        offset: usize,
+        range: std::ops::Range<usize>,
+        with: &[T],
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> bool {
+        self.key();
+        if &line[range.clone()] == with {
+            return false;
+        }
+        let change = Change {
+            last_move: self.last_move(),
+            edit: Edit::Splice,
+            at: offset + range.start,
+            before: line.splice(range, with.iter().cloned()).collect(),
+            after: with.to_vec(),
+            from,
+            to,
+        };
+        self.push_change(change, offset, line);
+        true
+    }
+
+    fn push_change(&mut self, mut change: Change<T>, offset: usize, new: &[T]) -> bool {
+        let edit = change.edit;
         let again = self.undone.last().is_some_and(|next| {
             // Typing can recreate an in-place replacement. A move also
             // carries the identities of its lines, even when they look alike.
             let moving =
                 matches!(edit, Edit::Move { .. }) || matches!(next.edit, Edit::Move { .. });
-            (!moving || next.edit == edit)
-                && next.at == at
-                && are(&next.before, &change.before)
-                && are(&next.after, &change.after)
+            (!moving || next.edit == edit) && change.same_effect(next, offset, new)
         });
         if again {
             change.last_move = self.undone.pop().unwrap().last_move;
@@ -354,6 +390,33 @@ fn are_there<T: Kept>(lines: &[T], at: usize, left: &[T]) -> bool {
 }
 
 impl<T: Kept> Change<T> {
+    /// Two splices can produce the same bytes at different offsets (delete
+    /// either of two identical letters). Compare their inverses over just
+    /// the affected span. The history guarantees the same starting state.
+    fn same_effect<'a>(&'a self, other: &'a Self, offset: usize, new: &'a [T]) -> bool {
+        if !T::INTERCHANGEABLE && (self.at != other.at || self.after.len() != other.after.len()) {
+            return false;
+        }
+        let start = self.at.min(other.at);
+        let end = (self.at + self.after.len()).max(other.at + other.after.len());
+        if start < offset
+            || end > offset + new.len()
+            || !are_there(new, other.at - offset, &other.after)
+        {
+            return false;
+        }
+        let before = |change: &'a Self| {
+            new[start - offset..change.at - offset]
+                .iter()
+                .chain(&change.before)
+                .chain(&new[change.at - offset + change.after.len()..end - offset])
+        };
+        self.before.len() + other.after.len() == other.before.len() + self.after.len()
+            && before(self)
+                .zip(before(other))
+                .all(|(left, right)| left.is(right))
+    }
+
     /// Replace the expected lines with their saved values. A mismatch
     /// invalidates the history and leaves the lines untouched.
     fn put(

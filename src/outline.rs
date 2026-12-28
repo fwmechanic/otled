@@ -63,7 +63,7 @@ pub struct Headline {
     pub marked: bool,
     /// The changes made to the note while otled runs, for its undo: they stay
     /// here while the note's window is closed.
-    note_history: History<Vec<u8>>,
+    note_history: History<u8>,
 }
 
 /// For the outline's undo a headline is its text, its note and its level.
@@ -86,6 +86,17 @@ impl Kept for Headline {
 }
 
 impl Headline {
+    /// Comparisons treat an absent and a zero-length note alike.
+    pub fn note_bytes(&self) -> &[u8] {
+        self.note.as_deref().unwrap_or_default()
+    }
+
+    fn take_note(&mut self, rows: usize, cols: usize) -> Note {
+        let mut note = Note::open(self.note.as_deref(), rows, cols);
+        note.set_history(std::mem::take(&mut self.note_history));
+        note
+    }
+
     /// A new headline: no text, open.
     fn empty(level: usize, no_indent: bool) -> Headline {
         Headline {
@@ -1167,7 +1178,7 @@ impl Editor {
 
     /// The outline as an .OTL file, as SKPlus would save it: the cursor's bit on the
     /// cursor's headline, the note and sibling bits from what the outline holds.
-    pub fn to_otl(&self) -> Vec<u8> {
+    pub fn to_otl(&self) -> io::Result<Vec<u8>> {
         // The whole outline, also while a headline is hoisted.
         otl_of(&self.headlines(), self.whole(self.cur))
     }
@@ -1190,7 +1201,7 @@ impl Editor {
     /// with the cursor where it is. No headline is marked in the new file.
     /// SKPlus has no such command: its *Block Write to File* writes a text
     /// file.
-    pub fn portion_otl(&self) -> (Vec<u8>, usize) {
+    pub fn portion_otl(&self) -> io::Result<(Vec<u8>, usize)> {
         let block = self.block();
         let (mut lines, cursor) = match block.is_empty() {
             true => (self.lines.clone(), self.cur),
@@ -1199,7 +1210,7 @@ impl Editor {
         for h in &mut lines {
             h.marked = false;
         }
-        (otl_of(&lines, cursor), lines.len())
+        Ok((otl_of(&lines, cursor)?, lines.len()))
     }
 
     /// `c-k w`: ask for the name of the new file.
@@ -1576,11 +1587,6 @@ impl Editor {
         self.subtree_end(i) > i + 1
     }
 
-    fn has_next_sibling(&self, i: usize) -> bool {
-        let end = self.subtree_end(i);
-        end < self.lines.len() && self.lines[end].level == self.lines[i].level
-    }
-
     fn parent(&self, i: usize) -> Option<usize> {
         let level = self.lines[i].level;
         (0..i).rev().find(|&j| self.lines[j].level < level)
@@ -1854,13 +1860,6 @@ impl Editor {
         match cmd {
             Command::DeletePreviousChar if self.pos() == 0 => self.cur > 0 && outside(self.cur - 1),
             Command::DeleteWord if self.pos() >= self.text().len() => outside(self.cur + 1),
-            Command::MoveDown if self.has_next_sibling(self.cur) => {
-                outside(self.subtree_end(self.cur))
-            }
-            Command::MoveUp => (0..self.cur)
-                .rev()
-                .find(|&i| self.lines[i].level <= self.lines[self.cur].level)
-                .is_some_and(|i| self.lines[i].level == self.lines[self.cur].level && outside(i)),
             Command::BlockTransfer => self.block().into_iter().any(outside),
             Command::BlockDelete if self.block_shown => {
                 let mut parts = self
@@ -1891,7 +1890,21 @@ impl Editor {
             self.prefix = None;
             return self.execute(cmd, form);
         }
-        if self.crosses_parts(input) {
+        let movement = match input {
+            Input::Run(cmd @ (Command::MoveUp | Command::MoveDown))
+                if !self.read_only && self.note.is_none() && !self.lines.is_empty() =>
+            {
+                self.sibling_move(cmd)
+            }
+            _ => None,
+        };
+        if self.crosses_parts(input)
+            || movement.is_some_and(|(to, count)| {
+                self.hoists.last().is_some_and(|out| {
+                    out.part_at(self.cur.min(to)) != out.part_at(self.cur.max(to) + count - 1)
+                })
+            })
+        {
             self.prefix = None;
             return Outcome::AcrossParts;
         }
@@ -1910,7 +1923,13 @@ impl Editor {
         } else {
             // Replace answers can edit text in several parts, but never
             // move, insert or remove a headline.
-            let edit = if self.notice == Some(Notice::Replace) {
+            let edit = if let Some((to, count)) = movement {
+                Edit::Move {
+                    from: self.whole(self.cur),
+                    to: self.whole(to),
+                    count,
+                }
+            } else if self.notice == Some(Notice::Replace) {
                 Edit::InPlace
             } else {
                 Edit::Splice
@@ -3114,8 +3133,7 @@ impl Editor {
             Command::DeleteHeadline => self.delete_headline(),
             Command::Promote => self.promote(),
             Command::Demote => self.demote(),
-            Command::MoveUp => self.move_up(),
-            Command::MoveDown => self.move_down(),
+            Command::MoveUp | Command::MoveDown => self.move_sibling(command),
             Command::Note => self.open_note(),
             Command::PreviousNote => self.other_note(false),
             Command::NextNote => self.other_note(true),
@@ -3431,14 +3449,11 @@ impl Editor {
         };
         let (mut next, mut places) = (Some(run.at), run.done);
         while let Some(at) = next {
-            let behind = match self.replace_at(at) {
-                Ok(behind) => behind,
-                Err(full) => {
-                    self.land(at);
-                    return full;
-                }
+            let (behind, count) = match self.replace_matches(at, true) {
+                Ok(result) => result,
+                Err(full) => return full,
             };
-            places += 1;
+            places += count;
             self.land(behind);
             next = self.find_replacement_from(behind);
         }
@@ -3452,7 +3467,11 @@ impl Editor {
     /// any change, the headline does not end in a space. A replacement in a
     /// note is a change that the note's undo takes back.
     fn replace_at(&mut self, at: Place) -> Result<Place, Outcome> {
-        let (found, with) = (self.search.replace_text.len(), self.search.with.clone());
+        self.replace_matches(at, false).map(|(behind, _)| behind)
+    }
+
+    fn replace_matches(&mut self, at: Place, all: bool) -> Result<(Place, usize), Outcome> {
+        let (found, with) = (self.search.replace_text.len(), &self.search.with);
         let behind = Place {
             at: at.at + with.len(),
             ..at
@@ -3460,6 +3479,9 @@ impl Editor {
         let Some(line) = at.note else {
             let text = &mut self.lines[at.head].text;
             if text.len() - found + with.len() > MAX_TEXT_CHARS {
+                if all {
+                    self.land(at);
+                }
                 return Err(Outcome::ReplaceFull);
             }
             let before = text.clone();
@@ -3469,7 +3491,7 @@ impl Editor {
             }
             // A text put in the place of the same text is no change.
             self.changed |= *text != before;
-            return Ok(behind);
+            return Ok((behind, 1));
         };
         // The note's window, if it is open on this headline; or else the note
         // as its window would hold it, with the changes it has kept.
@@ -3479,23 +3501,33 @@ impl Editor {
         };
         let was_open = open.is_some();
         let h = &mut self.lines[at.head];
-        let mut note = open.unwrap_or_else(|| {
-            let (rows, cols) = (self.note_rows, self.note_cols);
-            let mut note = Note::open(h.note.as_deref(), rows, cols);
-            note.set_history(std::mem::take(&mut h.note_history));
-            note
-        });
-        let step = note.replace(line, at.at, found, &with);
+        let mut note = open.unwrap_or_else(|| h.take_note(self.note_rows, self.note_cols));
+        let matcher = search::Matcher {
+            what: &self.search.replace_text,
+            options: &self.search.options,
+        };
+        let (step, count) = note.replace((line, at.at), matcher, with, all);
+        let (row, col) = note.place();
+        let end = Place {
+            head: at.head,
+            note: Some(row),
+            at: col,
+        };
         self.changed |= Self::sync_note(h, &note);
         match was_open {
             true => self.note = Some(note),
             false => h.note_history = note.take_history(),
         }
-        match step {
-            Step::LineFull => Err(Outcome::ReplaceLineFull),
-            Step::NoteFull => Err(Outcome::ReplaceNoteFull),
-            _ => Ok(behind),
+        let error = match step {
+            Step::LineFull => Outcome::ReplaceLineFull,
+            Step::NoteFull => Outcome::ReplaceNoteFull,
+            _ if count == 0 => Outcome::Done,
+            _ => return Ok((end, count)),
+        };
+        if all {
+            self.land(end);
         }
+        Err(error)
     }
 
     // ---- the marked block ----
@@ -3764,9 +3796,7 @@ impl Editor {
     /// one if it has none.
     fn open_note(&mut self) {
         let h = &mut self.lines[self.cur];
-        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols);
-        note.set_history(std::mem::take(&mut h.note_history));
-        self.note = Some(note);
+        self.note = Some(h.take_note(self.note_rows, self.note_cols));
         self.note_visit = self.note_visit.wrapping_add(1);
         self.search.in_note = false;
     }
@@ -4594,7 +4624,7 @@ impl Editor {
         for i in [gap, dest, dest + count] {
             if i > 0
                 && i < self.lines.len()
-                && depth(i - 1).saturating_sub(depth(i)) > i16::MIN.unsigned_abs() as usize
+                && crate::format::level_delta(Some(depth(i - 1)), depth(i)).is_none()
             {
                 return None;
             }
@@ -4620,47 +4650,43 @@ impl Editor {
         Some(count)
     }
 
-    /// *Headline Move Down*: the headline and all that is under it change places
-    /// with the next headline on its level and all that is under that one.
-    fn move_down(&mut self) {
-        let cur = self.cur;
-        let next = self.subtree_end(cur);
-        if !self.has_next_sibling(cur) {
-            self.notice = Some(Notice::Cannot("Cannot move headline here"));
-            return;
-        }
-        let end = self.subtree_end(next);
-        self.exchange(cur, next, end);
-        self.cur = cur + (end - next);
-        self.previous = Some(self.cur);
-        self.keep_last_row_clear();
+    /// The destination and size of the branch exchanged with a sibling.
+    /// Both the visible move and its whole-outline undo use these indices.
+    fn sibling_move(&self, command: Command) -> Option<(usize, usize)> {
+        let from = self.cur;
+        let end = self.subtree_end(from);
+        let level = self.lines[from].level;
+        let to = if command == Command::MoveUp {
+            (0..from)
+                .rev()
+                .find(|&i| self.lines[i].level <= level)
+                .filter(|&i| self.lines[i].level == level)?
+        } else {
+            if self.lines.get(end)?.level != level {
+                return None;
+            }
+            from + (self.subtree_end(end) - end)
+        };
+        Some((to, end - from))
     }
 
-    /// *Headline Move Up*: the same with the headline before it on its level.
-    fn move_up(&mut self) {
-        let cur = self.cur;
-        let level = self.lines[cur].level;
-        let before = (0..cur)
-            .rev()
-            .find(|&i| self.lines[i].level <= level)
-            .filter(|&i| self.lines[i].level == level);
-        let Some(before) = before else {
+    fn move_sibling(&mut self, command: Command) {
+        let Some((to, count)) = self.sibling_move(command) else {
             self.notice = Some(Notice::Cannot("Cannot move headline here"));
             return;
         };
-        self.exchange(before, cur, self.subtree_end(cur));
-        self.cur = before;
-        self.previous = Some(before);
-        self.keep_last_row_clear();
-    }
-
-    /// Two runs of headlines that follow each other, `from..mid` and `mid..to`,
-    /// change places. The window stays on the same line of the outline.
-    fn exchange(&mut self, from: usize, mid: usize, to: usize) {
         let top_line = self.rows_between(0, self.top);
-        self.lines[from..to].rotate_left(mid - from);
+        Edit::Move {
+            from: self.cur,
+            to,
+            count,
+        }
+        .reorder(&mut self.lines);
         self.top = self.forward(0, top_line);
         self.changed = true;
+        self.cur = to;
+        self.previous = Some(to);
+        self.keep_last_row_clear();
     }
 
     // ---- opening and closing ----
@@ -4721,12 +4747,9 @@ impl Editor {
 
 /// Headlines as an .OTL file, as SKPlus would save them: the cursor's bit on
 /// the headline at `cursor`, the note and sibling bits from what they hold.
-fn otl_of(lines: &[Headline], cursor: usize) -> Vec<u8> {
+fn otl_of(lines: &[Headline], cursor: usize) -> io::Result<Vec<u8>> {
     let mut writer = OtlWriter::new();
-    let sibling_follows = |i: usize| {
-        let next = lines[i + 1..].iter().find(|h| h.level <= lines[i].level);
-        next.is_some_and(|h| h.level == lines[i].level)
-    };
+    let siblings = crate::format::sibling_flags(lines.iter().map(|h| h.level));
     for (i, h) in lines.iter().enumerate() {
         writer.record(Record {
             text: &h.text,
@@ -4737,11 +4760,11 @@ fn otl_of(lines: &[Headline], cursor: usize) -> Vec<u8> {
             no_indent: h.no_indent,
             marked: h.marked,
             cursor: i == cursor,
-            sibling: sibling_follows(i),
+            sibling: siblings[i],
             level: h.level,
-        });
+        })?;
     }
-    writer.finish()
+    Ok(writer.finish())
 }
 
 /// The byte of code page 437 for a typed character, if it has one. The curly
@@ -4992,7 +5015,7 @@ mod tests {
             }
         }
         ed.key(Key::parse("esc").unwrap());
-        if ed.note().is_some() || ed.to_otl() != saved {
+        if ed.note().is_some() || ed.to_otl().unwrap() != saved {
             wrong.insert(0, "file: not as SKPlus saved it".to_string());
         }
         wrong
@@ -5322,7 +5345,7 @@ mod tests {
             if notice.is_some() {
                 ed.key(Key::parse("f2").unwrap());
             }
-            if ed.to_otl() != read("out.OTL") {
+            if ed.to_otl().unwrap() != read("out.OTL") {
                 // Named after a key that is not known and after the box.
                 let at = wrong
                     .iter()
@@ -5469,7 +5492,7 @@ mod tests {
             if open_note {
                 keys(&mut ed, "f9");
             }
-            let before = ed.to_otl();
+            let before = ed.to_otl().unwrap();
             for (keys_to_send, key) in [("c-q f", "f"), ("c-q c-f", "c-f"), ("c-l", "c-l")] {
                 assert_eq!(
                     keys(&mut ed, keys_to_send).last(),
@@ -5477,7 +5500,7 @@ mod tests {
                 );
                 assert!(ed.prompt().is_none() && ed.notice().is_none());
                 assert_eq!(ed.note().is_some(), open_note);
-                assert_eq!(ed.to_otl(), before);
+                assert_eq!(ed.to_otl().unwrap(), before);
             }
         }
     }
@@ -5939,6 +5962,42 @@ mod tests {
         assert_eq!(ed.headlines()[2].note, None);
     }
 
+    #[test]
+    fn deleting_between_cr_and_lf_keeps_search_and_undo_on_the_right_rows() {
+        for answers in ["y y", "a"] {
+            let mut ed = Editor::new();
+            ed.lines[0].note = Some(b"\rX\nX\r\nsentinel".to_vec());
+            keys(&mut ed, "c-q a X enter enter");
+            assert_eq!(keys(&mut ed, answers).last(), Some(&Outcome::Replaced(2)));
+            assert_eq!(note_text(&ed, 0), "\r\n\r\nsentinel");
+            assert_eq!(place(&ed), (0, Some(1), 0));
+            keys(&mut ed, "esc f9 a-bksp");
+            assert_eq!(note_text(&ed, 0), "\r\nX\r\nsentinel");
+            keys(&mut ed, "a-bksp");
+            assert_eq!(note_text(&ed, 0), "\rX\nX\r\nsentinel");
+            keys(&mut ed, "as-bksp");
+            assert_eq!(place(&ed), (0, Some(1), 0));
+            keys(&mut ed, "as-bksp");
+            assert_eq!(note_text(&ed, 0), "\r\n\r\nsentinel");
+        }
+    }
+
+    #[test]
+    fn replace_all_in_a_maximum_length_imported_line_keeps_individual_undo() {
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
+        keys(&mut ed, "c-q a x enter y enter");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(MAX_NOTE_BYTES)]);
+        assert_eq!(
+            ed.lines[0].note.as_deref(),
+            Some(&[b'y'; MAX_NOTE_BYTES][..])
+        );
+        keys(&mut ed, "a-bksp");
+        assert!(ed.lines[0].note.as_ref().unwrap().ends_with(b"yyx"));
+        keys(&mut ed, "as-bksp esc a-bksp");
+        assert!(ed.lines[0].note.as_deref() == Some(&[b'x'; MAX_NOTE_BYTES][..]));
+    }
+
     /// Inside a note's window *Search Replace* starts at the cursor, whatever
     /// *Global Search* says, and goes on through the outline from there.
     #[test]
@@ -6248,7 +6307,7 @@ mod tests {
             .take(MAX_NOTE_BYTES)
             .collect();
         ed.lines[0].note = Some(long.clone());
-        let mut back = Editor::from_otl(&ed.to_otl()).expect("the file loads");
+        let mut back = Editor::from_otl(&ed.to_otl().unwrap()).expect("the file loads");
         assert_eq!(back.headlines()[0].note.as_deref(), Some(&long[..]));
         // One character fewer, and one fits again; a second does not.
         let outcomes = keys(&mut back, "f9 del x y esc");
@@ -6257,7 +6316,10 @@ mod tests {
         assert_eq!(note.len(), MAX_NOTE_BYTES);
         assert!(note.starts_with(b"xixty-two"));
         assert_eq!(
-            Editor::from_otl(&back.to_otl()).unwrap().headlines()[0].note,
+            Editor::from_otl(&back.to_otl().unwrap())
+                .unwrap()
+                .headlines()[0]
+                .note,
             Some(note)
         );
     }
@@ -6682,7 +6744,7 @@ mod tests {
             "the outline's undo is another outline's",
         )?;
         // Read back, the open word has what `open` says in its bit 0.
-        let back = Editor::from_otl(&ed.to_otl()).map_err(|e| format!("the file: {e}"))?;
+        let back = Editor::from_otl(&ed.to_otl().unwrap()).map_err(|e| format!("the file: {e}"))?;
         let plain = |h: &Headline| (h.text.clone(), h.note.clone(), h.level, h.open, h.marked);
         let same = back
             .headlines()
@@ -6703,7 +6765,7 @@ mod tests {
         // The cursor's bit is on the first headline in the fixture, as after a load,
         // so the file comes back whole: marks, the note, bit 40h, the open word FFFD
         // and the text ended by 05h.
-        assert_eq!(ed.to_otl(), bytes);
+        assert_eq!(ed.to_otl().unwrap(), bytes);
     }
 
     /// An outline without headlines: nothing to draw, and every command is idle.
@@ -6719,7 +6781,7 @@ mod tests {
         assert!(ed.window().is_empty());
         assert_eq!(ed.line_and_level(), None);
         assert_eq!((ed.cursor_row(), ed.cursor_col()), (0, 0));
-        assert_eq!(ed.to_otl(), file);
+        assert_eq!(ed.to_otl().unwrap(), file);
         assert_eq!(keys(&mut ed, "f10 f10 f10 f2").last(), Some(&Outcome::Save));
     }
 
@@ -7333,7 +7395,7 @@ mod tests {
             let mut ed = Editor::with(lines.clone());
             ed.import_clipboard("keep").unwrap();
             keys(&mut ed, "down right right");
-            let before = ed.to_otl();
+            let before = ed.to_otl().unwrap();
             assert_eq!(ed.move_under_root(5, follow), Some(3));
             assert_eq!(sound(&ed), Ok(()));
             assert_eq!(ed.history.count(), 1);
@@ -7344,16 +7406,16 @@ mod tests {
             assert_eq!(ed.lines[1], lines[4]);
             assert_eq!(ed.lines[3], lines[6]);
             assert_eq!(ed.text_clipboard, [b"keep"]);
-            let after = ed.to_otl();
+            let after = ed.to_otl().unwrap();
             let reopened = Editor::from_otl(&after).unwrap();
             assert_eq!(shape(&reopened), shape(&ed));
             assert!(reopened.lines[5].marked && reopened.lines[7].marked);
             assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
-            assert_eq!(ed.to_otl(), before);
+            assert_eq!(ed.to_otl().unwrap(), before);
             assert_eq!(place(&ed), (1, None, 2));
             assert!(!ed.changed());
             keys(&mut ed, "as-bksp");
-            assert_eq!(ed.to_otl(), after);
+            assert_eq!(ed.to_otl().unwrap(), after);
             assert_eq!(sound(&ed), Ok(()));
         }
     }
@@ -7395,6 +7457,41 @@ mod tests {
         keys(&mut ed, "a-bksp c-k l");
         assert_eq!(ed.move_under_root(1, false), Some(1));
         assert!(ed.lines[1].marked && !ed.changed());
+    }
+
+    #[test]
+    fn deleting_the_other_twin_does_not_replay_edits_on_its_sibling() {
+        let mut ed = dotted(&["Twin", "Twin"]);
+        keys(&mut ed, "c-k l c-y x a-bksp a-bksp");
+        assert_eq!(ed.lines.len(), 2);
+        assert!(ed.lines[0].marked && !ed.lines[1].marked);
+        keys(&mut ed, "c-pgdn c-y");
+        assert!(ed.lines[0].marked);
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+    }
+
+    #[test]
+    fn moving_identical_siblings_inside_a_hoist_tracks_marks_and_jumps() {
+        for (start, command, end) in [(2, "c-down", 4), (4, "c-up", 2)] {
+            let mut ed = dotted(&[
+                "Gap", "Root", ".Twin", "..Child", ".Twin", "..Child", "Tail",
+            ]);
+            ed.go_to_headline(start);
+            ed.go_to_headline(1);
+            keys(&mut ed, "a-[");
+            ed.go_to(start - 1);
+            keys(&mut ed, "c-k l");
+            keys(&mut ed, command);
+            assert_eq!(ed.jumps.back.last().unwrap().head, end);
+            assert!(ed.headlines()[end].marked);
+            assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+            assert_eq!(ed.jumps.back.last().unwrap().head, start);
+            assert!(ed.headlines()[start].marked);
+            keys(&mut ed, "as-bksp a-left");
+            assert_eq!(ed.whole(ed.cur), end);
+            assert!(ed.current().unwrap().marked);
+            assert_eq!(sound(&ed), Ok(()));
+        }
     }
 
     #[test]
@@ -7441,6 +7538,32 @@ mod tests {
         keys(&mut ed, "a-[ a-bksp");
         assert!(ed.hoists.is_empty());
         assert!(ed.current().unwrap().marked && !ed.changed());
+    }
+
+    #[test]
+    fn a_level_change_that_would_wrap_cannot_be_saved_or_exported() {
+        let mut lines: Vec<_> = (0..=32768)
+            .map(|level| Headline::empty(level, false))
+            .collect();
+        lines.push(Headline::empty(0, false));
+        let mut ed = Editor::with(lines);
+        let original = ed.to_otl().unwrap();
+        let tree = crate::format::build_tree(&parse_otl(&original, "cp437").unwrap().recs);
+        assert!(crate::format::serialize_tree_to_otl(&tree, "cp437").unwrap() == original);
+        ed.go_to(32768);
+        keys(&mut ed, "a-enter");
+        assert!(ed.to_otl().is_err());
+        assert!(ed.portion_otl().is_err());
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            Editor::from_otl(&ed.to_otl().unwrap())
+                .unwrap()
+                .lines
+                .last()
+                .unwrap()
+                .level,
+            0
+        );
     }
 
     #[test]
@@ -7602,7 +7725,10 @@ mod tests {
             "red",
         ];
         assert_eq!(shape(&ed), expected);
-        assert_eq!(shape(&Editor::from_otl(&ed.to_otl()).unwrap()), expected);
+        assert_eq!(
+            shape(&Editor::from_otl(&ed.to_otl().unwrap()).unwrap()),
+            expected
+        );
         keys(&mut ed, "a-bksp");
         assert_eq!(ed.hoisted_by(), Some(Filter::Today));
         assert_eq!(in_sight(&ed), ["A @261207", ".red", "B red @261207"]);
@@ -8228,13 +8354,13 @@ mod tests {
     fn retired_insert_keys_leave_the_outline_alone() {
         let mut ed = editor("tab-mid");
         keys(&mut ed, "down right right right");
-        let before = (ed.to_otl(), ed.cursor_place());
+        let before = (ed.to_otl().unwrap(), ed.cursor_place());
         for command in ["c-i", "c-q u", "c-q c-u"] {
             assert!(
                 matches!(keys(&mut ed, command).last(), Some(Outcome::Unknown(_))),
                 "{command}"
             );
-            assert_eq!((ed.to_otl(), ed.cursor_place()), before);
+            assert_eq!((ed.to_otl().unwrap(), ed.cursor_place()), before);
             assert!(!ed.changed());
             assert!(ed.prefix().is_none());
         }
@@ -8361,7 +8487,7 @@ mod tests {
         keys(&mut ed, "esc a-bksp");
         assert_eq!(note_of(&ed).unwrap(), "one two\r\nnext");
         keys(&mut ed, "as-bksp esc");
-        let saved = Editor::from_otl(&ed.to_otl()).unwrap();
+        let saved = Editor::from_otl(&ed.to_otl().unwrap()).unwrap();
         assert_eq!(note_of(&saved).unwrap(), "one\r\nnext");
     }
 
@@ -8444,10 +8570,10 @@ mod tests {
         keys(&mut ed, "text:abc");
         ed.lines[0].note = Some([vec![b'x'; MAX_LINE_CHARS], b"\r\ny".to_vec()].concat());
         keys(&mut ed, "f9 end f10 right");
-        let before = ed.to_otl();
+        let before = ed.to_otl().unwrap();
         assert_eq!(keys(&mut ed, "del"), [Outcome::NoteLineFull]);
         assert_eq!(ed.argument_form(), Form::StreamArg);
-        assert_eq!(ed.to_otl(), before);
+        assert_eq!(ed.to_otl().unwrap(), before);
         let mut viewer = Editor::open(Some(&before), true).unwrap();
         for view in ["", "f9"] {
             keys(&mut viewer, view);
@@ -8487,7 +8613,7 @@ mod tests {
         ed.import_clipboard("hi\nthere").unwrap();
         keys(&mut ed, "ins");
         assert_eq!(note_of(&ed).unwrap(), "hi\r\nthereabc\r\ndef");
-        let mut view = Editor::open(Some(&ed.to_otl()), true).unwrap();
+        let mut view = Editor::open(Some(&ed.to_otl().unwrap()), true).unwrap();
         keys(&mut view, "f10 right");
         assert_eq!(
             keys(&mut view, "kp- as-x"),
@@ -8703,9 +8829,9 @@ mod tests {
         keys(&mut ed, "a-bksp");
         assert!(ed.lines[0].note.is_none());
         ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
-        let before = ed.to_otl();
+        let before = ed.to_otl().unwrap();
         assert!(ed.paste_url(url).is_err());
-        assert_eq!(ed.to_otl(), before);
+        assert_eq!(ed.to_otl().unwrap(), before);
         assert_eq!(ed.text(), b"@wed");
     }
 
@@ -9184,7 +9310,7 @@ mod tests {
                 for key in keys.split_whitespace() {
                     assert_eq!(ed.key(Key::parse(key).unwrap()), Outcome::Done, "{key}");
                 }
-                ed.to_otl()
+                ed.to_otl().unwrap()
             };
             assert_eq!(run(keypad), run(other), "{keypad} and {other}");
             assert_ne!(run(keypad), bytes, "{keypad} changes the outline");
@@ -9599,7 +9725,10 @@ mod tests {
             assert_eq!(shape(&ed), expected, "{position}");
             assert_eq!(ed.cursor_place(), Place::text(cursor, 0));
             assert_eq!(sound(&ed), Ok(()));
-            assert_eq!(shape(&Editor::from_otl(&ed.to_otl()).unwrap()), expected);
+            assert_eq!(
+                shape(&Editor::from_otl(&ed.to_otl().unwrap()).unwrap()),
+                expected
+            );
             keys(&mut ed, "a-bksp");
             assert_eq!(shape(&ed), before);
             keys(&mut ed, "as-bksp");
@@ -9667,7 +9796,7 @@ mod tests {
         keys(&mut ed, "c-pgdn c-y");
         assert_eq!(place(&ed), (2, None, 0));
         assert_eq!(
-            shape(&Editor::from_otl(&ed.to_otl()).unwrap()),
+            shape(&Editor::from_otl(&ed.to_otl().unwrap()).unwrap()),
             ["A", "B", ".child"]
         );
         assert_eq!(
@@ -9832,7 +9961,7 @@ mod tests {
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
         assert_eq!(shape(&ed), whole);
         // The file has the whole outline, and the cursor's headline.
-        let file = Editor::from_otl(&ed.to_otl()).unwrap();
+        let file = Editor::from_otl(&ed.to_otl().unwrap()).unwrap();
         assert_eq!((shape(&file), file.previous), (whole.clone(), Some(5)));
         assert_eq!(keys(&mut ed, "a-]"), [Outcome::Done]);
         assert_eq!((in_sight(&ed), ed.cur, ed.hoists.len()), (whole, 5, 0));
@@ -9961,6 +10090,13 @@ mod tests {
                 "C"
             ]
         );
+    }
+
+    #[test]
+    fn a_longer_branch_cannot_move_down_across_a_hoist_boundary() {
+        let mut ed = dotted(&["A", ".kid", "gap", "B"]);
+        keys(&mut ed, "c-k l down down down c-k l c-k [ c-pgup");
+        assert_eq!(keys(&mut ed, "c-down"), [Outcome::AcrossParts]);
     }
 
     /// A command that would reach from one hoisted part into another is taken
@@ -10095,7 +10231,7 @@ mod tests {
             _ => None,
         };
         let written = |ed: &Editor| {
-            let (otl, headlines) = ed.portion_otl();
+            let (otl, headlines) = ed.portion_otl().unwrap();
             let new = Editor::from_otl(&otl).unwrap();
             assert_eq!(new.lines.len(), headlines);
             assert!(new.lines.iter().all(|h| !h.marked));
@@ -10109,7 +10245,7 @@ mod tests {
         let mut ed = to_hoist();
         keys(&mut ed, "up up up f9 text:a text:note esc up");
         ed.set_changed(false);
-        let before = (ed.to_otl(), shape(&ed));
+        let before = (ed.to_otl().unwrap(), shape(&ed));
         assert_eq!(keys(&mut ed, "c-k w"), [Outcome::Prefix, Outcome::Done]);
         assert_eq!(name(&ed), Some((Portion::Whole, String::new())));
         assert_eq!(keys(&mut ed, "enter"), [Outcome::Done]);
@@ -10124,7 +10260,7 @@ mod tests {
             [Outcome::Write("copy.OTL".to_string())]
         );
         assert_eq!(name(&ed), None);
-        assert_eq!(ed.portion_otl(), (before.0.clone(), 8));
+        assert_eq!(ed.portion_otl().unwrap(), (before.0.clone(), 8));
         assert_eq!(shape(&written(&ed)), before.1);
 
         // The program could not write: the name is asked for again, and what
@@ -10200,7 +10336,7 @@ mod tests {
         // that a save writes, with the cursor's bit on the hoisted headline.
         assert_eq!(shape(&ed), whole);
         assert!(!ed.changed() && ed.history.count() == changes);
-        let back = Editor::from_otl(&ed.to_otl()).unwrap();
+        let back = Editor::from_otl(&ed.to_otl().unwrap()).unwrap();
         assert_eq!((shape(&back), back.previous), (whole, Some(3)));
 
         // The outline's start and end are the hoist's, for moving and for a

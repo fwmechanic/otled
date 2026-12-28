@@ -210,8 +210,7 @@ impl Editor {
     ) -> Result<Pasted, NotPasted> {
         // The note's undo takes the paste back like any other change.
         let h = &mut self.lines[self.cur];
-        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols);
-        note.set_history(std::mem::take(&mut h.note_history));
+        let mut note = h.take_note(self.note_rows, self.note_cols);
         let (step, added) = note.paste_at_end(lines);
         h.note_history = note.take_history();
         let beyond_skplus = match step {

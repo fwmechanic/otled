@@ -88,11 +88,7 @@ impl StartupPicker {
                     // Focus belongs to the terminal. The outline starts with no pending save.
                     app.autosave = std::mem::take(autosave);
                     app.autosave.reset_file();
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .replace(char::is_control, "?");
+                    let name = shown_filename(&path);
                     (PickerNext::Open(Box::new(app)), format!("Opened {name}"))
                 }
                 Err(why) => {
@@ -295,7 +291,7 @@ mod tests {
         assert!(!app.autosave_if_due(edit + Duration::from_secs(29)));
         assert_eq!(fs::read(&path).unwrap(), OUTLINE);
         assert!(app.autosave_if_due(edit + Duration::from_secs(30)));
-        assert_eq!(fs::read(&path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&path).unwrap(), app.ed.to_otl().unwrap());
     }
 
     #[test]

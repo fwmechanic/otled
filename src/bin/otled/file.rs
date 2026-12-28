@@ -235,6 +235,13 @@ impl Access {
     }
 }
 
+pub fn shown_filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(char::is_control, "?")
+}
+
 pub fn is_outline(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("otl"))
@@ -261,10 +268,7 @@ fn outlines_in_where(
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
-                let name = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .replace(char::is_control, "?");
+                let name = shown_filename(&path);
                 return Err(io::Error::new(e.kind(), format!("{name}: {e}")));
             }
         };
@@ -292,23 +296,25 @@ impl OutlineFile {
         // A link is followed, so that a save replaces the file and not the link.
         let kept = Access::kept_path(path.as_ref());
         let path = versions::outline_path(path.as_ref())?;
+        let file = Self::read_locked(kept, path)?;
+        let bytes = file.seen.as_ref().map(|old| old.bytes.clone());
+        Ok((file, bytes))
+    }
+
+    fn read_locked(kept: bool, path: PathBuf) -> io::Result<Self> {
         let access = if kept {
             Access::KeptVersion
         } else {
             Access::open(&path)
         };
         let seen = read_disk(&path)?;
-        let bytes = seen.as_ref().map(|old| old.bytes.clone());
-        Ok((
-            OutlineFile {
-                access,
-                path,
-                seen,
-                observed_mode: None,
-                asked: None,
-            },
-            bytes,
-        ))
+        Ok(Self {
+            access,
+            path,
+            seen,
+            observed_mode: None,
+            asked: None,
+        })
     }
 
     // A writer may have replaced the file since this session read it.
@@ -340,23 +346,14 @@ impl OutlineFile {
     /// Lock and read an existing outline, checking its existence and type
     /// first so a missing entry leaves no sidecar behind.
     fn lock_existing(kept: bool, resolved: PathBuf) -> io::Result<(OutlineFile, Vec<u8>)> {
-        let access = if kept {
-            Access::KeptVersion
-        } else {
-            Access::open(&resolved)
-        };
-        let seen = read_disk(&resolved)?.ok_or(io::ErrorKind::NotFound)?;
-        let bytes = seen.bytes.clone();
-        Ok((
-            OutlineFile {
-                access,
-                path: resolved,
-                seen: Some(seen),
-                observed_mode: None,
-                asked: None,
-            },
-            bytes,
-        ))
+        let file = Self::read_locked(kept, resolved)?;
+        let bytes = file
+            .seen
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
+            .bytes
+            .clone();
+        Ok((file, bytes))
     }
 
     /// Open a path that must already name a regular outline.
@@ -484,16 +481,38 @@ impl OutlineFile {
 
     /// Hold this writer and its exact observed contents through confirmation.
     pub fn export_target(&self, path: &Path) -> io::Result<Self> {
-        let (target, bytes) = self.open_other(path)?;
+        let (target, _) = self.open_other(path)?;
         if target.is_kept() {
             return Err(io::Error::other("Cannot overwrite a kept version"));
         }
         if let Some(reason) = target.read_only_reason() {
             return Err(io::Error::other(reason.to_owned()));
         }
-        otl::format::parse_otl(&bytes, "cp437")
-            .map_err(|_| io::Error::other("Destination is not an outline"))?;
+        target.check_export()?;
         Ok(target)
+    }
+
+    // A rename in a writable directory can otherwise replace even a read-only
+    // file. Check both the mode and the caller's access before asking.
+    fn check_export(&self) -> io::Result<()> {
+        let disk = self
+            .asked
+            .as_ref()
+            .unwrap_or(&self.seen)
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?;
+        if disk.meta.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.check_write_access()?;
+        otl::format::parse_otl(&disk.bytes, "cp437")
+            .map_err(|_| io::Error::other("Destination is not an outline"))?;
+        Ok(())
+    }
+
+    fn check_write_access(&self) -> io::Result<()> {
+        use rustix::fs::{accessat, Access, AtFlags, CWD};
+        accessat(CWD, &self.path, Access::WRITE_OK, AtFlags::EACCESS).map_err(Into::into)
     }
 
     pub fn overwrite_export(
@@ -509,7 +528,12 @@ impl OutlineFile {
         {
             return Err(io::Error::other("Export destination changed"));
         }
-        target.save_with_mode(bytes, false, self.source_mode()?)
+        target.check_write_access()?;
+        let result = target.save_with_mode(bytes, true, self.source_mode()?)?;
+        if result == Save::Changed {
+            target.check_export()?;
+        }
+        Ok(result)
     }
 
     /// Write a new file. One that is there already is not written over: that
@@ -602,6 +626,12 @@ impl OutlineFile {
         self.save_with_mode(bytes, confirmed, None)
     }
 
+    fn conflict(&mut self, current: Option<Disk>) -> Save {
+        self.observed_mode = self.mode(current.as_ref().map(|disk| &disk.meta));
+        self.asked = Some(current);
+        Save::Changed
+    }
+
     fn save_with_mode(
         &mut self,
         bytes: &[u8],
@@ -633,7 +663,11 @@ impl OutlineFile {
         })?;
         dir.lock()?;
         let old = read_disk(&self.path)?;
-        self.observed_mode = self.mode(old.as_ref().map(|disk| &disk.meta));
+        self.observed_mode = self
+            .mode(old.as_ref().map(|disk| &disk.meta))
+            .into_iter()
+            .chain(limit)
+            .reduce(|a, b| a & b);
         let asked = self.asked.take();
         let expected = if confirmed {
             asked.as_ref().unwrap_or(&self.seen)
@@ -641,14 +675,9 @@ impl OutlineFile {
             &self.seen
         };
         if &old != expected {
-            self.asked = Some(old);
-            return Ok(Save::Changed);
+            return Ok(self.conflict(old));
         }
-        let mode = self
-            .mode(old.as_ref().map(|old| &old.meta))
-            .into_iter()
-            .chain(limit)
-            .reduce(|a, b| a & b);
+        let mode = self.observed_mode;
         if old.as_ref().is_some_and(|old| {
             old.bytes == bytes && mode == Some(old.meta.permissions().mode() & 0o777)
         }) {
@@ -667,8 +696,7 @@ impl OutlineFile {
             // Other programs may write without taking our directory lock.
             let current = read_disk(&self.path)?;
             if current != old {
-                self.asked = Some(current);
-                return Ok(Save::Changed);
+                return Ok(self.conflict(current));
             }
             let mut saved = Save::Saved;
             if let Some(previous) = &old {
@@ -676,8 +704,7 @@ impl OutlineFile {
                     Ok(true) => saved = self.finish_swap(&tmp, previous),
                     Ok(false) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        self.asked = Some(read_disk(&self.path)?);
-                        return Ok(Save::Changed);
+                        return Ok(self.conflict(read_disk(&self.path)?));
                     }
                     Err(e) => return Err(e),
                 }
@@ -686,8 +713,7 @@ impl OutlineFile {
                 match publish_new(&tmp, &self.path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        self.asked = Some(read_disk(&self.path)?);
-                        return Ok(Save::Changed);
+                        return Ok(self.conflict(read_disk(&self.path)?));
                     }
                     Err(e) => return Err(e),
                 }

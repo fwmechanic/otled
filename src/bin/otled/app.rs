@@ -1,9 +1,10 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
-use crate::file::{is_outline, OutlineFile, Save};
+use crate::file::{is_outline, shown_filename, OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::command::{Command as EditorCommand, Form};
+use otl::format::MAX_TEXT_CHARS;
 use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
@@ -85,9 +86,9 @@ enum Asking {
     Displaced(String),
     /// The file is no longer what otled read or wrote.
     Overwrite(AfterSave),
-    /// `f2` on a WikiWord that no headline begins with (`App::wiki_word`):
+    /// `f2` on a WikiWord that no headline begins with:
     /// Y makes the headline, at the outline's end.
-    MakeHeadline,
+    MakeHeadline(String),
 }
 
 /// Keep the destination with each row, separate from its display text.
@@ -135,11 +136,7 @@ fn outline_choices(
     let mut items: Vec<_> = paths
         .into_iter()
         .map(|(path, modified)| {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .replace(char::is_control, "?");
+            let name = shown_filename(&path);
             Listed::Outline(path, name, modified)
         })
         .collect();
@@ -416,8 +413,73 @@ fn own_plain(c: char) -> Option<&'static str> {
 /// space or an ellipsis is what it was, to the reader.
 const QUIET: [&str; 6] = ["\"", "'", "-", " ", "", "..."];
 
-/// How long `iconv` has to answer.
-const PLAIN_WAIT: Duration = Duration::from_secs(2);
+/// The clipboard provider and iconv share one deadline for all pipe I/O
+/// and process exit. A process can close its pipes long before it exits.
+const HELPER_WAIT: Duration = Duration::from_secs(2);
+
+fn helper(command: &mut Command, input: Option<String>, wait: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + wait;
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (send, recv) = mpsc::channel();
+    std::thread::spawn(move || {
+        let read = std::thread::scope(|scope| -> io::Result<_> {
+            let write = scope.spawn(move || match (stdin, input) {
+                (Some(mut pipe), Some(text)) => pipe.write_all(text.as_bytes()),
+                _ => Ok(()),
+            });
+            let error = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                stderr.read_to_end(&mut bytes).map(|_| bytes)
+            });
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            write.join().unwrap()?;
+            Ok((bytes, error.join().unwrap()?))
+        });
+        let _ = send.send(read);
+    });
+    let result = (|| {
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let (bytes, why) = recv
+            .recv_timeout(remaining())
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(bytes)
+                } else {
+                    Err(io::Error::other(
+                        String::from_utf8_lossy(&why)
+                            .lines()
+                            .next()
+                            .unwrap_or("failed")
+                            .to_owned(),
+                    ))
+                };
+            }
+            if remaining().is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(remaining().min(Duration::from_millis(2)));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
 
 /// The plain forms of characters, from `iconv`, the C library's own tool,
 /// which every Linux has. It is asked to write the characters in ASCII as
@@ -427,31 +489,13 @@ const PLAIN_WAIT: Duration = Duration::from_secs(2);
 /// the locale that otled was started in. Nothing if it is not there, gives
 /// no answer in time, or answers with other than one line for each.
 fn iconv_plain(chars: &[char]) -> Option<Vec<String>> {
-    let mut child = Command::new("iconv")
-        .args(["-f", "UTF-8", "-t", "ASCII//TRANSLIT"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let (mut ask, mut out) = (child.stdin.take()?, child.stdout.take()?);
     let asked: String = chars.iter().flat_map(|&c| [c, '\n']).collect();
-    // Writing ends with the pipe closed, which is what iconv waits for.
-    std::thread::spawn(move || ask.write_all(asked.as_bytes()));
-    let (done, read) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let all = out.read_to_end(&mut text).is_ok();
-        let _ = done.send((all, text));
-    });
-    let answer = read.recv_timeout(PLAIN_WAIT);
-    if answer.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    let (true, text) = answer.ok()? else {
-        return None;
-    };
+    let text = helper(
+        Command::new("iconv").args(["-f", "UTF-8", "-t", "ASCII//TRANSLIT"]),
+        Some(asked),
+        HELPER_WAIT,
+    )
+    .ok()?;
     let text = String::from_utf8(text).ok()?;
     let mut forms: Vec<String> = text.split('\n').map(str::to_string).collect();
     // A line for each, and nothing behind the last line's end.
@@ -481,11 +525,13 @@ fn open_keylog(path: &Path) -> io::Result<std::fs::File> {
         .mode(0o600)
         .create(true)
         .append(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "key logs contain headline text; use an owner-only file (chmod 600)",
+            "key logs contain headline text; use an owner-only regular file (chmod 600)",
         ));
     }
     Ok(file)
@@ -543,53 +589,26 @@ fn log_line(
     )
 }
 
-/// How long the desktop's tool has to hand the clipboard over.
-#[cfg_attr(test, allow(dead_code))]
-const CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
-
 /// Desktop text for Ctrl+V and Alt+Y via `wl-paste`, the Wayland desktop's
 /// tool for it. A terminal takes a text for the clipboard but does not hand
 /// the clipboard over (WezTerm answers no OSC 52 query). The tool reads from
 /// the program that owns the clipboard, which may never answer: it gets
-/// `CLIPBOARD_WAIT` and no more.
+/// `HELPER_WAIT` and no more.
 #[cfg_attr(test, allow(dead_code))]
 fn wl_paste() -> Result<String, String> {
-    let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("wl-paste: {e}"))?;
-    let (mut out, mut err) = match (child.stdout.take(), child.stderr.take()) {
-        (Some(out), Some(err)) => (out, err),
-        _ => return Err("wl-paste: no pipe".to_string()),
-    };
-    let (done, read) = mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut text, mut why) = (Vec::new(), Vec::new());
-        let all = out.read_to_end(&mut text).is_ok() && err.read_to_end(&mut why).is_ok();
-        let _ = done.send((all, text, why));
-    });
-    let answer = read.recv_timeout(CLIPBOARD_WAIT);
-    if answer.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|e| format!("wl-paste: {e}"))?;
-    match answer {
-        Ok((true, text, _)) if status.success() => {
-            String::from_utf8(text).map_err(|_| "the clipboard holds no text".to_string())
+    let bytes = helper(
+        Command::new("wl-paste").args(["--no-newline", "--type", "text"]),
+        None,
+        HELPER_WAIT,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            "wl-paste got no answer".to_owned()
+        } else {
+            format!("wl-paste: {e}")
         }
-        // What the tool says: "Nothing is copied", or that it found no desktop.
-        Ok((_, _, why)) => {
-            let why = String::from_utf8_lossy(&why);
-            Err(format!(
-                "wl-paste: {}",
-                why.lines().next().unwrap_or("failed")
-            ))
-        }
-        Err(_) => Err("wl-paste got no answer".to_string()),
-    }
+    })?;
+    String::from_utf8(bytes).map_err(|_| "the clipboard holds no text".to_string())
 }
 
 /// The mark of a closed headline as it is drawn. The library has SKPlus's own
@@ -965,8 +984,6 @@ pub struct App {
     lost_page: usize,
     query_review: Option<QueryReview>,
     url_rules: Option<PathBuf>,
-    /// The WikiWord that has no headline, while `Asking::MakeHeadline` is open.
-    wiki_word: Option<String>,
     /// What opens a URL: the desktop, through xdg-open.
     opener: Opener,
     /// The home folder, for a path that starts with `~/`.
@@ -1063,14 +1080,14 @@ impl Startup {
 
 /// Open the outline chosen in a startup picker.
 fn open_selected(path: &Path, indent: usize) -> Result<App, String> {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .replace(char::is_control, "?");
+    let name = shown_filename(path);
     let cannot = |e: io::Error| format!("Cannot open {name}: {e}");
     let (file, bytes) = OutlineFile::open_existing(path).map_err(cannot)?;
-    let mut app = App::new(Some(&bytes), file).map_err(cannot)?;
+    configured_app(Some(&bytes), file, indent).map_err(cannot)
+}
+
+fn configured_app(bytes: Option<&[u8]>, file: OutlineFile, indent: usize) -> io::Result<App> {
+    let mut app = App::new(bytes, file)?;
     app.ed.set_indent(indent);
     app.url_rules = url_rules::path(
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
@@ -1123,12 +1140,8 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
         return run_directory(name, indent);
     }
     let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
-    let mut app = App::new(bytes.as_deref(), file).map_err(|e| format!("{name}: {e}"))?;
-    app.ed.set_indent(indent);
-    app.url_rules = url_rules::path(
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-        std::env::var_os("HOME").map(PathBuf::from),
-    );
+    let mut app =
+        configured_app(bytes.as_deref(), file, indent).map_err(|e| format!("{name}: {e}"))?;
 
     let session = Session::start(true)?;
     let (colors, early) = session.colors();
@@ -1171,7 +1184,6 @@ impl App {
             lost_page: 1,
             query_review: None,
             url_rules: None,
-            wiki_word: None,
             // No test ever reaches the desktop: each gives its own opener and
             // its own clipboard.
             #[cfg(not(test))]
@@ -1314,8 +1326,7 @@ impl App {
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Displaced(path) => format!("Saved. Other edit kept at {path}  Esc closes"),
             Asking::Overwrite(_) => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
-            Asking::MakeHeadline => {
-                let word = self.wiki_word.as_deref().unwrap_or_default();
+            Asking::MakeHeadline(word) => {
                 format!("No headline begins with {word}. Make one? (Y/N)")
             }
         }
@@ -1513,8 +1524,7 @@ impl App {
                 (Asking::Export { name, .. }, false) => self.ed.ask_write(&name),
                 (Asking::Abandon, true) => self.leaving = true,
                 (Asking::Overwrite(after), true) => self.save(after, true),
-                (Asking::MakeHeadline, true) => {
-                    let word = self.wiki_word.take().unwrap_or_default();
+                (Asking::MakeHeadline(word), true) => {
                     self.ed.make_headline(&word);
                     self.say(format!("Made the headline {word}, at the outline's end"));
                 }
@@ -1649,7 +1659,7 @@ impl App {
             Outcome::PartsFirst => self.refuse("A part's first headline stays on the top level"),
             Outcome::NoPlaceBack => self.refuse("No place to go back to"),
             Outcome::NoPlaceAhead => self.refuse("No place to go forward to"),
-            Outcome::Full => self.refuse("A headline holds 254 characters"),
+            Outcome::Full => self.refuse(format!("A headline holds {MAX_TEXT_CHARS} characters")),
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
             )),
@@ -1660,7 +1670,9 @@ impl App {
             Outcome::NoSuchChar(c) => {
                 self.refuse(format!("An .OTL file cannot hold the character {c}"))
             }
-            Outcome::ReplaceFull => self.refuse("Not replaced: a headline holds 254 characters"),
+            Outcome::ReplaceFull => self.refuse(format!(
+                "Not replaced: a headline holds {MAX_TEXT_CHARS} characters"
+            )),
             Outcome::ReplaceLineFull => self.refuse(format!(
                 "Not replaced: a line of a note holds {MAX_LINE_CHARS} characters"
             )),
@@ -1683,7 +1695,9 @@ impl App {
         }
         // A word that was to become a date, and stayed as it is.
         if self.ed.date_unfit() && self.message.is_empty() {
-            self.refuse("No room for the date: a headline holds 254 characters");
+            self.refuse(format!(
+                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
+            ));
         }
     }
 
@@ -1697,16 +1711,24 @@ impl App {
             Ok(beside) => beside.to_string_lossy().into_owned(),
             Err(_) => shown_name(&path.to_string_lossy(), &self.home),
         };
-        let (otl, headlines) = self.ed.portion_otl();
-        let result = match confirmed {
-            Some(mut file) => self.file.overwrite_export(&path, &mut file, &otl),
+        let (otl, headlines) = match self.ed.portion_otl() {
+            Ok(part) => part,
+            Err(e) => {
+                self.ed.ask_write(name);
+                return self.refuse(format!("Not written: {shown}: {e}"));
+            }
+        };
+        let mut confirmed = confirmed;
+        let result = match &mut confirmed {
+            Some(file) => self.file.overwrite_export(&path, file, &otl),
             None => match self.file.write_new(&path, &otl) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Save::Changed),
                 other => other.map(|()| Save::Saved),
             },
         };
         let error = match result {
-            Ok(Save::Changed) => match self.file.export_target(&path) {
+            Ok(Save::Changed) => match confirmed.map_or_else(|| self.file.export_target(&path), Ok)
+            {
                 Ok(file) => {
                     self.asking = Some(Asking::Export {
                         name: name.into(),
@@ -1717,12 +1739,7 @@ impl App {
                 }
                 Err(e) => e,
             },
-            Ok(Save::SavedWithConcurrentVersion(kept)) => {
-                return self.say(format!(
-                    "Wrote {shown}. Concurrent edit kept at {}",
-                    kept.display()
-                ))
-            }
+            Ok(Save::SavedWithConcurrentVersion(kept)) => return self.displaced(&kept),
             Ok(Save::Saved) => {
                 let count = if headlines == 1 {
                     "1 headline".into()
@@ -1965,12 +1982,11 @@ impl App {
                 self.ed.go_to_headline(*at);
             }
             [] if self.file.read_only_reason().is_some() => self.refuse_read_only(),
-            [] if wiki.word.chars().count() > otl::format::MAX_TEXT_CHARS => {
-                self.refuse("A headline holds 254 characters")
+            [] if wiki.word.chars().count() > MAX_TEXT_CHARS => {
+                self.refuse(format!("A headline holds {MAX_TEXT_CHARS} characters"))
             }
             [] => {
-                self.wiki_word = Some(wiki.word);
-                self.asking = Some(Asking::MakeHeadline);
+                self.asking = Some(Asking::MakeHeadline(wiki.word));
             }
             _ => {
                 let listed = |(at, text)| Listed::Headline(at, text);
@@ -2043,14 +2059,18 @@ impl App {
         );
     }
 
+    fn displaced(&mut self, path: &Path) {
+        self.message.clear();
+        let relative = path.strip_prefix(self.file.folder()).unwrap_or(path);
+        let shown = relative.to_string_lossy().replace(char::is_control, "?");
+        self.asking = Some(Asking::Displaced(shown));
+    }
+
     fn saved(&mut self, automatic: bool, displaced: Option<&Path>) {
         self.ed.set_changed(false);
         self.autosave.reset_file();
         if let Some(path) = displaced {
-            self.message.clear();
-            let relative = path.strip_prefix(self.file.folder()).unwrap_or(path);
-            let shown = relative.to_string_lossy().replace(char::is_control, "?");
-            self.asking = Some(Asking::Displaced(shown));
+            self.displaced(path);
         } else if !automatic {
             self.say("Saved");
         }
@@ -2071,7 +2091,7 @@ impl App {
                     Some(next)
                 }
                 Err(e) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = shown_filename(path);
                     return self
                         .refuse(format!("Cannot open {name}: {e}").replace(char::is_control, "?"));
                 }
@@ -2081,7 +2101,9 @@ impl App {
         };
 
         if self.ed.date_unfit() {
-            return self.refuse("No room for the date: a headline holds 254 characters");
+            return self.refuse(format!(
+                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
+            ));
         }
         // Like Ctrl+4, switching writes only an edited outline. Explicit saves
         // also write cursor and fold changes, even with no changed dot.
@@ -2112,7 +2134,10 @@ impl App {
                 ));
             }
             let automatic = after == AfterSave::Automatic;
-            let result = self.file.save(&self.ed.to_otl(), confirmed && !automatic);
+            let result = self
+                .ed
+                .to_otl()
+                .and_then(|bytes| self.file.save(&bytes, confirmed && !automatic));
             match result {
                 Ok(Save::Changed) if automatic => {
                     return self.pause_autosave("File changed on disk");
@@ -2245,7 +2270,7 @@ mod tests {
         let (mut writer, scratch) = app("two-sessions");
         // Start the viewer on an unexpanded date word.
         writer.ed.paste("@tomorrow ").unwrap();
-        let seed = writer.ed.to_otl();
+        let seed = writer.ed.to_otl().unwrap();
         assert_eq!(writer.file.save(&seed, false).unwrap(), Save::Saved);
         let (file, bytes) = OutlineFile::open(scratch.path.to_str().unwrap()).unwrap();
         let mut view = App::new(bytes.as_deref(), file).unwrap();
@@ -2324,14 +2349,34 @@ mod tests {
     #[test]
     fn a_paste_while_choosing_a_filter_leaves_the_outline_alone() {
         let (mut app, _scratch) = app("filter-paste");
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         keys(&mut app, "a-f");
         for text in ["hidden", "https://example.test"] {
             app.paste(text);
             assert!(app.filters.is_some() && app.asking.is_none());
-            assert_eq!(app.ed.to_otl(), before);
+            assert_eq!(app.ed.to_otl().unwrap(), before);
             assert!(!app.ed.changed());
         }
+    }
+
+    #[test]
+    fn helpers_drain_both_pipes_check_exit_status_and_time_out_after_eof() {
+        let run = |script: &str, wait| helper(Command::new("sh").args(["-c", script]), None, wait);
+        assert_eq!(
+            run("head -c 262144 /dev/zero >&2; printf ok", HELPER_WAIT).unwrap(),
+            b"ok"
+        );
+        assert_eq!(
+            run(r"printf '\377' >&2; printf ok", HELPER_WAIT).unwrap(),
+            b"ok"
+        );
+        assert!(run("printf ok; exit 1", HELPER_WAIT).is_err());
+        assert_eq!(
+            run("exec 1>&- 2>&-; exec sleep 3", Duration::from_millis(100))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[test]
@@ -2341,6 +2386,17 @@ mod tests {
         let log = open_keylog(&path).unwrap();
         assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
         drop(log);
+        let link = scratch.dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_keylog(&link).is_err());
+        let fifo = scratch.dir.join("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        assert!(open_keylog(&fifo).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             open_keylog(&path).unwrap_err().kind(),
@@ -2668,7 +2724,7 @@ mod tests {
         keys(&mut app, "f10");
         assert!(draw(&mut app, 80, 6).rows[0].contains("F6 saves the outline"));
         keys(&mut app, "f6");
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl().unwrap());
         assert!(!app.leaving);
     }
 
@@ -2915,7 +2971,7 @@ mod tests {
         // B mid has a note and a literal pointer. Its child is done and
         // its grandchild is still unfinished.
         keys(&mut app, "down f9 n esc ► down a-x up c-kp-");
-        let closed = app.ed.to_otl();
+        let closed = app.ed.to_otl().unwrap();
         for colors in [Some(DARK), Some(LIGHT), None] {
             app.look = Look::new(colors);
             let (buffer, _) = cells(&mut app, 50, 10);
@@ -2929,7 +2985,7 @@ mod tests {
             assert_eq!(at(5).symbol(), "►");
             assert_eq!(at(5).fg, Color::Reset);
             assert!(!at(5).modifier.contains(Modifier::DIM));
-            assert_eq!(app.ed.to_otl(), closed);
+            assert_eq!(app.ed.to_otl().unwrap(), closed);
         }
         keys(&mut app, "up");
         let (buffer, _) = cells(&mut app, 50, 10);
@@ -3224,7 +3280,7 @@ mod tests {
         assert_eq!(app.ed.typing().unwrap().pos, 2);
         assert!(app.ed.headlines()[2].open);
         keys(&mut app, "c-k d");
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl().unwrap());
         assert!(!app.ed.changed());
     }
 
@@ -3254,12 +3310,12 @@ mod tests {
     fn root_picker_does_not_expand_a_date_on_cancel_or_no_op() {
         let (mut app, _scratch) = app("root-date");
         keys(&mut app, "down down down down end space @ w e d");
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         keys(&mut app, "a-m esc");
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
         keys(&mut app, "a-m enter");
         assert!(app.message.contains("Already"));
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
     }
 
     #[test]
@@ -3374,10 +3430,10 @@ mod tests {
         for width in [20, 30, 40] {
             assert!(draw(&mut app, width, 8).rows[0].contains("Del line+note? Y/N"));
         }
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         app.paste("yes");
         keys(&mut app, "c-y enter n");
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
         assert!(app.ed.notice().is_none());
         keys(&mut app, "c-kp- c-y");
         assert!(draw(&mut app, 80, 8).rows[0]
@@ -3413,7 +3469,7 @@ mod tests {
         keys(&mut app, "! c-4");
         assert!(app.leaving);
         let saved = fs::read(&scratch.path).unwrap();
-        assert_eq!(saved, app.ed.to_otl());
+        assert_eq!(saved, app.ed.to_otl().unwrap());
         assert_eq!(
             Editor::from_otl(&saved).unwrap().headlines()[0].text,
             b"Note !A top"
@@ -3524,7 +3580,7 @@ mod tests {
         assert_eq!(app.message, "Wrote 7 headlines to copy.OTL");
         assert!(!app.refused && app.ed.prompt().is_none() && !app.ed.changed());
         let copy = read("copy.OTL");
-        assert_eq!(copy, app.ed.to_otl());
+        assert_eq!(copy, app.ed.to_otl().unwrap());
 
         // Declining leaves the original file intact and restores the field.
         keys(&mut app, "down c-k w c o p y enter");
@@ -3539,7 +3595,7 @@ mod tests {
         );
         keys(&mut app, "enter");
         assert_eq!(app.message, "Wrote 7 headlines to copy2.OTL");
-        assert_eq!(read("copy2.OTL"), app.ed.to_otl());
+        assert_eq!(read("copy2.OTL"), app.ed.to_otl().unwrap());
 
         // A hoisted headline: it and those under it. A folder that is not
         // there is not made: the name is asked for again.
@@ -3773,7 +3829,7 @@ mod tests {
             "Pasted 500 lines into the note (over 8192 bytes: SKPlus would cut it there)"
         );
         // While the list of keys is up, or a question is open, a paste does nothing.
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         keys(&mut app, "f1");
         app.paste("zzz");
         assert_eq!(app.help, Some(0));
@@ -3782,7 +3838,7 @@ mod tests {
         app.paste("y");
         assert!(matches!(app.asking, Some(Asking::Abandon)));
         assert!(!app.leaving);
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
         // With a note's window open it goes in at the cursor, and shows.
         keys(&mut app, "n f9");
         app.paste("in the note\n");
@@ -4171,7 +4227,7 @@ mod tests {
         let (mut app, scratch) = app("open-priority");
         let opened = opened(&mut app);
         keys(&mut app, "end space W i k i W o r d left f2");
-        assert!(matches!(app.asking, Some(Asking::MakeHeadline)));
+        assert!(matches!(app.asking, Some(Asking::MakeHeadline(_))));
         keys(&mut app, "n");
         app.ed.paste_url("https://note.example").unwrap();
         keys(&mut app, "f2");
@@ -4677,7 +4733,7 @@ mod tests {
         keys(&mut app, "down end");
         app.paste(" NewLink @!");
         keys(&mut app, "c-kp- up");
-        let closed = app.ed.to_otl();
+        let closed = app.ed.to_otl().unwrap();
         for (colors, dim) in [
             (Some(DARK), Color::Rgb(0x74, 0x74, 0x74)),
             (Some(LIGHT), Color::Rgb(0x9a, 0xa6, 0xa5)),
@@ -4696,7 +4752,7 @@ mod tests {
             assert!(!at(11).modifier.contains(Modifier::DIM));
             assert_eq!(at(19).fg, Color::Cyan);
             assert!(!at(19).modifier.contains(Modifier::DIM));
-            assert_eq!(app.ed.to_otl(), closed);
+            assert_eq!(app.ed.to_otl().unwrap(), closed);
         }
         keys(&mut app, "down c-kp+");
         assert!(!app.ed.window()[1].dimmed);
@@ -5436,7 +5492,7 @@ mod tests {
         // No headline begins with the word, and the note has no URL: `f2`
         // asks, and Y makes the headline at the outline's end.
         keys(&mut app, "end space P d F f2");
-        assert!(matches!(app.asking, Some(Asking::MakeHeadline)));
+        assert!(matches!(app.asking, Some(Asking::MakeHeadline(_))));
         let rows = draw(&mut app, 70, 12).rows;
         assert!(
             rows[0].contains("No headline begins with PdF. Make one? (Y/N)"),
@@ -5965,7 +6021,7 @@ mod tests {
         assert!(app.choices.is_none() && !app.leaving && app.ed.note().is_some());
         assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"x"[..]));
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        let edited = app.ed.to_otl();
+        let edited = app.ed.to_otl().unwrap();
         keys(&mut app, "c-o end home down enter");
         assert!(app.name.ends_with("middle.OtL"));
         assert_eq!(fs::read(&scratch.path).unwrap(), edited);
@@ -6047,7 +6103,7 @@ mod tests {
         let target = scratch.dir.join("bad.OTL");
         fs::write(&target, b"invalid").unwrap();
         keys(&mut app, "x");
-        let edited = app.ed.to_otl();
+        let edited = app.ed.to_otl().unwrap();
         for name in [
             "T.OTL",
             "missing.OTL",
@@ -6059,7 +6115,7 @@ mod tests {
             app.paste(name);
             keys(&mut app, "c-o");
             assert!(app.refused && app.ed.changed(), "{name}");
-            assert_eq!(app.ed.to_otl(), edited);
+            assert_eq!(app.ed.to_otl().unwrap(), edited);
             assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         }
         assert!(!scratch.dir.join("missing.OTL").exists());
@@ -6068,7 +6124,7 @@ mod tests {
         keys(&mut app, "c-o enter");
         assert!(app.refused && app.message.contains("Not saved"));
         assert!(app.ed.changed() && app.name == "T.OTL");
-        assert_eq!(app.ed.to_otl(), edited);
+        assert_eq!(app.ed.to_otl().unwrap(), edited);
         assert!(OutlineFile::open(&scratch.path)
             .unwrap()
             .0
@@ -6103,7 +6159,7 @@ mod tests {
         keys(&mut app, "c-o enter");
         let mut fresh = Editor::new();
         fresh.paste("new target").unwrap();
-        fs::write(&other, fresh.to_otl()).unwrap();
+        fs::write(&other, fresh.to_otl().unwrap()).unwrap();
         keys(&mut app, "y");
         assert_eq!(app.ed.current().unwrap().text, b"new target");
         assert_eq!(scratch.kept(), [b"outside".to_vec()]);
@@ -6223,14 +6279,14 @@ mod tests {
         keys(&mut app, "c-kp- f10 f10 f10 f2");
         assert!(!app.leaving);
         assert_eq!(app.message, "Saved");
-        let first = app.ed.to_otl();
+        let first = app.ed.to_otl().unwrap();
         assert_eq!(fs::read(&scratch.path).unwrap(), first);
         assert_ne!(first, OUTLINE);
         assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
         // c-k d is the same command. Every save keeps the version it replaces,
         // also one that differs only in where the cursor is.
         keys(&mut app, "down c-k d");
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl().unwrap());
         assert_eq!(scratch.kept(), [OUTLINE.to_vec(), first.clone()]);
         // Triple Arg + F2 also saves. Identical bytes do not create a backup.
         keys(&mut app, "kp-center kp-center kp-center f2");
@@ -6244,7 +6300,7 @@ mod tests {
         keys(&mut app, "f9 x f10 f10 f10 f2");
         let saved = fs::read(&scratch.path).unwrap();
         assert_ne!(saved, OUTLINE);
-        assert_eq!(saved, app.ed.to_otl());
+        assert_eq!(saved, app.ed.to_otl().unwrap());
         assert!(!app.ed.changed() && app.ed.note().is_some());
 
         keys(&mut app, "y a-bksp");
@@ -6253,7 +6309,7 @@ mod tests {
         assert!(app.ed.headlines()[0].note.is_none());
         assert!(app.ed.changed());
         keys(&mut app, "as-bksp");
-        assert_eq!(app.ed.to_otl(), saved);
+        assert_eq!(app.ed.to_otl().unwrap(), saved);
         assert!(!app.ed.changed());
     }
 
@@ -6263,7 +6319,7 @@ mod tests {
             let (mut app, scratch) = app(name);
             keys(&mut app, "home x c-k d a-bksp x y");
             keys(&mut app, suffix);
-            let wanted = app.ed.to_otl();
+            let wanted = app.ed.to_otl().unwrap();
             assert!(app.ed.current().unwrap().text.starts_with(b"xy"));
             keys(&mut app, "c-4");
             assert!(app.leaving);
@@ -6359,7 +6415,10 @@ mod tests {
         let (mut changed, scratch) = app("exit-changed");
         keys(&mut changed, "c-kp- x c-4");
         assert!(changed.leaving);
-        assert_eq!(fs::read(&scratch.path).unwrap(), changed.ed.to_otl());
+        assert_eq!(
+            fs::read(&scratch.path).unwrap(),
+            changed.ed.to_otl().unwrap()
+        );
         assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
     }
 
@@ -6431,7 +6490,7 @@ mod tests {
         assert!(!app.leaving && app.asking.is_none() && app.ed.changed());
         keys(&mut app, "c-4 y");
         assert!(app.leaving);
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl().unwrap());
         // What the other one wrote is kept as the version this save replaced.
         assert_eq!(
             scratch.kept(),
@@ -6439,11 +6498,45 @@ mod tests {
         );
     }
     #[test]
+    fn export_preserves_private_modes_and_rejects_read_only_or_invalid_retries() {
+        let (mut app, scratch) = app("export-permissions");
+        let path = scratch.dir.join("b.OTL");
+        let old = Editor::new().to_otl().unwrap();
+        fs::write(&path, &old).unwrap();
+        let mode = |m| fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o400);
+        keys(&mut app, "x c-k w b enter");
+        assert!(app.refused && app.asking.is_none());
+        mode(0o600);
+        keys(&mut app, "enter");
+        assert!(matches!(app.asking, Some(Asking::Export { .. })));
+        mode(0o644);
+        keys(&mut app, "y");
+        assert!(matches!(app.asking, Some(Asking::Export { .. })));
+        assert_eq!(fs::read(&path).unwrap(), old);
+        keys(&mut app, "y");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        keys(&mut app, "c-k w b enter");
+        mode(0o400);
+        keys(&mut app, "y");
+        assert!(app.refused && app.asking.is_none());
+        mode(0o600);
+        keys(&mut app, "enter");
+        fs::write(&path, b"invalid").unwrap();
+        keys(&mut app, "y");
+        assert!(app.refused && app.asking.is_none());
+        assert_eq!(fs::read(path).unwrap(), b"invalid");
+    }
+
+    #[test]
     fn overwriting_an_export_rechecks_the_version_and_backs_it_up() {
         let (mut app, scratch) = app("overwrite-export");
         keys(&mut app, "c-k w b enter");
         let path = scratch.dir.join("b.OTL");
-        let other = Editor::new().to_otl();
+        let other = Editor::new().to_otl().unwrap();
         keys(&mut app, "x c-k w b enter");
         assert!(matches!(app.asking, Some(Asking::Export { .. })));
         assert!(OutlineFile::open(&path)
@@ -6456,7 +6549,7 @@ mod tests {
         assert!(matches!(app.asking, Some(Asking::Export { .. })));
         assert_eq!(fs::read(&path).unwrap(), other);
         keys(&mut app, "y");
-        assert_eq!(fs::read(&path).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&path).unwrap(), app.ed.to_otl().unwrap());
         assert!(app.ed.changed());
         assert_eq!(
             fs::read(otl::versions::kept(&path).unwrap()[0].path.clone()).unwrap(),

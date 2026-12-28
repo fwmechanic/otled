@@ -37,18 +37,19 @@ pub struct Local {
 /// and the `time` crate asks it, so that no code here is unsafe. Where the
 /// library does not say, the time is the world's; a time that the calendar
 /// has no year for (beyond 9999) is the first moment of 1970.
-pub fn local(time: SystemTime) -> Local {
-    let secs = match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_secs()).ok(),
-        Err(before) => i64::try_from(before.duration().as_secs())
-            .ok()
-            .map(|secs| -secs),
+pub(crate) fn local_time(time: SystemTime) -> OffsetDateTime {
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
     };
-    let utc = secs
-        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let utc =
+        OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
     let ahead = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
-    let at = utc.checked_to_offset(ahead).unwrap_or(utc);
+    utc.checked_to_offset(ahead).unwrap_or(utc)
+}
+
+pub fn local(time: SystemTime) -> Local {
+    let at = local_time(time);
     Local {
         year: at.year(),
         month: u8::from(at.month()),
@@ -178,7 +179,7 @@ pub fn outline_path(path: &Path) -> io::Result<PathBuf> {
 /// The kept versions of `file`, oldest first: what `.kbackup` beside it holds
 /// under the file's name. None if there is no such folder.
 pub fn kept(file: &Path) -> io::Result<Vec<Version>> {
-    let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+    let Some(name) = file.file_name() else {
         return Ok(Vec::new());
     };
     let entries = match fs::read_dir(file.with_file_name(KEPT_DIR)) {
@@ -191,9 +192,10 @@ pub fn kept(file: &Path) -> io::Result<Vec<Version>> {
         let entry = entry?;
         let full = entry.file_name();
         let when = full
-            .to_str()
-            .and_then(|full| full.strip_prefix(name))
-            .and_then(|rest| rest.strip_prefix('.'));
+            .as_encoded_bytes()
+            .strip_prefix(name.as_encoded_bytes())
+            .and_then(|rest| rest.strip_prefix(b"."))
+            .and_then(|suffix| std::str::from_utf8(suffix).ok());
         if let Some((when, key)) = when.and_then(|when| Some((when, written(when)?))) {
             let name = when.to_string();
             let path = entry.path();
@@ -322,6 +324,11 @@ mod tests {
             // Identical mtimes exercise the timestamp and numeric suffix tie-break.
             file.set_modified(UNIX_EPOCH).unwrap();
         }
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"\xff.OTL");
+        let version = std::ffi::OsStr::from_bytes(b"\xff.OTL.20261205_130411");
+        fs::write(kept_dir.join(version), []).unwrap();
+        assert_eq!(kept(&dir.join(raw)).unwrap()[0].name, "20261205_130411");
         let versions = kept(&file).unwrap();
         let names: Vec<&str> = versions.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(

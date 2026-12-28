@@ -50,10 +50,6 @@ pub struct Step {
 /// common are not two states of one outline, and the search would take long.
 const MOST_TO_PAIR: usize = 40_000;
 
-fn note(h: &Headline) -> &[u8] {
-    h.note.as_deref().unwrap_or(&[])
-}
-
 /// The two versions as one outline, in order: each headline of the old one
 /// and each of the new one is in exactly one step that is its place.
 pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
@@ -71,7 +67,10 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
             .iter()
             .map(|h| {
                 let title = h.text.as_slice();
-                (title, repeated.contains(title).then(|| (note(h), h.level)))
+                (
+                    title,
+                    repeated.contains(title).then(|| (h.note_bytes(), h.level)),
+                )
             })
             .collect::<Vec<_>>()
     });
@@ -83,7 +82,7 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
     if !repeated.is_empty() {
         find_moves(old, new, &pairs, &mut moved_to, &mut moved_from, true);
         pairs = refine(&pairs, old, new, &moved_to, &moved_from, |h| {
-            (&h.text, note(h))
+            (&h.text, h.note_bytes())
         });
     }
     find_moves(old, new, &pairs, &mut moved_to, &mut moved_from, false);
@@ -98,7 +97,7 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
         // What is between two headlines that line up.
         let gone: Vec<usize> = (i..pi).collect();
         let new_here: Vec<usize> = (j..pj).collect();
-        let pair = gone.len() * new_here.len() <= MOST_TO_PAIR;
+        let pair = gone.len().saturating_mul(new_here.len()) <= MOST_TO_PAIR;
         let alike = |g: usize, c: usize| pair && alike(&old[g].text, &new[c].text);
         let (mut g, mut c) = (0, 0);
         while g < gone.len() || c < new_here.len() {
@@ -119,9 +118,10 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
                 // A headline that is like a later new one waits for it.
                 (Some(o), Some(n)) => {
                     let later = &new_here[c + 1..];
-                    if later
-                        .iter()
-                        .any(|&l| moved_from[l].is_none() && alike(o, l))
+                    if pair
+                        && later
+                            .iter()
+                            .any(|&l| moved_from[l].is_none() && alike(o, l))
                     {
                         steps.push(step(Kind::New, None, Some(n)));
                         c += 1;
@@ -167,7 +167,7 @@ fn find_moves(
     let mut came = HashMap::<_, VecDeque<usize>>::new();
     for (j, h) in new.iter().enumerate() {
         if !lined_new[j] && from[j].is_none() {
-            came.entry((&h.text, note(h), key(h)))
+            came.entry((&h.text, h.note_bytes(), key(h)))
                 .or_default()
                 .push_back(j);
         }
@@ -175,7 +175,7 @@ fn find_moves(
     for (i, h) in old.iter().enumerate() {
         if !lined_old[i] && to[i].is_none() {
             if let Some(j) = came
-                .get_mut(&(&h.text, note(h), key(h)))
+                .get_mut(&(&h.text, h.note_bytes(), key(h)))
                 .and_then(VecDeque::pop_front)
             {
                 (to[i], from[j]) = (Some(j), Some(i));
@@ -219,7 +219,7 @@ fn step(kind: Kind, old: Option<usize>, new: Option<usize>) -> Step {
 fn both(old: &[Headline], new: &[Headline], o: usize, n: usize) -> Step {
     let text = old[o].text != new[n].text;
     let level = old[o].level != new[n].level;
-    let note = note(&old[o]) != note(&new[n]);
+    let note = old[o].note_bytes() != new[n].note_bytes();
     let kind = match text || level || note {
         true => Kind::Changed { text, level, note },
         false => Kind::Same,
@@ -692,14 +692,18 @@ mod tests {
                 (0..new.len()).collect::<Vec<_>>(),
                 "{case}: the new version's headlines"
             );
-            let plain = |h: &Headline| (h.level, h.text.clone(), note(h).to_vec());
+            let plain = |h: &Headline| (h.level, h.text.clone(), h.note_bytes().to_vec());
             for s in &steps {
                 let (o, n) = (s.old.map(|o| &old[o]), s.new.map(|n| &new[n]));
                 match s.kind {
                     Kind::Same => assert_eq!(plain(o.unwrap()), plain(n.unwrap()), "{case}"),
                     Kind::MovedAway | Kind::MovedHere => {
                         let (o, n) = (o.unwrap(), n.unwrap());
-                        assert_eq!((&o.text, note(o)), (&n.text, note(n)), "{case}");
+                        assert_eq!(
+                            (&o.text, o.note_bytes()),
+                            (&n.text, n.note_bytes()),
+                            "{case}"
+                        );
                     }
                     Kind::Changed {
                         text,
@@ -710,7 +714,7 @@ mod tests {
                         assert!(text || level || noted, "{case}");
                         assert_eq!(text, o.text != n.text, "{case}");
                         assert_eq!(level, o.level != n.level, "{case}");
-                        assert_eq!(noted, note(o) != note(n), "{case}");
+                        assert_eq!(noted, o.note_bytes() != n.note_bytes(), "{case}");
                     }
                     Kind::Gone => assert!(o.is_some() && n.is_none(), "{case}"),
                     Kind::New => assert!(o.is_none() && n.is_some(), "{case}"),

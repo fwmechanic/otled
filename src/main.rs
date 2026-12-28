@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use otl::compare::{compare, note_lines, summary, Kind, NoteLine, Step};
@@ -22,44 +22,45 @@ fn usage(prog: &str) -> ! {
     std::process::exit(2);
 }
 
-fn render_plain_all(nodes: &[Node], depth: usize) -> String {
-    let mut out = String::new();
-    for n in nodes {
-        let indent = " ".repeat(depth * 2);
-        out.push_str(&format!("{indent}{}\n", n.text));
-
-        if let Some(note) = &n.note {
-            let note_indent = " ".repeat((depth + 1) * 2);
-            for line in note.replace("\r\n", "\n").lines() {
-                out.push_str(&format!("{note_indent}{}\n", line));
+/// Emit one row at a time. A deep branch needs neither recursion nor a
+/// second copy of its descendants' indentation for every ancestor.
+fn render_text(recs: &[Rec], plain: bool, mut out: impl Write) -> io::Result<()> {
+    let mut closed = None;
+    for (r, depth) in recs.iter().zip(depths(recs)) {
+        if closed.is_some_and(|level| depth > level) {
+            continue;
+        }
+        closed = (!plain && r.collapsed()).then_some(depth);
+        let indent = " ".repeat(depth * if plain { 2 } else { 4 });
+        if plain {
+            writeln!(out, "{indent}{}", r.text)?;
+        } else {
+            let fold = if r.collapsed() { "[+]" } else { "[-]" };
+            let sel = if r.flags.cursor { "*" } else { " " };
+            writeln!(out, "{indent}{fold}{sel} {}", r.text)?;
+        }
+        if let Some(note) = &r.note {
+            let mark = if plain { "  " } else { "    > " };
+            for line in note.lines() {
+                writeln!(out, "{indent}{mark}{line}")?;
             }
         }
-        // Always descend (ignore collapsed)
-        out.push_str(&render_plain_all(&n.children, depth + 1));
     }
-    out
+    Ok(())
 }
 
-fn render_indented(nodes: &[Node], prefix: &str) -> String {
-    let mut out = String::new();
-    for n in nodes {
-        let fold = if n.collapsed { "[+]" } else { "[-]" };
-        let sel = if n.flags.cursor { "*" } else { " " };
-        out.push_str(&format!("{prefix}{fold}{sel} {}\n", n.text));
-
-        if let Some(note) = &n.note {
-            for line in note.replace("\r\n", "\n").lines() {
-                out.push_str(&format!("{prefix}    > {}\n", line));
-            }
-        }
-        if !n.collapsed && !n.children.is_empty() {
-            out.push_str(&render_indented(
-                &n.children,
-                &(prefix.to_string() + "    "),
-            ));
-        }
+fn render_json(recs: &[Rec], mut out: impl Write) -> io::Result<()> {
+    // Serde traverses nested arrays on the call stack. Other output modes
+    // can still read and display arbitrarily deep input.
+    const MAX_JSON_LEVELS: usize = 256;
+    if depths(recs)
+        .into_iter()
+        .any(|depth| depth >= MAX_JSON_LEVELS)
+    {
+        return Err(invalid(format!("JSON output supports up to {MAX_JSON_LEVELS} levels. Use --canon or --text for deeper outlines")));
     }
-    out
+    serde_json::to_writer_pretty(&mut out, &build_tree(recs))?;
+    writeln!(out)
 }
 
 fn dump_recs(recs: &[Rec]) -> String {
@@ -199,7 +200,7 @@ fn delta_field(d: i16) -> String {
 fn render_canon(recs: &[Rec], show_cursor: bool, show_notes: bool) -> String {
     let mut out = String::new();
     for r in recs {
-        let text_len_raw: u16 = r.len_text as u16;
+        let text_len_raw = r.len_text;
 
         out.push_str(&format!(
             "{} open={} delta={} textLen={:04x} \"{}\"",
@@ -239,24 +240,12 @@ fn validate(outline: &Outline) {
         diagnostic(&format!("WARN: {a}"));
     }
     let recs = &outline.recs;
-    let levels = depths(recs);
+    let siblings = sibling_flags(depths(recs));
     let mut cursors = 0usize;
 
     for i in 0..recs.len() {
         let r = &recs[i];
-        let my = levels[i];
-
-        // 0x08: SKPlus sets it afresh from the deltas when it loads a file.
-        let mut has_later_sibling = false;
-        for &level in levels.iter().skip(i + 1) {
-            if level < my {
-                break;
-            }
-            if level == my {
-                has_later_sibling = true;
-                break;
-            }
-        }
+        let has_later_sibling = siblings[i];
         if has_later_sibling != r.flags.has_next_sibling {
             eprintln!(
                 "WARN: rec #{:03} sibling bit mismatch (attr={}, expected={}) at attr[{:#06x}]",
@@ -290,7 +279,7 @@ fn validate(outline: &Outline) {
                 i, r.term, r.off_terminator
             );
         }
-        if r.text.chars().count() > MAX_TEXT_CHARS {
+        if r.chars.len() > MAX_TEXT_CHARS {
             eprintln!(
                 "WARN: rec #{:03} text has more than {} characters; SKPlus drops the rest",
                 i, MAX_TEXT_CHARS
@@ -312,10 +301,6 @@ fn validate(outline: &Outline) {
 /*********************************************
  * --diff and --history: what a save changed
  *********************************************/
-
-fn note_of(h: &Headline) -> &[u8] {
-    h.note.as_deref().unwrap_or(&[])
-}
 
 fn shown(text: &[u8]) -> String {
     decode_bytes(text, ENCODINGS[0])
@@ -353,10 +338,26 @@ fn mark(step: &Step, old: &[Headline], new: &[Headline]) -> (char, String) {
 /// `<` moved away, `>` moved here, `~` changed, `-` gone, `+` new. Of what is
 /// the same in both, only the line before and the line after a difference.
 /// A note's lines are behind `|`, under their headline.
-fn render_diff(old: &[Headline], new: &[Headline], steps: &[Step]) -> String {
-    // Each line, and whether it is one that differs.
-    let mut lines: Vec<(bool, String)> = Vec::new();
-    for step in steps {
+fn render_diff(
+    old: &[Headline],
+    new: &[Headline],
+    steps: &[Step],
+    mut out: impl Write,
+) -> io::Result<()> {
+    // Decide which headlines to print before allocating indentation.
+    // Every note line we show belongs to a changed headline.
+    let mut next = 0;
+    for (at, step) in steps.iter().enumerate() {
+        if steps[at.saturating_sub(1)..(at + 2).min(steps.len())]
+            .iter()
+            .all(|step| step.kind == Kind::Same)
+        {
+            continue;
+        }
+        if at != next {
+            writeln!(out, "  ...")?;
+        }
+        next = at + 1;
         let (o, n) = (step.old.map(|o| &old[o]), step.new.map(|n| &new[n]));
         let (mark, said) = mark(step, old, new);
         // Where it is now, or else where it was.
@@ -370,9 +371,12 @@ fn render_diff(old: &[Headline], new: &[Headline], steps: &[Step]) -> String {
         if !said.is_empty() {
             line += &format!("    {said}");
         }
-        lines.push((step.kind != Kind::Same, line.trim_end().to_string()));
+        writeln!(out, "{}", line.trim_end())?;
         // The note of a headline that is gone or new, and what changed in one.
-        let (was, is) = (o.map_or(&[][..], note_of), n.map_or(&[][..], note_of));
+        let (was, is) = (
+            o.map_or(&[][..], Headline::note_bytes),
+            n.map_or(&[][..], Headline::note_bytes),
+        );
         let noted = match step.kind {
             Kind::Gone => note_lines(was, &[]),
             Kind::New => note_lines(&[], is),
@@ -386,46 +390,34 @@ fn render_diff(old: &[Headline], new: &[Headline], steps: &[Step]) -> String {
                 NoteLine::New(text) => ('+', text),
             };
             let line = format!("{mark} {indent}  | {}", shown(text));
-            lines.push((true, line.trim_end().to_string()));
+            writeln!(out, "{}", line.trim_end())?;
         }
     }
-    let mut out = String::new();
-    let mut last = None;
-    for (at, (_, line)) in lines.iter().enumerate() {
-        let near = |at: Option<usize>| at.and_then(|at| lines.get(at)).is_some_and(|l| l.0);
-        if !(near(Some(at)) || near(at.checked_sub(1)) || near(Some(at + 1))) {
-            continue;
-        }
-        if last.is_some_and(|last| last + 1 != at) || (last.is_none() && at > 0) {
-            out.push_str("  ...\n");
-        }
-        out.push_str(line);
-        out.push('\n');
-        last = Some(at);
+    if next != 0 && next < steps.len() {
+        writeln!(out, "  ...")?;
     }
-    if last.is_some_and(|last| last + 1 < lines.len()) {
-        out.push_str("  ...\n");
-    }
-    out
+    Ok(())
 }
 
 /// `--diff OLD NEW`.
-fn diff_mode(old: &Path, new: &Path) -> io::Result<String> {
+fn diff_mode(old: &Path, new: &Path, mut out: impl Write) -> io::Result<()> {
     let read = |path: &Path| {
         versions::read_version(&versions::outline_path(path)?)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
     };
     let (old, new) = (read(old)?, read(new)?);
     let steps = compare(&old.lines, &new.lines);
-    Ok(if !summary(&steps).nothing() {
-        render_diff(&old.lines, &new.lines, &steps)
+    if !summary(&steps).nothing() {
+        render_diff(&old.lines, &new.lines, &steps, out)
     } else if old.bytes == new.bytes {
-        "The two files are the same.\n".to_string()
+        writeln!(out, "The two files are the same.")
     } else {
-        "No difference in the headlines or their notes: \
-         only in the cursor's place, in what is open, or in what is marked.\n"
-            .to_string()
-    })
+        writeln!(
+            out,
+            "No difference in the headlines or their notes: \
+         only in the cursor's place, in what is open, or in what is marked."
+        )
+    }
 }
 
 /// The versions `--history` is to read, oldest first. One file: its kept
@@ -475,6 +467,7 @@ fn history(versions: &[Version], find: Option<&str>) -> String {
     let width = versions.iter().map(|v| v.name.chars().count()).max();
     let width = width.unwrap_or(0);
     let mut lines = Vec::new();
+    let needle = find.map(str::to_lowercase);
     for (version, result) in versions::adjacent(versions) {
         let name = format!("{:width$}", version.name);
         let pair = match result {
@@ -494,9 +487,9 @@ fn history(versions: &[Version], find: Option<&str>) -> String {
         };
         let steps = compare(&old.lines, &new.lines);
         let sum = summary(&steps);
-        if let Some(find) = find {
+        if let Some(find) = &needle {
             let has = |h: Option<&Headline>| {
-                h.is_some_and(|h| shown(&h.text).to_lowercase().contains(&find.to_lowercase()))
+                h.is_some_and(|h| shown(&h.text).to_lowercase().contains(find))
             };
             let found: Vec<String> = steps
                 .iter()
@@ -563,11 +556,23 @@ fn terminal_text(text: &str) -> String {
     out
 }
 
-fn print_output(text: String) {
-    if io::stdout().is_terminal() {
-        print!("{}", terminal_text(&text));
-    } else {
-        print!("{text}");
+/// The renderers and serde_json write UTF-8 fragments. Escape terminal
+/// controls before buffering so a multibyte character stays intact.
+struct Terminal<W>(W);
+
+impl<W: Write> Write for Terminal<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
+        if text.chars().any(char::is_control) {
+            self.0.write_all(terminal_text(text).as_bytes())?;
+        } else {
+            self.0.write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -598,15 +603,35 @@ fn load(file: &str, enc: &str) -> io::Result<Outline> {
 }
 
 fn run() -> io::Result<()> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    let prog = || env::args().next().unwrap_or_else(|| "otl".into());
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    if stdout.is_terminal() {
+        decode(Terminal(&mut out))?;
+    } else {
+        decode(&mut out)?;
+    }
+    out.flush()
+}
+
+fn decode(mut out: impl Write) -> io::Result<()> {
+    let mut args = env::args_os();
+    let prog = args
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let raw_args = args
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| invalid("expected UTF-8 arguments"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     match raw_args.first().map(|s| s.as_str()) {
         Some("--diff") => {
             let [_, old, new] = &raw_args[..] else {
-                usage(&prog());
+                usage(&prog);
             };
-            print_output(diff_mode(Path::new(old), Path::new(new))?);
-            return Ok(());
+            return diff_mode(Path::new(old), Path::new(new), out);
         }
         Some("--history") => {
             let mut files = Vec::new();
@@ -616,13 +641,13 @@ fn run() -> io::Result<()> {
                 match arg.as_str() {
                     "--find" => match rest.next() {
                         Some(text) if find.is_none() && !text.is_empty() => find = Some(text),
-                        _ => usage(&prog()),
+                        _ => usage(&prog),
                     },
                     _ => files.push(arg.clone()),
                 }
             }
             if files.is_empty() {
-                usage(&prog());
+                usage(&prog);
             }
             let versions = versions_of(&files)?;
             if let ([file], true, [_]) = (&files[..], versions.current, &versions.entries[..]) {
@@ -634,14 +659,14 @@ fn run() -> io::Result<()> {
             if files.len() == 1 && !versions.current {
                 diagnostic("otl: current file missing, showing kept versions only");
             }
-            print_output(history(&versions.entries, find.map(|s| s.as_str())));
+            out.write_all(history(&versions.entries, find.map(|s| s.as_str())).as_bytes())?;
             return Ok(());
         }
         _ => {}
     }
 
     // Normal modes
-    let mut args = env::args().skip(1);
+    let mut args = raw_args.into_iter();
     let mut file: Option<String> = None;
     let mut out_json = false;
     let mut do_dump = false;
@@ -668,19 +693,18 @@ fn run() -> io::Result<()> {
             "--show-cursor" => show_cursor = true,
             "--enc" => match args.next() {
                 Some(v) if ENCODINGS.contains(&v.as_str()) => enc = v,
-                _ => usage(&env::args().next().unwrap_or_else(|| "otl".into())),
+                _ => usage(&prog),
             },
             _ => {
                 if file.is_none() {
                     file = Some(a);
                 } else {
-                    usage(&env::args().next().unwrap_or_else(|| "otl".into()));
+                    usage(&prog);
                 }
             }
         }
     }
 
-    let prog = env::args().next().unwrap_or_else(|| "otl".into());
     let file = file.unwrap_or_else(|| usage(&prog));
 
     let outline = load(&file, &enc)?;
@@ -689,31 +713,26 @@ fn run() -> io::Result<()> {
         validate(&outline);
     }
     if !show_notes {
-        print_output(render_canon(recs, show_cursor, false));
+        out.write_all(render_canon(recs, show_cursor, false).as_bytes())?;
         return Ok(());
     }
     if do_dump {
-        print_output(dump_recs(recs));
+        out.write_all(dump_recs(recs).as_bytes())?;
         // fall through to also print offsets if requested
     }
     if do_offsets {
-        print_output(dump_offsets(recs));
+        out.write_all(dump_offsets(recs).as_bytes())?;
         if !out_json && !plain_text && !canon {
             return Ok(());
         }
     }
 
     if out_json {
-        let tree = build_tree(recs);
-        let mut json = serde_json::to_string_pretty(&tree).unwrap();
-        json.push('\n');
-        print_output(json);
-    } else if plain_text {
-        print_output(render_plain_all(&build_tree(recs), 0));
-    } else if canon {
-        print_output(render_canon(recs, show_cursor, true));
+        render_json(recs, out)?;
+    } else if canon && !plain_text {
+        out.write_all(render_canon(recs, show_cursor, true).as_bytes())?;
     } else {
-        print_output(render_indented(&build_tree(recs), ""));
+        render_text(recs, plain_text, out)?;
     }
 
     Ok(())
@@ -734,7 +753,11 @@ mod tests {
 
     #[test]
     fn diff_marks_what_differs() {
-        let diff = |name: &str| diff_mode(&case(name, "in.OTL"), &case(name, "out.OTL")).unwrap();
+        let diff = |name: &str| {
+            let mut out = Vec::new();
+            diff_mode(&case(name, "in.OTL"), &case(name, "out.OTL"), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
         // A block of three headlines moved to the outline's end.
         assert_eq!(
             diff("block-transfer"),
@@ -796,13 +819,12 @@ mod tests {
             );
         }
         let same = case("char-right", "in.OTL");
-        assert_eq!(
-            diff_mode(&same, &same).unwrap(),
-            "The two files are the same.\n"
-        );
+        let mut out = Vec::new();
+        diff_mode(&same, &same, &mut out).unwrap();
+        assert_eq!(out, b"The two files are the same.\n");
         // A file that is no outline is an error that names it.
         let keys = case("char-right", "keys.txt");
-        let why = diff_mode(&same, &keys).unwrap_err().to_string();
+        let why = diff_mode(&same, &keys, io::sink()).unwrap_err().to_string();
         assert!(why.contains("keys.txt: "), "{why}");
     }
 
@@ -828,8 +850,10 @@ mod tests {
             line(1, "Moved", "stays"),
             line(1, "New", "noted"),
         ];
+        let mut out = Vec::new();
+        render_diff(&old, &new, &compare(&old, &new), &mut out).unwrap();
         assert_eq!(
-            render_diff(&old, &new, &compare(&old, &new)),
+            String::from_utf8(out).unwrap(),
             concat!(
                 "  A\n",
                 "-   Gone\n",
@@ -964,18 +988,44 @@ mod tests {
     }
 
     #[test]
+    fn deep_outlines_use_flat_text_output_and_check_json_depth() {
+        let mut buf = vec![0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff];
+        for i in 0..4096 {
+            let open = if i == 0 { WORD_CLOSED } else { WORD_OPEN };
+            push_record(&mut buf, b"X", TEXT_END, 0, open, 1, None).unwrap();
+        }
+        push_record(&mut buf, b"Y", TEXT_END, 0, WORD_OPEN, -4095, None).unwrap();
+        buf.push(SECTION_END);
+        let recs = parse_otl(&buf, "cp437").unwrap().recs;
+        let mut visible = Vec::new();
+        render_text(&recs, false, &mut visible).unwrap();
+        assert_eq!(visible, b"[+]  X\n[-]  Y\n");
+        render_text(&recs, true, io::sink()).unwrap();
+        assert!(render_json(&recs, io::sink()).is_err());
+        render_json(&recs[..256], io::sink()).unwrap();
+        let new = otl::outline::headlines_from_otl(&buf).unwrap();
+        render_diff(&[], &new, &compare(&[], &new), io::sink()).unwrap();
+        let mut out = Vec::new();
+        let mut rec = recs[0].clone();
+        rec.text = "é\u{85}ü".into();
+        render_json(&[rec], Terminal(&mut out)).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("é\\u0085ü"));
+    }
+
+    #[test]
     fn plain_and_canon_show_a_note_with_lf_line_ends() {
         // Parent, then Child1 with a CRLF note one level down, then Child2 as its sibling.
         let mut buf = vec![0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff];
-        push_record(&mut buf, b"Parent", 0xff, 0x00, 0xffff, 1, None);
+        push_record(&mut buf, b"Parent", 0xff, 0x00, 0xffff, 1, None).unwrap();
         let note: &[u8] = b"Line1\r\nLine2";
-        push_record(&mut buf, b"Child1", 0xff, 0x88, 0xffff, 1, Some(note));
-        push_record(&mut buf, b"Child2", 0xff, 0x00, 0xffff, 0, None);
+        push_record(&mut buf, b"Child1", 0xff, 0x88, 0xffff, 1, Some(note)).unwrap();
+        push_record(&mut buf, b"Child2", 0xff, 0x00, 0xffff, 0, None).unwrap();
         buf.push(0x1a);
 
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
-        let plain = render_plain_all(&build_tree(&recs), 0);
-        assert_eq!(plain, "Parent\n  Child1\n    Line1\n    Line2\n  Child2\n");
+        let mut plain = Vec::new();
+        render_text(&recs, true, &mut plain).unwrap();
+        assert_eq!(plain, b"Parent\n  Child1\n    Line1\n    Line2\n  Child2\n");
 
         let canon = render_canon(&recs, false, true);
         assert!(canon.contains("noteLen="));

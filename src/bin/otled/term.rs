@@ -90,6 +90,16 @@ impl Session {
 fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<Event>) {
     // Keep all input in arrival order until we recognize an OSC response.
     // A user's Alt+] (leave hoist) has exactly the same opening event.
+    let recognized = |s: &str| s.starts_with("10;") || s.starts_with("11;");
+    let discard = |input: &mut [Option<Event>], candidate: &mut Vec<usize>, payload: &str| {
+        if recognized(payload) {
+            for i in candidate.drain(..) {
+                input[i] = None;
+            }
+        } else {
+            candidate.clear();
+        }
+    };
     let mut input = Vec::new();
     let mut reply = Vec::new();
     let mut candidate = Vec::new();
@@ -110,7 +120,7 @@ fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<
         let split = esc.take().filter(|_| mods.is_empty());
         let alt = mods == KeyModifiers::ALT || split.is_some();
         if alt && c == ']' {
-            candidate.clear();
+            discard(&mut input, &mut candidate, &payload);
             candidate.extend(split);
             candidate.push(index);
             payload.clear();
@@ -120,12 +130,10 @@ fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<
             continue;
         }
         if (alt && c == '\\') || (mods == KeyModifiers::CONTROL && c == 'g') {
-            if payload.starts_with("10;") || payload.starts_with("11;") {
+            if recognized(&payload) {
                 candidate.extend(split);
                 candidate.push(index);
-                for i in candidate.drain(..) {
-                    input[i] = None;
-                }
+                discard(&mut input, &mut candidate, &payload);
                 reply.extend_from_slice(b"\x1b]");
                 reply.extend_from_slice(payload.as_bytes());
                 reply.push(7);
@@ -164,7 +172,7 @@ fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<
             });
             if possible && payload.len() < 32 {
                 candidate.push(index);
-            } else if payload.starts_with("10;") || payload.starts_with("11;") {
+            } else if recognized(&payload) {
                 // Unrelated key inside a split OSC. Leave it in the input.
                 payload.pop();
             } else {
@@ -173,11 +181,7 @@ fn read_colors(mut next: impl FnMut() -> Option<Event>) -> (Option<Colors>, Vec<
         }
     }
     // Do not turn a truncated report into text in the document.
-    if payload.starts_with("10;") || payload.starts_with("11;") {
-        for i in candidate {
-            input[i] = None;
-        }
-    }
+    discard(&mut input, &mut candidate, &payload);
     (colors, input.into_iter().flatten().collect())
 }
 
@@ -414,6 +418,16 @@ mod tests {
         ];
         let mut events = user.clone().into_iter();
         assert_eq!(read_colors(|| events.next()), (None, user));
+        let mut truncated = vec![alt(']')];
+        truncated.extend("10;rgb:ffff".chars().map(plain));
+        truncated.extend([Event::FocusLost, alt(']')]);
+        truncated.extend("11;rgb:0/0/0".chars().map(plain));
+        truncated.extend([ctrl('g'), plain('x')]);
+        let mut iter = truncated.into_iter();
+        assert_eq!(
+            read_colors(|| iter.next()),
+            (None, vec![Event::FocusLost, plain('x')])
+        );
         let mut events = vec![alt(']')];
         events.extend("10;rgb:ffff/ffff/ffffax".chars().map(plain));
         let esc = Event::Key(KeyCode::Esc.into());

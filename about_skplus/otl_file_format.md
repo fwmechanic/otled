@@ -54,6 +54,10 @@ magic  |   root record: no text, FF, attr 00, open FFFF, delta -1
 The root record has no text, attribute 00, open word FFFF and delta -1. It
 is the invisible parent of the top-level headlines.
 
+The delta is a signed 16-bit integer and the note length is an unsigned
+16-bit integer. The writers in this repository reject a climb of more than
+32,768 levels in one record or a note longer than 65,535 bytes.
+
 ### Text
 
 Reading, byte by byte:

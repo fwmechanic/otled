@@ -254,6 +254,9 @@ start fresh. To open a reference with the desktop, use `f2`.
 * Manual saves, saving on exit and switching outlines all check whether
   the date word under the cursor can expand. If the date needs more room,
   shorten the headline before trying again.
+* The file format can climb at most 32,768 levels between consecutive
+  headlines. If an edit exceeds that limit, save and export report an
+  error. Undo the edit or reduce the depth and try again.
 * If permissions change on disk, saving keeps the more restrictive
   permission bits. This also applies if the file disappears and you
   confirm that otled should recreate it.
@@ -335,8 +338,10 @@ the operating system releases the lock.
   or `esc` to edit the name. Widen the window if the name cannot fit.
   otled reserves the destination, checks it again before writing and
   keeps the old version in its `.kbackup`. If it changed, otled asks
-  again. You cannot export over the active outline, a kept version or
-  an outline locked by another writer.
+  again. The destination must be writable. The new file keeps the
+  strictest permissions seen on the source and destination during
+  confirmation. You cannot export over the active outline, a kept
+  version or an outline locked by another writer.
 
 == Find and replace
 
@@ -357,7 +362,8 @@ Each match stays within a single headline or a single line of a note.
   forward and a `-` means backward. For example, `+Found "mid"` shows a
   literal match and `-Not found /m.d/` shows a failed regex search.
   The recovery list (`a-h`) reports its own literal search term.
-  Treat the optional `OTLED_KEYLOG` debug log as private. It records
+  Use an owner-only regular file for the optional `OTLED_KEYLOG` debug log.
+  otled rejects symbolic links. Keep this log private. It records
   keys, headline text and status messages, including full search terms.
   A paste event logs its size, but the resulting headline can reveal
   the pasted text. In the startup picker, the `enter` line records whether
@@ -372,7 +378,8 @@ Each match stays within a single headline or a single line of a note.
   all remaining matches, or `q` to stop. Each `y` is one outline undo step.
   Each `a` groups all its replacements into one outline undo step, even
   across branches. If a note is open, close it with `esc` before using `a-bksp`
-  to undo the whole batch.
+  to undo the whole batch. Inside the note, `a-bksp` undoes one
+  replacement at a time.
 * `c-q o` offers *Ignore Case*, *Global Search*, *Include Notes* and *Whole Words
   Only*. Global Search starts Replace at the first headline in scope
   when the outline is in view. With it off, or from an open note,

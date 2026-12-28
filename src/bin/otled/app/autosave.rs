@@ -118,7 +118,7 @@ mod tests {
         );
         assert!(app.autosave_if_due(t + 30 * sec));
         assert!(!app.ed.changed() && app.message.is_empty());
-        let saved = app.ed.to_otl();
+        let saved = app.ed.to_otl().unwrap();
         assert_eq!(fs::read(&scratch.path).unwrap(), saved);
         assert!(!app.autosave_if_due(t + 120 * sec));
         keys(&mut app, "down c-k l");
@@ -176,7 +176,7 @@ mod tests {
     fn an_open_note_in_a_hoist_saves_the_whole_file_and_keeps_undo() {
         let (mut app, scratch) = app("auto-note");
         keys(&mut app, "down a-[ f9 x");
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         assert!(away(&mut app));
         assert_eq!(fs::read(&scratch.path).unwrap(), before);
         assert_eq!(scratch.kept(), [OUTLINE]);
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(reopened.headlines()[1].note.as_deref(), Some(&b"x"[..]));
         assert!(app.ed.note().is_some() && app.ed.hoisted().is_some() && !app.ed.changed());
         keys(&mut app, "y a-bksp");
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
         assert!(!app.ed.changed());
         keys(&mut app, "esc a-bksp");
         assert!(app.ed.changed() && app.ed.headlines()[1].note.is_none());
@@ -197,9 +197,9 @@ mod tests {
     fn wait_for_date_expansion_and_keep_post_save_typing_separate() {
         let (mut app, scratch) = app("auto-date");
         keys(&mut app, "end space @ t o m o r r o w");
-        let before = app.ed.to_otl();
+        let before = app.ed.to_otl().unwrap();
         assert!(!away(&mut app));
-        assert_eq!(app.ed.to_otl(), before);
+        assert_eq!(app.ed.to_otl().unwrap(), before);
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         keys(&mut app, "space a");
         assert!(away(&mut app));
@@ -223,7 +223,7 @@ mod tests {
     fn outside_change_pauses_until_a_confirmed_manual_save() {
         let (mut app, scratch) = app("auto-conflict");
         keys(&mut app, "x");
-        let outside = Editor::new().to_otl();
+        let outside = Editor::new().to_otl().unwrap();
         fs::write(&scratch.path, &outside).unwrap();
         assert!(away(&mut app));
         assert!(app.ed.changed() && app.asking.is_none());
@@ -257,10 +257,10 @@ mod tests {
         let path = ".kbackup/T.OTL.20261221_114600-2";
         app.saved(true, Some(&folder.join(path)));
         assert!(!app.ed.changed() && app.autosave.deadline.is_none());
-        let saved = app.ed.to_otl();
+        let saved = app.ed.to_otl().unwrap();
         keys(&mut app, "down y c-4");
         app.paste("ignored");
-        assert_eq!(app.ed.to_otl(), saved);
+        assert_eq!(app.ed.to_otl().unwrap(), saved);
         assert!(!app.leaving);
         app.autosave.observe(&Event::FocusGained, Instant::now());
         let narrow = draw(&mut app, 20, 3);
@@ -316,7 +316,7 @@ mod tests {
         assert!(!app.autosave_if_due(now + DELAY));
         assert_eq!(fs::read(&other).unwrap(), OUTLINE);
         assert!(app.autosave_if_due(edit + DELAY));
-        assert_eq!(fs::read(&other).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(&other).unwrap(), app.ed.to_otl().unwrap());
     }
 
     #[test]
@@ -329,7 +329,7 @@ mod tests {
         assert!(!new.exists());
         keys(&mut app, "n");
         assert!(away(&mut app));
-        assert_eq!(fs::read(new).unwrap(), app.ed.to_otl());
+        assert_eq!(fs::read(new).unwrap(), app.ed.to_otl().unwrap());
     }
 
     #[test]

@@ -10,6 +10,8 @@
 #   OTL_ARCHDIR        Override archive dir (default: <dir>/.otl-archive)
 #   ALWAYS_ARCHIVE=1   Archive on every write, even if the file is unchanged
 
+set -o pipefail
+
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 see() ( { set -x; } 2>/dev/null ; "$@" )
 have() { command -v "$1" &>/dev/null; }
@@ -51,11 +53,16 @@ if have otl && supports_note_omission otl; then OTL=otl
 elif [ -x ./target/release/otl ] && supports_note_omission ./target/release/otl; then OTL=./target/release/otl
 else die "The watcher needs an otl with --canon-no-notes. Run make build."; fi
 
-# Ensure --canon present (we'll filter note bodies below for diffs)
-case " ${EXTRA_ARGS[*]} " in
-  *" --canon "*) : ;;
-  *) EXTRA_ARGS=(--canon "${EXTRA_ARGS[@]}");;
-esac
+# The archive always holds the full canonical text. Reject options that
+# would mix in another output format or leave out the note bodies.
+for arg in "${EXTRA_ARGS[@]}"; do
+  case "$arg" in
+    --canon-no-notes|--json|--text|--dump|--offsets|--history|--diff)
+      die "Cannot use $arg with the canonical archive" ;;
+  esac
+done
+EXTRA_ARGS=(--canon "${EXTRA_ARGS[@]}")
+printf '\x1a\x93\x1a\x1a' | "$OTL" "${EXTRA_ARGS[@]}" - >/dev/null || usage
 
 abspath() { cd "$(dirname "$1")" && pwd -P; }
 is_otl() {
@@ -75,6 +82,7 @@ ARCH_DIR()  {
 # Build/refresh baseline for a file (if missing)
 ensure_baseline() (
   local file="$1"
+  [ -f "$file" ] || return 0
   local sdir; sdir="$(STATE_DIR "$file")"
   mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
   local base="$sdir/$(basename "$file").bin"
@@ -165,9 +173,9 @@ if [ -d "$TARGET" ]; then
     die "Choose an archive folder outside the files watched in this directory."
   fi
   # Baselines for existing *.OTL files
-  shopt -s nullglob
+  shopt -s nullglob dotglob
   for f in "$DIR"/*.[oO][tT][lL]; do ensure_baseline "$f"; done
-  shopt -u nullglob
+  shopt -u nullglob dotglob
 
   printf 'Watching directory: %q\n' "$DIR"
   printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'

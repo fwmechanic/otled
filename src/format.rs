@@ -330,29 +330,56 @@ pub fn depths(recs: &[Rec]) -> Vec<usize> {
     out
 }
 
-pub fn build_tree(recs: &[Rec]) -> Vec<Node> {
-    let mut top: Vec<Node> = Vec::new();
-    let mut path: Vec<usize> = Vec::new(); // child indexes leading to the headline before
-
-    for (r, depth) in recs.iter().zip(depths(recs)) {
-        path.truncate(depth);
-        let mut siblings = &mut top;
-        for &idx in &path {
-            siblings = &mut siblings[idx].children;
+/// Whether another child of the same parent occurs later. Each new
+/// headline ends the previous branch at its level and all deeper levels.
+pub fn sibling_flags(levels: impl IntoIterator<Item = usize>) -> Vec<bool> {
+    let mut flags = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for level in levels {
+        if let Some(&previous) = path.get(level) {
+            flags[previous] = true;
         }
-        siblings.push(Node {
+        path.truncate(level);
+        path.push(flags.len());
+        flags.push(false);
+    }
+    flags
+}
+
+pub fn build_tree(recs: &[Rec]) -> Vec<Node> {
+    // Build from the leaves up. No recursive walk or repeated traversal
+    // from the root, even when every headline is a child of the last.
+    let mut levels = vec![Vec::new()];
+    for (r, depth) in recs.iter().zip(depths(recs)).rev() {
+        let mut children = if levels.len() > depth + 1 {
+            levels.pop().unwrap()
+        } else {
+            Vec::new()
+        };
+        children.reverse();
+        levels.resize_with(depth + 1, Vec::new);
+        levels[depth].push(Node {
             text: r.text.clone(),
             note: r.note.clone(),
             collapsed: r.collapsed(),
             flags: r.flags.clone(),
             open_word: r.open_word,
             term: r.term,
-            children: Vec::new(),
+            children,
         });
-        path.push(siblings.len() - 1);
     }
-
+    let mut top = levels.pop().unwrap();
+    top.reverse();
     top
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(mut node) = pending.pop() {
+            pending.append(&mut node.children);
+        }
+    }
 }
 
 // Encode helpers to write .OTL from a Node tree
@@ -417,24 +444,26 @@ pub fn push_record(
     open_word: u16,
     delta: i16,
     note: Option<&[u8]>,
-) {
+) -> io::Result<()> {
+    let length = u16::try_from(note.unwrap_or_default().len())
+        .map_err(|_| invalid("note is too long for an .OTL file"))?;
     buf.extend(encode_text(text));
     buf.push(term);
     buf.push(attr);
     buf.extend_from_slice(&open_word.to_le_bytes());
     buf.extend_from_slice(&delta.to_le_bytes());
     if let Some(note) = note {
-        let nlen = u16::try_from(note.len()).unwrap_or(u16::MAX);
-        buf.extend_from_slice(&nlen.to_le_bytes());
-        buf.extend(&note[..usize::from(nlen)]);
+        buf.extend_from_slice(&length.to_le_bytes());
+        buf.extend_from_slice(note);
     }
+    Ok(())
 }
 
 /// Both traversal orders supply the cursor bit and the sibling relation.
 /// The file envelope, shape flags and level deltas have one representation.
 pub(crate) struct OtlWriter {
     buf: Vec<u8>,
-    previous: i64,
+    previous: Option<usize>,
 }
 
 pub(crate) struct Record<'a> {
@@ -450,14 +479,23 @@ pub(crate) struct Record<'a> {
     pub level: usize,
 }
 
+/// The invisible root before the first headline is one level above it.
+pub(crate) fn level_delta(previous: Option<usize>, level: usize) -> Option<i16> {
+    let from = previous.map_or(-1, |n| n as i128);
+    i16::try_from(level as i128 - from).ok()
+}
+
 impl OtlWriter {
     pub fn new() -> Self {
         let mut buf = MAGIC.to_vec();
         buf.push(SECTION_END);
-        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
-        Self { buf, previous: -1 }
+        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None).expect("empty root");
+        Self {
+            buf,
+            previous: None,
+        }
     }
-    pub fn record(&mut self, r: Record<'_>) {
+    pub fn record(&mut self, r: Record<'_>) -> io::Result<()> {
         let mut attr = 0;
         for (on, bit) in [
             (r.note.is_some(), A_NOTE),
@@ -475,17 +513,11 @@ impl OtlWriter {
         } else {
             r.open_word & !OPEN_BIT
         };
-        let level = r.level as i64;
-        push_record(
-            &mut self.buf,
-            r.text,
-            r.term,
-            attr,
-            open,
-            (level - self.previous) as i16,
-            r.note,
-        );
-        self.previous = level;
+        let delta = level_delta(self.previous, r.level)
+            .ok_or_else(|| invalid("level change too large for an .OTL file"))?;
+        push_record(&mut self.buf, r.text, r.term, attr, open, delta, r.note)?;
+        self.previous = Some(r.level);
+        Ok(())
     }
     pub fn finish(mut self) -> Vec<u8> {
         self.buf.push(SECTION_END);
@@ -496,27 +528,31 @@ impl OtlWriter {
 /// Write a tree as SKPlus would save it: magic, the empty first section, the root
 /// record, then the headlines depth first. The note and sibling bits come from the
 /// tree's shape; cursor, mark, no-indent and the open word come from each node.
-pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> Vec<u8> {
-    fn walk(nodes: &[Node], level: usize, enc: &str, writer: &mut OtlWriter) {
-        for (index, n) in nodes.iter().enumerate() {
-            writer.record(Record {
-                text: &encode_str(&n.text, enc),
-                note: n.note.as_ref().map(|s| encode_str(s, enc)).as_deref(),
-                term: n.term,
-                open_word: n.open_word,
-                open: !n.collapsed,
-                no_indent: n.flags.no_indent,
-                marked: n.flags.marked,
-                cursor: n.flags.cursor,
-                sibling: index + 1 < nodes.len(),
-                level,
-            });
-            walk(&n.children, level + 1, enc, writer);
+pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> io::Result<Vec<u8>> {
+    let mut writer = OtlWriter::new();
+    let mut pending = vec![nodes.iter()];
+    while let Some(siblings) = pending.last_mut() {
+        let Some(n) = siblings.next() else {
+            pending.pop();
+            continue;
+        };
+        writer.record(Record {
+            text: &encode_str(&n.text, enc),
+            note: n.note.as_ref().map(|s| encode_str(s, enc)).as_deref(),
+            term: n.term,
+            open_word: n.open_word,
+            open: !n.collapsed,
+            no_indent: n.flags.no_indent,
+            marked: n.flags.marked,
+            cursor: n.flags.cursor,
+            sibling: siblings.len() > 0,
+            level: pending.len() - 1,
+        })?;
+        if !n.children.is_empty() {
+            pending.push(n.children.iter());
         }
     }
-    let mut writer = OtlWriter::new();
-    walk(nodes, 0, enc, &mut writer);
-    writer.finish()
+    Ok(writer.finish())
 }
 
 #[cfg(test)]
@@ -544,7 +580,8 @@ mod tests {
             open_word,
             delta,
             note,
-        );
+        )
+        .unwrap();
         v
     }
 
@@ -609,6 +646,14 @@ mod tests {
     }
 
     #[test]
+    fn oversized_notes_fail_before_appending_a_partial_record() {
+        let mut buf = Vec::new();
+        let note = vec![0; usize::from(u16::MAX) + 1];
+        assert!(push_record(&mut buf, b"", TEXT_END, A_NOTE, WORD_OPEN, 1, Some(&note)).is_err());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
     fn both_writers_agree_on_recorded_outlines() {
         for case in std::fs::read_dir("testdata/cases").unwrap() {
             for name in ["in.OTL", "out.OTL"] {
@@ -618,7 +663,7 @@ mod tests {
                 }
                 let buf = std::fs::read(&path).unwrap();
                 let parsed = parse_otl(&buf, "cp437").unwrap();
-                let tree = serialize_tree_to_otl(&build_tree(&parsed.recs), "cp437");
+                let tree = serialize_tree_to_otl(&build_tree(&parsed.recs), "cp437").unwrap();
                 assert!(editor_agrees(&buf, &tree), "{}", path.display());
             }
         }
@@ -627,7 +672,10 @@ mod tests {
     // A fresh editor puts its cursor on the first headline. The decoder
     // preserves all cursor bits exactly as recorded.
     fn editor_agrees(buf: &[u8], tree: &[u8]) -> bool {
-        let edited = crate::outline::Editor::from_otl(buf).unwrap().to_otl();
+        let edited = crate::outline::Editor::from_otl(buf)
+            .unwrap()
+            .to_otl()
+            .unwrap();
         let mut expected = tree.to_vec();
         for (i, r) in parse_otl(tree, "cp437").unwrap().recs.iter().enumerate() {
             expected[r.off_attr] &= !A_CURSOR;
@@ -652,7 +700,7 @@ mod tests {
         let buf = otl_file(vec![parent, child1, child2]);
 
         let tree = build_tree(&parse_otl(&buf, "latin1").expect("parse otl").recs);
-        assert_eq!(serialize_tree_to_otl(&tree, "latin1"), buf);
+        assert_eq!(serialize_tree_to_otl(&tree, "latin1").unwrap(), buf);
     }
 
     // Generates a sample .OTL from a small tree and writes it to a temp dir.
@@ -677,7 +725,7 @@ mod tests {
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
         let tree = build_tree(&recs);
 
-        let out_bytes = serialize_tree_to_otl(&tree, "latin1");
+        let out_bytes = serialize_tree_to_otl(&tree, "latin1").unwrap();
 
         // Use target tmpdir for test outputs
         let mut out =
@@ -796,7 +844,10 @@ mod tests {
         assert_eq!(recs.iter().filter(|r| r.flags.cursor).count(), 1);
 
         let tree = build_tree(recs);
-        assert_eq!(serialize_tree_to_otl(&tree, "cp437"), SKPLUS_FEATURES);
+        assert_eq!(
+            serialize_tree_to_otl(&tree, "cp437").unwrap(),
+            SKPLUS_FEATURES
+        );
     }
 
     #[test]
@@ -937,7 +988,7 @@ mod tests {
                 continue;
             }
 
-            let buf2 = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437");
+            let buf2 = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437").unwrap();
             if !editor_agrees(&buf, &buf2) {
                 failures.push(format!("{pretty}: editor and decoder disagree"));
                 continue;
