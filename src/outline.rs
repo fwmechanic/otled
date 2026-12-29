@@ -638,6 +638,9 @@ pub struct Row {
     /// The columns of the other WikiWords in the text, which no headline
     /// begins with: `f2` on one offers to make its headline.
     pub unmade: Vec<Range<usize>>,
+    /// The columns of the URLs and local paths in the text (`crate::url`),
+    /// in their order, as far as the window shows them.
+    pub urls: Vec<Range<usize>>,
     /// The columns of the word that this headline begins with, while the
     /// cursor is in that WikiWord somewhere in a headline's text: this is a
     /// headline that `f2` would go to.
@@ -1913,8 +1916,9 @@ impl Editor {
         // A WikiWord is a link if a headline begins with it, but not where
         // it is the word that this headline begins with.
         let own = wiki::name_at(&h.text);
+        let found = url::urls(&[&h.text]);
         let (mut links, mut unmade) = (Vec::new(), Vec::new());
-        for (_, at) in wiki::wiki_words(&[&h.text]) {
+        for (_, at) in wiki::outside_links(&[&h.text], &found) {
             let cols = in_window(start + at.start)..in_window(start + at.end);
             if Some(&at) == own.as_ref() || cols.is_empty() {
                 continue;
@@ -1928,6 +1932,12 @@ impl Editor {
             .filter(|name| aim == Some(&h.text[name.clone()]))
             .map(|name| in_window(start + name.start)..in_window(start + name.end))
             .filter(|cols| !cols.is_empty());
+        let urls: Vec<Range<usize>> = found
+            .into_iter()
+            .flat_map(|url| url.parts)
+            .map(|(_, at)| in_window(start + at.start)..in_window(start + at.end))
+            .filter(|cols| !cols.is_empty())
+            .collect();
         // In a filter's view a tag shows what the filter makes of it now,
         // and one that it does not ask about shows as any text.
         let filter = self.judging();
@@ -1989,6 +1999,7 @@ impl Editor {
             selected,
             links,
             unmade,
+            urls,
             target,
             dimmed,
             tags,
@@ -7535,6 +7546,49 @@ mod tests {
         assert_eq!(ed.pos(), 7);
         keys(&mut ed, "a-x");
         assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("pay the rent", 4));
+    }
+
+    /// A row has the columns of its URLs and local paths, with trailing
+    /// punctuation and quotes outside them and only the window's part shown.
+    #[test]
+    fn a_row_has_the_columns_of_its_urls() {
+        let text = r#"see "https://a.example/x", file:///tmp/a.b (https://b.example/y) and /tmp/z. ~/notes/a."#;
+        let mut ed = typed_on_monday(text);
+        ed.set_size(3, 120);
+        let start = ed.text_col(0);
+        let cols = |url: &str| {
+            let at = text.find(url).unwrap();
+            start + at..start + at + url.len()
+        };
+        assert_eq!(
+            ed.window()[0].urls,
+            [
+                cols("https://a.example/x"),
+                cols("file:///tmp/a.b"),
+                cols("https://b.example/y"),
+                cols("/tmp/z"),
+                cols("~/notes/a"),
+            ]
+        );
+        let ed = typed_on_monday("no links here, only text.");
+        assert!(ed.window()[0].urls.is_empty());
+
+        // A long headline in a narrow window: off-screen URLs are dropped and
+        // one that is partly on screen keeps its visible columns.
+        let text = "/first https://a.example/abcdefghijklmnopqrstuvwxyz x";
+        let mut ed = typed_on_monday(text);
+        ed.set_size(3, 30);
+        assert_eq!(ed.window()[0].urls, [0..26]);
+        let text = "ok https://a.example/abcdefghijklmnopqrstuvwxyz";
+        let mut ed = typed_on_monday(text);
+        ed.set_size(3, 30);
+        keys(&mut ed, "home");
+        let start = ed.text_col(0);
+        assert_eq!(ed.window()[0].urls, [start + 3..30]);
+        let mut ed = typed_on_monday("aaa bbb ccc ddd eee fff ggg https://far.example/x");
+        ed.set_size(3, 30);
+        keys(&mut ed, "home");
+        assert!(ed.window()[0].urls.is_empty());
     }
 
     /// A row has the columns of its tags, and a word inside a tag is the

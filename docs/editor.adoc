@@ -425,7 +425,8 @@ Block sorting and sound-alike search are still unimplemented.
 A headline shows `↗` when its note contains a web address (`http://` or
 `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
 The address can appear anywhere in the note. A URL or path can also be in a
-headline's text; then `f2` opens the one under the cursor.
+headline's text; then `f2` opens the one under the cursor. URLs and local
+paths are underlined in headlines and notes.
 
 Press *F2* in a headline or an open note. The first match wins.
 

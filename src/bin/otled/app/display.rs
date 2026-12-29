@@ -401,15 +401,18 @@ impl App {
                     true => style.patch(look.target),
                     false => style,
                 };
-                let style = if row
+                let selected = row
                     .selected
                     .as_ref()
-                    .is_some_and(|range| range.contains(&col))
-                {
-                    look.asked
-                } else {
-                    style
+                    .is_some_and(|range| range.contains(&col));
+                // A URL in a headline is underlined as in a note, on a bar
+                // and over a tag or WikiWord. Search Replace and a selection
+                // keep their own style.
+                let style = match within(&row.urls) && !asked && !selected {
+                    true => style.patch(look.link),
+                    false => style,
                 };
+                let style = if selected { look.asked } else { style };
                 // Leave marks, bands, links, tags and highlights alone,
                 // including on terminals that implement dim as an attribute.
                 let style = if row.dimmed

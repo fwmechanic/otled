@@ -817,8 +817,8 @@ headline or note is ordinary text.
     is opened: a path on a share that does not answer cannot hold up the
     screen.
 - A headline whose note holds a URL shows `↗` where the note's mark `≡` is,
-  in the same color; so does the status line of that note's window. In an
-  open note a URL is underlined.
+  in the same color; so does the status line of that note's window. URLs and
+  local paths are underlined in headlines and notes.
 - `f2` follows a reference in a headline or an open note. It checks
   the whole reference under the cursor before trying the links in the
   note. "WikiWords" gives the priority order. If the note has several

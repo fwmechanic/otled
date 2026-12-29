@@ -739,7 +739,7 @@ struct Look {
     refusal: Style,
     /// The rules of the status line.
     rule: Style,
-    /// A URL in an open note.
+    /// A URL in a headline or an open note.
     link: Style,
     /// The part of a pasted URL that S would remove.
     query: Style,
@@ -4445,6 +4445,216 @@ mod tests {
         );
         // The library's row has SKPlus's mark for both.
         assert_eq!(app.ed.window()[1].text, "    ≡B mid");
+    }
+
+    /// URLs and local paths in headlines are underlined as in notes, on the
+    /// current headline's bar and on a dimmed done headline too.
+    #[test]
+    fn urls_and_paths_in_headlines_are_underlined_like_notes() {
+        let (mut app, _scratch) = app("headline-links");
+        let url = "https://a.example/x";
+        keys(&mut app, "end space");
+        app.paste(&format!("see {url}."));
+        keys(&mut app, "down end space");
+        app.paste("file:///tmp/a.b and ~/notes/a.txt.");
+
+        let spans = |row: &str, words: &[&str]| -> Vec<u16> {
+            let mut xs = Vec::new();
+            for word in words {
+                let at = row
+                    .find(word)
+                    .unwrap_or_else(|| panic!("{word:?} in {row:?}"))
+                    as u16;
+                xs.extend(at..at + word.len() as u16);
+            }
+            xs
+        };
+        // On the current headline's bar, with and without terminal colors.
+        let mid = ["file:///tmp/a.b", "~/notes/a.txt"];
+        for colors in [Some(DARK), None] {
+            app.look = Look::new(colors);
+            let (buffer, _) = cells(&mut app, 90, 9);
+            let drawn = draw(&mut app, 90, 9);
+            let mid_want = spans(&drawn.rows[2], &mid);
+            let want: Vec<(u16, u16)> = mid_want.iter().map(|&x| (x, 2)).collect();
+            let underlined =
+                where_cells(&buffer, |cell| cell.modifier.contains(Modifier::UNDERLINED));
+            let on_this_row: Vec<(u16, u16)> =
+                underlined.into_iter().filter(|&(_, y)| y == 2).collect();
+            assert_eq!(on_this_row, want);
+            for &x in &mid_want {
+                let cell = &buffer[(x, 2)];
+                match colors {
+                    Some(_) => {
+                        assert_eq!(cell.bg, between(DARK.background, DARK.text, BAR_STRENGTH))
+                    }
+                    None => assert!(cell.modifier.contains(Modifier::REVERSED)),
+                }
+            }
+        }
+
+        // Off the bar they match the same URL in an open note.
+        keys(&mut app, "down");
+        app.look = Look::new(Some(DARK));
+        let (buffer, _) = cells(&mut app, 90, 9);
+        let drawn = draw(&mut app, 90, 9);
+        let top_want = spans(&drawn.rows[1], &[url]);
+        let mid_want = spans(&drawn.rows[2], &mid);
+        let mut want: Vec<(u16, u16)> = top_want.iter().map(|&x| (x, 1)).collect();
+        want.extend(mid_want.iter().map(|&x| (x, 2)));
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.modifier.contains(Modifier::UNDERLINED)),
+            want
+        );
+        let headline_mod = buffer[(top_want[0], 1)].modifier;
+        keys(&mut app, "f9");
+        app.paste(&format!("{url} file:///tmp/a.b ~/notes/a.txt."));
+        keys(&mut app, "esc f9");
+        let (note, _) = cells(&mut app, 90, 9);
+        let note_row = draw(&mut app, 90, 9).rows[1].clone();
+        let note_want = spans(&note_row, &[url, "file:///tmp/a.b", "~/notes/a.txt"]);
+        assert_eq!(
+            where_cells(&note, |cell| cell.modifier.contains(Modifier::UNDERLINED)),
+            note_want.iter().map(|&x| (x, 1)).collect::<Vec<_>>()
+        );
+        assert!(note_want
+            .iter()
+            .all(|&x| note[(x, 1)].modifier == headline_mod));
+
+        // Abandoned to the last place, and done, the URL keeps its underline.
+        keys(&mut app, "esc up a-x up");
+        app.look = Look::new(None);
+        assert!(app.ed.window()[1].dimmed);
+        let (buffer, _) = cells(&mut app, 90, 9);
+        let drawn = draw(&mut app, 90, 9);
+        for word in mid {
+            let at = drawn.rows[2]
+                .find(word)
+                .unwrap_or_else(|| panic!("{word:?} in {:?}", drawn.rows[2]))
+                as u16;
+            for x in at..at + word.len() as u16 {
+                let cell = &buffer[(x, 2)];
+                assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                assert!(!cell.modifier.contains(Modifier::DIM));
+            }
+        }
+    }
+
+    /// A URL's underline yields to Search Replace and to a selection.
+    #[test]
+    fn a_url_underline_yields_to_search_replace_and_selection() {
+        let (mut app, _scratch) = app("url-asked");
+        let url = "https://a.example/x";
+        keys(&mut app, "end space");
+        app.paste(url);
+        app.look = Look::new(Some(DARK));
+        let row = draw(&mut app, 64, 6).rows[1].clone();
+        let at = row.find(url).unwrap() as u16;
+        let span = at..at + url.len() as u16;
+
+        // Search Replace asks about the start of the URL, which is its own
+        // style instead of underlined.
+        keys(&mut app, "c-q a h t t p s enter z enter");
+        assert!(draw(&mut app, 64, 6).rows[0].contains("Replace (Y/N/A/Q)?"));
+        let (buffer, _) = cells(&mut app, 64, 6);
+        let asked = at..at + 5;
+        for x in asked.clone() {
+            let cell = &buffer[(x, 1)];
+            assert!(cell.modifier.contains(Modifier::REVERSED));
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        for x in asked.end..span.end {
+            let cell = &buffer[(x, 1)];
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        keys(&mut app, "q home");
+        let moves = format!("{}kp-center {}", "right ".repeat(6), "right ".repeat(5));
+        keys(&mut app, &moves);
+        let (buffer, _) = cells(&mut app, 64, 6);
+        for x in asked.clone() {
+            let cell = &buffer[(x, 1)];
+            assert!(cell.modifier.contains(Modifier::REVERSED));
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        keys(&mut app, "esc");
+    }
+
+    /// A URL's underline survives the marked-block band and sits alongside
+    /// time tags, WikiWord links and the target headline's first word.
+    #[test]
+    fn a_url_underline_composes_with_the_block_tag_and_wikiword_styles() {
+        let (mut app, _scratch) = app("url-compose");
+        let url = "https://a.example/x";
+        // The first headline begins with a WikiWord; the second holds that
+        // link, the URL, a tag and an undefined WikiWord; the cursor sits in
+        // the link on the third, which leaves the second off the bar.
+        keys(&mut app, "O t L space down end space");
+        app.paste(&format!("OtL {url} @bh NewWord"));
+        keys(&mut app, "down end space O t L up f7 down f8");
+        assert_eq!(app.ed.headlines()[0].text, b"OtL A top");
+        assert_eq!(
+            app.ed.headlines()[1].text,
+            format!("B mid OtL {url} @bh NewWord").into_bytes()
+        );
+        assert_eq!(app.ed.headlines()[2].text, b"C deep OtL");
+        assert!(app.ed.window()[1].in_block && !app.ed.window()[1].current);
+        assert!(app.ed.window()[2].in_block && app.ed.window()[2].current);
+
+        app.look = Look::new(Some(DARK));
+        let (band, bar_in_block) = block_bands(DARK);
+        let amber = app.look.wiki.fg.expect("a WikiWord has a color");
+        let Drawn { rows, .. } = draw(&mut app, 90, 9);
+        let (buffer, _) = cells(&mut app, 90, 9);
+        let span = |y: u16, word: &str| -> Vec<u16> {
+            let row = &rows[y as usize];
+            let at = row
+                .find(word)
+                .unwrap_or_else(|| panic!("{word:?} in {row:?}")) as u16;
+            (at..at + word.len() as u16).collect()
+        };
+        // Outline row 1 (screen row 2) is in the marked block, off the bar.
+        for &x in &span(2, url) {
+            let cell = &buffer[(x, 2)];
+            assert!(cell.modifier.contains(Modifier::UNDERLINED), "{cell:?}");
+            assert_eq!(cell.bg, band);
+            assert_eq!(cell.fg, Color::Reset);
+        }
+        // The tag keeps its cyan on the block's band and is not underlined.
+        for &x in &span(2, "@bh") {
+            let cell = &buffer[(x, 2)];
+            assert_eq!(cell.fg, Color::Cyan);
+            assert_eq!(cell.bg, band);
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        // A defined WikiWord link is amber on the band; an undefined one
+        // keeps its amber underline, not the URL's plain one.
+        for &x in &span(2, "OtL") {
+            let cell = &buffer[(x, 2)];
+            assert_eq!(cell.fg, amber);
+            assert_eq!(cell.bg, band);
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        for &x in &span(2, "NewWord") {
+            let cell = &buffer[(x, 2)];
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, band);
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(cell.underline_color, amber);
+        }
+        // The cursor is in the defined link on the current block row; its
+        // link and the target headline's first word still have their styles.
+        for &x in &span(3, "OtL") {
+            let cell = &buffer[(x, 3)];
+            assert_eq!(cell.fg, amber);
+            assert_eq!(cell.bg, bar_in_block);
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        for &x in &span(1, "OtL") {
+            let cell = &buffer[(x, 1)];
+            assert_eq!(cell.fg, amber);
+            assert!(cell.modifier.contains(Modifier::REVERSED));
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
     }
 
     #[test]
