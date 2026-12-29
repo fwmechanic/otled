@@ -5812,8 +5812,9 @@ mod tests {
         assert_eq!(opened.borrow().last().unwrap(), "file://server/share/x");
     }
 
-    /// A missing path whose final component contains `*` opens its parent
-    /// directory; literal paths and intermediate wildcards are unchanged.
+    /// A missing path whose final component contains a shell wildcard (`*`,
+    /// `?`, or `[...]`) opens its parent directory; literal paths,
+    /// intermediate wildcards, and an unmatched `[` are unchanged.
     #[test]
     fn f2_opens_the_parent_of_a_wildcard_leaf() {
         let (mut app, scratch) = app("open-wildcard");
@@ -5837,6 +5838,17 @@ mod tests {
         app.open("~/sub/*");
         assert_eq!(opened.borrow().last().unwrap(), &sub_text);
         assert_eq!(app.message, "Sent to opener ~/sub/*");
+        // `?` and a bracket expression are shell wildcards too.
+        for leaf in ["file?.txt", "[12].txt"] {
+            let target = format!("{dir}/{leaf}");
+            app.open(&target);
+            assert_eq!(opened.borrow().last().unwrap(), &dir);
+            assert_eq!(app.message, format!("Sent to opener {target}"));
+            assert!(!app.refused);
+        }
+        app.follow(Some("sub/[12].txt"));
+        assert_eq!(opened.borrow().last().unwrap(), &sub_text);
+        assert_eq!(app.message, "Sent to opener sub/[12].txt");
         // A file:// address: handed its resolved parent path with spaces decoded.
         let url = format!("file://{dir}/my%20dir/*");
         app.open(&url);
@@ -5860,6 +5872,7 @@ mod tests {
             format!("{dir}/plain/*"),
             format!("{dir}/*/child"),
             format!("{dir}/*/*"),
+            format!("{dir}/[12.txt"),
             format!("{dir}/gone.txt"),
         ] {
             app.open(&target);

@@ -416,18 +416,28 @@ pub fn local_path(url: &str, home: &str) -> Option<String> {
 }
 
 /// The directory to open instead of `path` when `path` itself is not there and
-/// its last component contains a wildcard (`*`): the parent directory, if it
-/// exists and is a directory. Intermediate wildcards do not resolve.
+/// its last component contains a shell wildcard (`*`, `?`, or `[...]`): the
+/// parent directory, if it exists and is a directory. Intermediate wildcards
+/// do not resolve.
 pub fn wildcard_parent(path: &Path) -> Option<PathBuf> {
     if path.exists() {
         return None;
     }
     let leaf = path.file_name()?.to_str()?;
-    if !leaf.contains('*') {
+    if !has_shell_wildcard(leaf) {
         return None;
     }
     let parent = path.parent()?;
     parent.is_dir().then(|| parent.to_path_buf())
+}
+
+/// A leaf contains a shell wildcard when it has `*`, `?`, or a `[...]` bracket
+/// expression: a `[` with a later `]`. An unmatched `[` is literal.
+fn has_shell_wildcard(leaf: &str) -> bool {
+    leaf.contains(['*', '?'])
+        || leaf
+            .find('[')
+            .is_some_and(|open| leaf[open + 1..].contains(']'))
 }
 
 /// Where each pasted web address and its query are in the original text.

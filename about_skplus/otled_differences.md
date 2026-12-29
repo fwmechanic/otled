@@ -835,11 +835,12 @@ headline or note is ordinary text.
   over.
   - A local path is handed over whole, with the home folder for its `~`; an
     address as it is written. If the path named is not there and its last
-    component contains a wildcard (`*`), that parent directory is handed over
-    instead (with `~` expanded and `%` escapes read), when it exists and is a
-    directory. Only the leaf is stripped: intermediate wildcards do not
-    resolve, and a literal file or directory whose name contains `*` opens as
-    it is. The status line still names the text as written.
+    component contains a shell wildcard (`*`, `?`, or `[...]`), that parent
+    directory is handed over instead (with `~` expanded and `%` escapes read),
+    when it exists and is a directory. Only the leaf is stripped: intermediate
+    wildcards do not resolve, and a literal file or directory whose name
+    contains a wildcard opens as it is. The status line still names the text as
+    written.
   - A file that is not there is not handed over: the status line says "No
     such file" and which. For a `file://` address the file is the path in
     it, its `%20` and the like read as characters; one that names another
