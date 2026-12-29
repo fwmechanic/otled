@@ -597,6 +597,17 @@ pub const MARK_CLOSED: char = '►';
 pub const MARK_NOTE: char = '≡';
 pub const MARK_CURRENT: char = '▌';
 
+/// Clip a raw (unscrolled, row-local) column range to the visible window
+/// `[left, left + cols)`. This is the shared clipping rule for the span
+/// columns of both notes and headlines; an empty range, or one wholly outside
+/// the window, gives `None`.
+pub(crate) fn window_span(range: Range<usize>, left: usize, cols: usize) -> Option<Range<usize>> {
+    let right = left.saturating_add(cols);
+    let from = range.start.max(left).saturating_sub(left);
+    let to = range.end.min(right).saturating_sub(left);
+    (from < to).then_some(from..to)
+}
+
 /// One row of the window, laid out as SKPlus lays it out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -1912,17 +1923,19 @@ impl Editor {
         cells.extend(h.text.iter().map(|&b| screen_char(b)));
         let text: String = cells.into_iter().skip(self.left).take(self.cols).collect();
         let shown = |col: usize| col.checked_sub(self.left).filter(|&col| col < self.cols);
-        let in_window = |col: usize| col.saturating_sub(self.left).min(self.cols);
         // A WikiWord is a link if a headline begins with it, but not where
         // it is the word that this headline begins with.
         let own = wiki::name_at(&h.text);
         let found = url::urls(&[&h.text]);
         let (mut links, mut unmade) = (Vec::new(), Vec::new());
         for (_, at) in wiki::outside_links(&[&h.text], &found) {
-            let cols = in_window(start + at.start)..in_window(start + at.end);
-            if Some(&at) == own.as_ref() || cols.is_empty() {
+            if Some(&at) == own.as_ref() {
                 continue;
             }
+            let Some(cols) = window_span(start + at.start..start + at.end, self.left, self.cols)
+            else {
+                continue;
+            };
             match names.contains(&h.text[at]) {
                 true => links.push(cols),
                 false => unmade.push(cols),
@@ -1930,13 +1943,15 @@ impl Editor {
         }
         let target = own
             .filter(|name| aim == Some(&h.text[name.clone()]))
-            .map(|name| in_window(start + name.start)..in_window(start + name.end))
-            .filter(|cols| !cols.is_empty());
+            .and_then(|name| {
+                window_span(start + name.start..start + name.end, self.left, self.cols)
+            });
         let urls: Vec<Range<usize>> = found
             .into_iter()
             .flat_map(|url| url.parts)
-            .map(|(_, at)| in_window(start + at.start)..in_window(start + at.end))
-            .filter(|cols| !cols.is_empty())
+            .filter_map(|(_, at)| {
+                window_span(start + at.start..start + at.end, self.left, self.cols)
+            })
             .collect();
         // In a filter's view a tag shows what the filter makes of it now,
         // and one that it does not ask about shows as any text.
@@ -1954,10 +1969,13 @@ impl Editor {
                 .filter(|child| child.level == h.level + 1)
                 .all(|child| tag::tags(&child.text).iter().any(tag::Tag::is_done));
         for tag in all {
-            let cols = in_window(start + tag.at.start)..in_window(start + tag.at.end);
-            if cols.is_empty() {
+            let Some(cols) = window_span(
+                start + tag.at.start..start + tag.at.end,
+                self.left,
+                self.cols,
+            ) else {
                 continue;
-            }
+            };
             // A word inside a tag is the tag's.
             let apart = |word: &Range<usize>| word.end <= cols.start || cols.end <= word.start;
             links.retain(apart);
@@ -1974,15 +1992,24 @@ impl Editor {
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
                 let from = start + run.at.at;
-                let asked = in_window(from)..in_window(from + self.search.replace_text.len());
-                Some(asked).filter(|asked| !asked.is_empty())
+                window_span(
+                    from..from + self.search.replace_text.len(),
+                    self.left,
+                    self.cols,
+                )
             }
             _ => None,
         };
         let selected = (i == self.cur && self.note.is_none())
             .then(|| self.argument_selection())
             .flatten()
-            .map(|range| in_window(start + range.start.at)..in_window(start + range.end.at));
+            .and_then(|range| {
+                window_span(
+                    start + range.start.at..start + range.end.at,
+                    self.left,
+                    self.cols,
+                )
+            });
         Row {
             text: text.trim_end().to_string(),
             current: i == self.cur,
@@ -7589,6 +7616,39 @@ mod tests {
         ed.set_size(3, 30);
         keys(&mut ed, "home");
         assert!(ed.window()[0].urls.is_empty());
+    }
+
+    /// The shared clipping rule keeps the visible part of a raw span, drops
+    /// empty and wholly off-screen spans, and saturates at the window edges.
+    #[test]
+    fn window_span_clips_to_the_visible_columns() {
+        assert_eq!(window_span(5..5, 0, 10), None);
+        assert_eq!(window_span(2..4, 5, 10), None);
+        assert_eq!(window_span(20..25, 5, 10), None);
+        assert_eq!(window_span(4..5, 5, 10), None);
+        assert_eq!(window_span(15..16, 5, 10), None);
+        assert_eq!(window_span(5..5, 5, 0), None);
+        assert_eq!(window_span(0..0, 5, 10), None);
+        // Adjacent to a boundary still keeps the span.
+        assert_eq!(window_span(5..8, 5, 10), Some(0..3));
+        assert_eq!(window_span(14..15, 5, 10), Some(9..10));
+        // Inside, partly cut on one side, and spanning the whole window.
+        assert_eq!(window_span(6..8, 5, 10), Some(1..3));
+        assert_eq!(window_span(2..7, 5, 10), Some(0..2));
+        assert_eq!(window_span(12..20, 5, 10), Some(7..10));
+        assert_eq!(window_span(2..20, 5, 10), Some(0..10));
+        // Arithmetic saturates when left + cols would overflow.
+        assert_eq!(window_span(0..5, usize::MAX, 10), None);
+        assert_eq!(window_span(0..usize::MAX, usize::MAX, 10), None);
+        assert_eq!(
+            window_span(usize::MAX - 1..usize::MAX, usize::MAX - 2, 10),
+            Some(1..2)
+        );
+        assert_eq!(
+            window_span(0..usize::MAX, 0, usize::MAX),
+            Some(0..usize::MAX)
+        );
+        assert_eq!(window_span(10..20, 5, usize::MAX), Some(5..15));
     }
 
     /// A row has the columns of its tags, and a word inside a tag is the

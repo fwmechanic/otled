@@ -8,7 +8,7 @@
 
 use crate::command::{Command, Input};
 use crate::history::History;
-use crate::outline::{cp437_byte, screen_char};
+use crate::outline::{cp437_byte, screen_char, window_span};
 use crate::search::{Direction, Matcher};
 use crate::url::{self, Url};
 use crate::wiki;
@@ -393,13 +393,11 @@ impl Note {
         let rows = self.lines.len().saturating_sub(self.top).min(self.rows);
         let mut links = vec![Vec::new(); rows];
         for (row, cols) in parts {
-            let from = cols.start.max(self.left) - self.left;
-            let to = cols
-                .end
-                .min(self.left + self.cols)
-                .saturating_sub(self.left);
-            if (self.top..self.top + rows).contains(&row) && from < to {
-                links[row - self.top].push(from..to);
+            if !(self.top..self.top + rows).contains(&row) {
+                continue;
+            }
+            if let Some(cols) = window_span(cols, self.left, self.cols) {
+                links[row - self.top].push(cols);
             }
         }
         links
