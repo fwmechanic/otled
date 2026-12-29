@@ -26,8 +26,8 @@ pub const MARGIN: usize = 65;
 /// when it opens the note ("Line too long - CR inserted").
 pub const MAX_LINE_CHARS: usize = 248;
 
-/// The most bytes a note has, CR LF between its lines counted: all that the
-/// file can hold, which stores a note's length in two bytes.
+/// The most bytes a note has in the editor, CR LF between its lines counted.
+/// This is an editor limit, independent of the file format.
 pub const MAX_NOTE_BYTES: usize = 65_535;
 
 /// What SKPlus's Notepad holds: of a longer note it keeps the first 8192 bytes
@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     /// A line takes 248 characters, as in SKPlus's Notepad, and a note 65535
-    /// bytes, as the file does; a key that would go beyond is refused and changes
+    /// bytes, as the editor does; a key that would go beyond is refused and changes
     /// nothing.
     #[test]
     fn what_a_note_holds() {

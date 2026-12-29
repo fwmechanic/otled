@@ -816,14 +816,14 @@ mod tests {
         assert!(app.accepts(Key::parse("n"), 20, 3));
         assert!(app.accepts(Key::parse("esc"), 20, 3));
         keys(&mut app, "n esc c-k w a enter");
-        let alias = scratch.dir.join("a.OTL");
-        let actual = scratch.dir.join("資料 moved.OTL");
+        let alias = scratch.dir.join("a.otl");
+        let actual = scratch.dir.join("資料 moved.otl");
         fs::rename(&alias, &actual).unwrap();
         std::os::unix::fs::symlink(&actual, &alias).unwrap();
         keys(&mut app, "c-k w a enter");
         assert!(matches!(app.asking, Some(Asking::Export { .. })));
         assert!(!app.accepts(Key::parse("y"), 20, 3));
-        assert!(draw(&mut app, 160, 4).rows[0].contains("資料 moved.OTL"));
+        assert!(draw(&mut app, 160, 4).rows[0].contains("資料 moved.otl"));
         assert_eq!(fs::read(&scratch.path).unwrap(), different);
     }
 
@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn a_wide_directory_keeps_the_argument_cursor_after_the_text() {
         let (mut app, _scratch) = app("wide-path");
-        app.name = "/資料/T.OTL".into();
+        app.name = "/資料/T.otl".into();
         keys(&mut app, "f10 x");
         for width in 20..30 {
             let (buffer, cursor) = cells(&mut app, width, 4);
@@ -878,13 +878,13 @@ mod tests {
             assert!(small.rows[0].contains("Resize to overwrite"));
         } else {
             assert!(small.rows[0].contains("Overwrite? Y/N"));
-            assert!(small.rows[1..].join("").contains("T.OTL"));
+            assert!(small.rows[1..].join("").contains("T.otl"));
         }
         assert!(draw(&mut app, 14, 2).rows[0].contains("Resize"));
-        assert!(draw(&mut app, 180, 3).rows[0].contains("T.OTL changed on disk. Overwrite it?"));
+        assert!(draw(&mut app, 180, 3).rows[0].contains("T.otl changed on disk. Overwrite it?"));
         assert!(!usable(14, 2) && !usable(19, 3) && !usable(20, 2) && usable(20, 3));
         keys(&mut app, "n c-k w");
-        let name = format!("{}tail.OTL", "a".repeat(85));
+        let name = format!("{}tail.otl", "a".repeat(85));
         fs::write(scratch.dir.join(&name), OUTLINE).unwrap();
         app.paste(&name);
         keys(&mut app, "enter");
@@ -893,7 +893,7 @@ mod tests {
         for width in [60, 80] {
             let screen = draw(&mut app, width, 6);
             assert!(screen.rows[0].contains("Overwrite? Y/N"));
-            assert!(screen.rows.join("").contains("tail.OTL"));
+            assert!(screen.rows.join("").contains("tail.otl"));
         }
         keys(&mut app, "esc");
         assert!(

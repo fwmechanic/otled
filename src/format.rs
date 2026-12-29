@@ -1,21 +1,33 @@
-//! The .OTL file: reading it into records and a tree, and writing a tree back.
+//! The `.otl` file: reading it into records and a tree, and writing a tree back.
 
 use serde::Serialize;
 use std::io;
 
-// The .OTL layout as SideKick Plus 1.00A reads and writes it. The details, and the
-// evidence for each of them, are in about_skplus/otl_file_format.md.
+#[cfg(test)]
+#[path = "../tests/support/legacy.rs"]
+mod legacy;
 
-/// Every outline starts with the word 931Ah.
-pub const MAGIC: [u8; 2] = [0x1a, 0x93];
-/// Ends a section. SKPlus looks for it only where a record would start.
+// The new `.otl` layout is specified in docs/otl_format.adoc. The legacy SideKick
+// Plus 1.00A `.OTL` layout is documented in about_skplus/otl_file_format.md and
+// stays read-only.
+
+/// Every file in the new format starts with the word 951Ah.
+pub const MAGIC: [u8; 2] = [0x1a, 0x95];
+/// The first byte of the format header: the version of the record layout.
+pub const VERSION: u8 = 1;
+/// The legacy SideKick Plus magic word, accepted for reading only.
+pub const LEGACY_MAGIC: [u8; 2] = [0x1a, 0x93];
+/// The largest serialized HL or Note payload either writer accepts.
+pub const MAX_FIELD_BYTES: usize = 128 * 1024 - 1;
+/// Ends a legacy section. SKPlus looks for it only where a record would start.
 pub const SECTION_END: u8 = 0x1a;
-/// Ends a headline's text. SKPlus writes FF, but it also takes any byte below 10h as
-/// the end, and keeps whichever byte it found.
+/// Ends a legacy headline's text. SKPlus writes FF, but it also takes any byte
+/// below 10h as the end, and keeps whichever byte it found.
 pub const TEXT_END: u8 = 0xff;
 /// In a headline's text: the next byte is a character as it stands.
 pub const TEXT_ESCAPE: u8 = 0x80;
-/// SKPlus drops what a headline has beyond this many characters.
+/// The editor's headline limit, independent of the file format. Legacy SKPlus
+/// drops what a headline has beyond this many characters.
 pub const MAX_TEXT_CHARS: usize = 254;
 
 // Attribute bits
@@ -88,11 +100,25 @@ pub struct Node {
 }
 
 /// A parsed file.
+#[derive(Debug)]
 pub struct Outline {
     /// The headlines in file order. The root record that precedes them is left out.
     pub recs: Vec<Rec>,
-    /// Where the file departs from what SKPlus writes (shown by --validate).
+    /// Legacy files' departures from what SKPlus writes (shown by --validate).
+    /// New-format files reject a noncanonical root instead, so these are always empty.
     pub anomalies: Vec<String>,
+    /// Whether the bytes were a legacy SideKick Plus `.OTL` file.
+    pub legacy: bool,
+}
+
+/// Whether the buffer starts with the new `.otl` magic word.
+pub fn has_otl_magic(buf: &[u8]) -> bool {
+    buf.starts_with(&MAGIC)
+}
+
+/// Whether the buffer starts with the legacy SideKick Plus `.OTL` magic word.
+pub fn is_legacy(buf: &[u8]) -> bool {
+    buf.starts_with(&LEGACY_MAGIC)
 }
 
 pub const ENCODINGS: [&str; 4] = ["cp437", "latin1", "ascii", "utf8"];
@@ -270,19 +296,235 @@ pub fn read_section(buf: &[u8], mut i: usize, enc: &str) -> io::Result<(Vec<Rec>
     }
 }
 
-/// A file is the magic word and two sections, each closed by 1A. SKPlus writes the
-/// first one empty and throws away whatever it reads there; the second holds the
-/// outline: a root record with no text, then one record per headline.
-pub fn parse_otl(buf: &[u8], enc: &str) -> io::Result<Outline> {
-    if buf.len() < 2 || buf[..2] != MAGIC {
+/// Write an unsigned LEB128 value in its shortest representation.
+pub fn write_varuint(buf: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+fn varuint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Read an unsigned LEB128 value from `buf` at `pos`, advancing `pos`.
+/// Rejects a truncated prefix, an unterminated or overflowing tenth byte, a
+/// value that does not fit in `usize`, and non-canonical (overlong) encodings.
+pub fn read_varuint(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
+    let mut value = 0u64;
+    for n in 0..10 {
+        let byte = *buf
+            .get(*pos)
+            .ok_or_else(|| cut_short("the file ends inside a length prefix"))?;
+        *pos += 1;
+        if n == 9 {
+            if byte & 0x80 != 0 {
+                return Err(invalid(
+                    "malformed length prefix: the value continues after ten bytes",
+                ));
+            }
+            if byte > 1 {
+                return Err(invalid("malformed length prefix: the value overflows u64"));
+            }
+            value |= u64::from(byte) << 63;
+            if varuint_len(value) != 10 {
+                return Err(invalid(
+                    "overlong length prefix (not the shortest encoding)",
+                ));
+            }
+            if usize::try_from(value).is_err() {
+                return Err(invalid("length prefix does not fit in memory"));
+            }
+            return Ok(value);
+        }
+        value |= u64::from(byte & 0x7f) << (7 * n);
+        if byte & 0x80 == 0 {
+            if varuint_len(value) != n + 1 {
+                return Err(invalid(
+                    "overlong length prefix (not the shortest encoding)",
+                ));
+            }
+            if usize::try_from(value).is_err() {
+                return Err(invalid("length prefix does not fit in memory"));
+            }
+            return Ok(value);
+        }
+    }
+    unreachable!("the tenth byte returns above")
+}
+
+/// Read a length prefix and its payload, checking the field limit and the
+/// remaining input before borrowing the payload.
+fn read_field(
+    buf: &[u8],
+    pos: &mut usize,
+    what: &str,
+    truncation: &str,
+) -> io::Result<(usize, usize, usize)> {
+    let prefix = *pos;
+    let len_u64 = read_varuint(buf, pos)?;
+    let len =
+        usize::try_from(len_u64).map_err(|_| invalid("length prefix does not fit in memory"))?;
+    if len > MAX_FIELD_BYTES {
+        return Err(invalid(format!(
+            "{what} length {len} exceeds the limit of {MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    if buf.len().saturating_sub(*pos) < len {
+        return Err(cut_short(truncation));
+    }
+    let payload = *pos;
+    *pos += len;
+    Ok((prefix, payload, len))
+}
+
+fn read_new_record(buf: &[u8], pos: &mut usize, enc: &str) -> io::Result<Rec> {
+    let (_, off_text, len_text) = read_field(
+        buf,
+        pos,
+        "headline",
+        "the file ends inside a headline's text",
+    )?;
+    if buf.len().saturating_sub(*pos) < 5 {
+        return Err(cut_short("the file ends inside a record"));
+    }
+    let off_attr = *pos;
+    let attr = buf[off_attr];
+    let off_open = off_attr + 1;
+    let open_word = u16::from_le_bytes([buf[off_open], buf[off_open + 1]]);
+    let off_delta = off_open + 2;
+    let delta = i16::from_le_bytes([buf[off_delta], buf[off_delta + 1]]);
+    *pos = off_delta + 2;
+
+    let mut note = None;
+    let mut off_note_len = None;
+    let mut off_note = None;
+    let mut note_len = 0;
+    if attr & A_NOTE != 0 {
+        let (prefix, payload, len) = read_field(buf, pos, "note", "the file ends inside a note")?;
+        off_note_len = Some(prefix);
+        off_note = Some(payload);
+        note_len = len;
+        note = Some(decode_bytes(&buf[payload..payload + len], enc));
+    }
+
+    let chars = buf[off_text..off_text + len_text].to_vec();
+    Ok(Rec {
+        text: decode_bytes(&chars, enc),
+        chars,
+        delta,
+        attr,
+        open_word,
+        term: TEXT_END,
+        note,
+        flags: Flags {
+            has_note: (attr & A_NOTE) != 0,
+            no_indent: (attr & A_NOINDENT) != 0,
+            cursor: (attr & A_CURSOR) != 0,
+            has_next_sibling: (attr & A_SIBFOLLOWS) != 0,
+            marked: (attr & A_MARKED) != 0,
+        },
+        off_text,
+        len_text,
+        // The new format has no text terminator.
+        off_terminator: off_attr,
+        off_attr,
+        off_open,
+        off_delta,
+        off_note_len,
+        off_note,
+        note_len,
+    })
+}
+
+fn parse_new(buf: &[u8], enc: &str) -> io::Result<Outline> {
+    if buf.len() < 3 {
+        return Err(cut_short("the file ends inside the format header"));
+    }
+    let version = buf[2];
+    if version != VERSION {
+        return Err(invalid(format!(
+            "unsupported .otl format version 0x{version:02x}"
+        )));
+    }
+    if buf.len() < 7 {
+        return Err(cut_short("the file ends inside the record count"));
+    }
+    let count = u32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]);
+    if count == 0 {
         return Err(invalid(
-            if buf.len() >= 2 && (buf[..2] == [0x41, 0x1a] || buf[..2] == [0x93, 0x1a]) {
-                "a scrambled outline (it starts with 41 1A or 93 1A): SKPlus reads these, this tool does not"
-            } else {
-                "not an outline (it does not start with 1A 93)"
-            },
+            "the file declares 0 records (it has no root record)",
         ));
     }
+    let mut pos = 7;
+    let mut recs = Vec::new();
+    for _ in 0..count {
+        recs.push(read_new_record(buf, &mut pos, enc)?);
+    }
+    if pos != buf.len() {
+        return Err(invalid(format!(
+            "{} byte(s) follow the {} declared record(s)",
+            buf.len() - pos,
+            count
+        )));
+    }
+    let root = recs.remove(0);
+    let canonical = root.len_text == 0
+        && root.attr == 0
+        && root.open_word == WORD_OPEN
+        && root.delta == -1
+        && root.note.is_none();
+    if !canonical {
+        return Err(invalid(
+            "invalid root record: the first record must have an empty headline, attr 0, open word FFFF, delta -1 and no note",
+        ));
+    }
+    Ok(Outline {
+        recs,
+        anomalies: Vec::new(),
+        legacy: false,
+    })
+}
+
+/// Parse either the new `.otl` format or a legacy SideKick Plus `.OTL` file.
+pub fn parse_otl(buf: &[u8], enc: &str) -> io::Result<Outline> {
+    if has_otl_magic(buf) {
+        return parse_new(buf, enc);
+    }
+    if is_legacy(buf) {
+        return parse_legacy(buf, enc);
+    }
+    Err(invalid(
+        if buf.len() >= 2 && (buf[..2] == [0x41, 0x1a] || buf[..2] == [0x93, 0x1a]) {
+            "a scrambled outline (it starts with 41 1A or 93 1A): SKPlus reads these, this tool does not"
+        } else {
+            "not an outline (it does not start with 1A 95 or 1A 93)"
+        },
+    ))
+}
+
+/// A legacy file is the magic word and two sections, each closed by 1A. SKPlus
+/// writes the first one empty and throws away whatever it reads there; the
+/// second holds the outline: a root record with no text, then one record per
+/// headline.
+fn parse_legacy(buf: &[u8], enc: &str) -> io::Result<Outline> {
+    Ok(parse_legacy_end(buf, enc)?.0)
+}
+
+fn parse_legacy_end(buf: &[u8], enc: &str) -> io::Result<(Outline, usize)> {
     let mut anomalies = Vec::<String>::new();
 
     let (first, i) = read_section(buf, 2, enc)?;
@@ -300,7 +542,8 @@ pub fn parse_otl(buf: &[u8], enc: &str) -> io::Result<Outline> {
             && root.term == TEXT_END
             && root.attr == 0
             && root.open_word == WORD_OPEN
-            && root.delta == -1;
+            && root.delta == -1
+            && root.note.is_none();
         if !usual {
             anomalies
                 .push("the root record (the first one) is not the empty one SKPlus writes".into());
@@ -313,7 +556,14 @@ pub fn parse_otl(buf: &[u8], enc: &str) -> io::Result<Outline> {
         ));
     }
 
-    Ok(Outline { recs, anomalies })
+    Ok((
+        Outline {
+            recs,
+            anomalies,
+            legacy: true,
+        },
+        end,
+    ))
 }
 
 /// Depth of each headline, 0 for the top level, by SKPlus's rule: a positive delta
@@ -386,7 +636,7 @@ impl Drop for Node {
     }
 }
 
-// Encode helpers to write .OTL from a Node tree
+// Encode helpers to write `.otl` from a Node tree
 
 /// The reverse of decode_bytes; a character the encoding lacks becomes '?'.
 pub fn encode_str(s: &str, enc: &str) -> Vec<u8> {
@@ -416,49 +666,32 @@ pub fn encode_str(s: &str, enc: &str) -> Vec<u8> {
     }
 }
 
-/// Pack a headline's characters the way SKPlus's writer does: a space goes into the
-/// high bit of the plain character before it, and a character that would read as
-/// something else (below 10h, 7Fh and above) gets 80h in front of it.
-///
-/// Two departures, both read back correctly by SKPlus: no space is folded into an
-/// escaped character (SKPlus does, and then reads a different character back), and a
-/// leading 1Ah is escaped (SKPlus writes it bare, and then takes it for the end of
-/// the outline).
-pub fn encode_text(chars: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chars.len());
-    let mut foldable = false; // the last byte written can take a space in its high bit
-    for (n, &c) in chars.iter().enumerate() {
-        if c == b' ' && foldable {
-            *out.last_mut().expect("foldable implies a byte") |= 0x80;
-            foldable = false;
-        } else if !(0x10..0x7f).contains(&c) || (n == 0 && c == SECTION_END) {
-            out.push(TEXT_ESCAPE);
-            out.push(c);
-            foldable = false;
-        } else {
-            out.push(c);
-            foldable = true;
-        }
+fn check_field_len(what: &str, len: usize) -> io::Result<()> {
+    if len > MAX_FIELD_BYTES {
+        return Err(invalid(format!(
+            "{what} is {len} bytes; the limit is {MAX_FIELD_BYTES} bytes"
+        )));
     }
-    out
+    Ok(())
 }
 
-pub fn push_record(
+/// Append one record in the new format. The note bit is derived from whether a
+/// note is given. All checks happen before any bytes are appended.
+fn push_new_record(
     buf: &mut Vec<u8>,
     text: &[u8],
-    term: u8,
     attr: u8,
     open_word: u16,
     delta: i16,
     note: Option<&[u8]>,
 ) -> io::Result<()> {
-    if !ends_text(term) {
-        return Err(invalid("invalid .OTL headline terminator"));
+    check_field_len("headline", text.len())?;
+    if let Some(note) = note {
+        check_field_len("note", note.len())?;
     }
-    let length = u16::try_from(note.unwrap_or_default().len())
-        .map_err(|_| invalid("note is too long for an .OTL file"))?;
-    buf.extend(encode_text(text));
-    buf.push(term);
+    let start = buf.len();
+    write_varuint(buf, text.len() as u64);
+    buf.extend_from_slice(text);
     buf.push(if note.is_some() {
         attr | A_NOTE
     } else {
@@ -467,9 +700,10 @@ pub fn push_record(
     buf.extend_from_slice(&open_word.to_le_bytes());
     buf.extend_from_slice(&delta.to_le_bytes());
     if let Some(note) = note {
-        buf.extend_from_slice(&length.to_le_bytes());
+        write_varuint(buf, note.len() as u64);
         buf.extend_from_slice(note);
     }
+    debug_assert!(buf.len() > start);
     Ok(())
 }
 
@@ -478,12 +712,12 @@ pub fn push_record(
 pub(crate) struct OtlWriter {
     buf: Vec<u8>,
     previous: Option<usize>,
+    count: u32,
 }
 
 pub(crate) struct Record<'a> {
     pub text: &'a [u8],
     pub note: Option<&'a [u8]>,
-    pub term: u8,
     pub open_word: u16,
     pub open: bool,
     pub no_indent: bool,
@@ -502,11 +736,13 @@ pub(crate) fn level_delta(previous: Option<usize>, level: usize) -> Option<i16> 
 impl OtlWriter {
     pub fn new() -> Self {
         let mut buf = MAGIC.to_vec();
-        buf.push(SECTION_END);
-        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None).expect("empty root");
+        buf.push(VERSION);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_new_record(&mut buf, b"", 0, WORD_OPEN, -1, None).expect("empty root");
         Self {
             buf,
             previous: None,
+            count: 1,
         }
     }
     pub fn record(&mut self, r: Record<'_>) -> io::Result<()> {
@@ -527,20 +763,30 @@ impl OtlWriter {
             r.open_word & !OPEN_BIT
         };
         let delta = level_delta(self.previous, r.level)
-            .ok_or_else(|| invalid("level change too large for an .OTL file"))?;
-        push_record(&mut self.buf, r.text, r.term, attr, open, delta, r.note)?;
+            .ok_or_else(|| invalid("level change too large for an .otl file"))?;
+        let next_count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| invalid("too many records for an .otl file"))?;
+        let start = self.buf.len();
+        if let Err(e) = push_new_record(&mut self.buf, r.text, attr, open, delta, r.note) {
+            self.buf.truncate(start);
+            return Err(e);
+        }
+        self.count = next_count;
         self.previous = Some(r.level);
         Ok(())
     }
     pub fn finish(mut self) -> Vec<u8> {
-        self.buf.push(SECTION_END);
+        self.buf[3..7].copy_from_slice(&self.count.to_le_bytes());
         self.buf
     }
 }
 
-/// Write a tree as SKPlus would save it: magic, the empty first section, the root
-/// record, then the headlines depth first. The note and sibling bits come from the
-/// tree's shape; cursor, mark, no-indent and the open word come from each node.
+/// Write a tree in the new `.otl` format: magic, version, record count, the
+/// root record, then the headlines depth first. The note and sibling bits come
+/// from the tree's shape; cursor, mark, no-indent and the open word come from
+/// each node.
 pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> io::Result<Vec<u8>> {
     let mut writer = OtlWriter::new();
     let mut pending = vec![nodes.iter()];
@@ -552,7 +798,6 @@ pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> io::Result<Vec<u8>> {
         writer.record(Record {
             text: &encode_str(&n.text, enc),
             note: n.note.as_ref().map(|s| encode_str(s, enc)).as_deref(),
-            term: n.term,
             open_word: n.open_word,
             open: !n.collapsed,
             no_indent: n.flags.no_indent,
@@ -568,9 +813,64 @@ pub fn serialize_tree_to_otl(nodes: &[Node], enc: &str) -> io::Result<Vec<u8>> {
     Ok(writer.finish())
 }
 
+/// Convert a legacy SideKick Plus file's records directly to the new format,
+/// preserving headline and note bytes, order, raw attributes, open words and
+/// deltas. The legacy root record is replaced by a canonical new root. Only
+/// canonical legacy `1A 93` input is accepted: records in the first section,
+/// a missing or noncanonical root, and trailing bytes are rejected.
+pub fn legacy_to_new(buf: &[u8]) -> io::Result<Vec<u8>> {
+    if !is_legacy(buf) {
+        return Err(invalid(if has_otl_magic(buf) {
+            "already in the new .otl format"
+        } else if buf.len() >= 2 && (buf[..2] == [0x41, 0x1a] || buf[..2] == [0x93, 0x1a]) {
+            "a scrambled outline (it starts with 41 1A or 93 1A): SKPlus reads these, this tool does not"
+        } else {
+            "not a legacy .OTL file (it does not start with 1A 93)"
+        }));
+    }
+    // Latin-1 maps each byte to one character and back without loss.
+    let outline = parse_legacy(buf, "latin1")?;
+    if !outline.anomalies.is_empty() {
+        return Err(invalid(format!(
+            "legacy .OTL file is not canonical: {}",
+            outline.anomalies.join("; ")
+        )));
+    }
+    let recs = outline.recs;
+    let count =
+        u32::try_from(recs.len() + 1).map_err(|_| invalid("too many records for an .otl file"))?;
+    let mut out = MAGIC.to_vec();
+    out.push(VERSION);
+    out.extend_from_slice(&count.to_le_bytes());
+    push_new_record(&mut out, b"", 0, WORD_OPEN, -1, None)?;
+    for r in recs {
+        let note = r.note.as_deref().map(|s| encode_str(s, "latin1"));
+        push_new_record(
+            &mut out,
+            &r.chars,
+            r.attr,
+            r.open_word,
+            r.delta,
+            note.as_deref(),
+        )?;
+    }
+    Ok(out)
+}
+
+/// Recorded case `delete-before-at-start/in.OTL` carries recorder output after the
+/// closing 1A. Tests that need to open recorded legacy files trim that artifact
+/// before using the strict converter.
+#[cfg(test)]
+pub(crate) fn legacy_fixture_to_new(buf: &[u8]) -> io::Result<Vec<u8>> {
+    let (_, end) = parse_legacy_end(buf, "latin1")?;
+    legacy_to_new(&buf[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::legacy::{encode_text, push_legacy_record};
 
     /// An outline that SideKick Plus 1.00A itself loaded and saved back byte for byte
     /// (in DOSBox, with the hidden marks displayed first). It exercises every part of
@@ -578,9 +878,15 @@ mod tests {
     const SKPLUS_FEATURES: &[u8] = include_bytes!("../testdata/skplus_features.OTL");
 
     // One record, text packed as SKPlus packs it and ended with FF.
-    fn rec_bytes(text: &str, attr: u8, open_word: u16, delta: i16, note: Option<&[u8]>) -> Vec<u8> {
+    fn legacy_rec(
+        text: &str,
+        attr: u8,
+        open_word: u16,
+        delta: i16,
+        note: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut v = Vec::new();
-        push_record(
+        push_legacy_record(
             &mut v,
             text.as_bytes(),
             TEXT_END,
@@ -593,13 +899,13 @@ mod tests {
         v
     }
 
-    // A whole file: magic, the empty first section, the root record, the given
-    // headline records and the closing 1A.
-    fn otl_file(records: Vec<Vec<u8>>) -> Vec<u8> {
+    // A whole legacy file: magic, the empty first section, the root record, the
+    // given headline records and the closing 1A.
+    fn legacy_file(records: Vec<Vec<u8>>) -> Vec<u8> {
         let mut v = Vec::new();
-        v.extend(MAGIC);
+        v.extend(LEGACY_MAGIC);
         v.push(SECTION_END);
-        v.extend(rec_bytes("", 0x00, WORD_OPEN, -1, None));
+        v.extend(legacy_rec("", 0x00, WORD_OPEN, -1, None));
         for r in records {
             v.extend(r);
         }
@@ -607,36 +913,51 @@ mod tests {
         v
     }
 
-    // What a record says, without where it sits in the file.
-    fn essence(recs: &[Rec]) -> Vec<(String, u8, u16, u8, i16, Option<String>)> {
+    fn new_rec_bytes(
+        text: &[u8],
+        attr: u8,
+        open_word: u16,
+        delta: i16,
+        note: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut v = Vec::new();
+        push_new_record(&mut v, text, attr, open_word, delta, note).unwrap();
+        v
+    }
+
+    // A whole new-format file: header, root record, then the given records.
+    fn new_file(records: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut v = MAGIC.to_vec();
+        v.push(VERSION);
+        v.extend_from_slice(&((records.len() + 1) as u32).to_le_bytes());
+        push_new_record(&mut v, b"", 0, WORD_OPEN, -1, None).unwrap();
+        for r in records {
+            v.extend(r);
+        }
+        v
+    }
+
+    // What a record says, without where it sits in the file or its legacy terminator.
+    fn content_essence(recs: &[Rec]) -> Vec<(String, u8, u16, i16, Option<String>)> {
         recs.iter()
-            .map(|r| {
-                (
-                    r.text.clone(),
-                    r.attr,
-                    r.open_word,
-                    r.term,
-                    r.delta,
-                    r.note.clone(),
-                )
-            })
+            .map(|r| (r.text.clone(), r.attr, r.open_word, r.delta, r.note.clone()))
             .collect()
     }
 
     #[test]
     fn parse_and_build_tree_basic() {
         // Parent, then Child1 with a note one level down, then Child2 as its sibling
-        let parent = rec_bytes("Parent", 0x00, WORD_OPEN, 1, None);
+        let parent = legacy_rec("Parent", 0x00, WORD_OPEN, 1, None);
         let note_text = b"Line1\r\nLine2"; // CRLF normalized later
-        let child1 = rec_bytes(
+        let child1 = legacy_rec(
             "Child1",
             A_NOTE | A_SIBFOLLOWS,
             WORD_OPEN,
             1,
             Some(note_text),
         );
-        let child2 = rec_bytes("Child2", 0x00, WORD_OPEN, 0, None);
-        let buf = otl_file(vec![parent, child1, child2]);
+        let child2 = legacy_rec("Child2", 0x00, WORD_OPEN, 0, None);
+        let buf = legacy_file(vec![parent, child1, child2]);
 
         let outline = parse_otl(&buf, "latin1").expect("parse otl");
         let recs = &outline.recs;
@@ -662,11 +983,11 @@ mod tests {
     fn records_derive_the_note_flag_and_validate_the_terminator_before_writing() {
         let mut buf = Vec::new();
         for (attr, note) in [(A_NOTE, None), (0, Some(&b""[..])), (0, Some(&b"body"[..]))] {
-            push_record(&mut buf, b"x", 0, attr, WORD_OPEN, 0, note).unwrap();
+            push_legacy_record(&mut buf, b"x", 0, attr, WORD_OPEN, 0, note).unwrap();
         }
         let len = buf.len();
         for term in [0x10, SECTION_END, TEXT_ESCAPE, 0xfe] {
-            assert!(push_record(&mut buf, b"x", term, 0, WORD_OPEN, 0, None).is_err());
+            assert!(push_legacy_record(&mut buf, b"x", term, 0, WORD_OPEN, 0, None).is_err());
             assert_eq!(buf.len(), len);
         }
         buf.push(SECTION_END);
@@ -685,7 +1006,9 @@ mod tests {
     fn oversized_notes_fail_before_appending_a_partial_record() {
         let mut buf = Vec::new();
         let note = vec![0; usize::from(u16::MAX) + 1];
-        assert!(push_record(&mut buf, b"", TEXT_END, A_NOTE, WORD_OPEN, 1, Some(&note)).is_err());
+        assert!(
+            push_legacy_record(&mut buf, b"", TEXT_END, A_NOTE, WORD_OPEN, 1, Some(&note)).is_err()
+        );
         assert!(buf.is_empty());
     }
 
@@ -700,7 +1023,8 @@ mod tests {
                 let buf = std::fs::read(&path).unwrap();
                 let parsed = parse_otl(&buf, "cp437").unwrap();
                 let tree = serialize_tree_to_otl(&build_tree(&parsed.recs), "cp437").unwrap();
-                assert!(editor_agrees(&buf, &tree), "{}", path.display());
+                let new = legacy_fixture_to_new(&buf).unwrap();
+                assert!(editor_agrees(&new, &tree), "{}", path.display());
             }
         }
     }
@@ -724,40 +1048,43 @@ mod tests {
 
     #[test]
     fn roundtrip_tree_to_otl_and_back() {
-        let parent = rec_bytes("Parent", 0x00, WORD_OPEN, 1, None);
-        let child1 = rec_bytes(
-            "Child1",
+        let parent = new_rec_bytes(b"Parent", 0x00, WORD_OPEN, 1, None);
+        let child1 = new_rec_bytes(
+            b"Child1",
             A_NOTE | A_SIBFOLLOWS,
             WORD_OPEN,
             1,
             Some(b"Line1\r\nLine2"),
         );
-        let child2 = rec_bytes("Child2", 0x00, WORD_CLOSED, 0, None);
-        let buf = otl_file(vec![parent, child1, child2]);
+        let child2 = new_rec_bytes(b"Child2", 0x00, WORD_CLOSED, 0, None);
+        let buf = new_file(vec![parent, child1, child2]);
 
-        let tree = build_tree(&parse_otl(&buf, "latin1").expect("parse otl").recs);
+        let outline = parse_otl(&buf, "latin1").expect("parse otl");
+        assert!(!outline.legacy);
+        assert!(outline.anomalies.is_empty(), "{:?}", outline.anomalies);
+        let tree = build_tree(&outline.recs);
         assert_eq!(serialize_tree_to_otl(&tree, "latin1").unwrap(), buf);
     }
 
-    // Generates a sample .OTL from a small tree and writes it to a temp dir.
+    // Generates a sample .otl from a small tree and writes it to a temp dir.
     // Run manually: cargo test generate_sample_tree_otl -- --ignored --nocapture
     #[test]
     #[ignore]
     fn generate_sample_tree_otl() {
         use std::path::PathBuf;
         // Create a tree by parsing some bytes, then re-serialize via our serializer
-        let a = rec_bytes("Demo", A_CURSOR | A_SIBFOLLOWS, WORD_OPEN, 1, None);
-        let intro = rec_bytes(
+        let a = legacy_rec("Demo", A_CURSOR | A_SIBFOLLOWS, WORD_OPEN, 1, None);
+        let intro = legacy_rec(
             "Intro",
             A_NOTE,
             WORD_OPEN,
             0,
             Some(b"Created by tests\r\nEnjoy!"),
         );
-        let tasks = rec_bytes("Tasks", 0x00, WORD_OPEN, 1, None);
-        let item1 = rec_bytes("Item1", A_SIBFOLLOWS, WORD_OPEN, 1, None);
-        let item2 = rec_bytes("Item2", 0x00, WORD_OPEN, 0, None);
-        let buf = otl_file(vec![a, intro, tasks, item1, item2]);
+        let tasks = legacy_rec("Tasks", 0x00, WORD_OPEN, 1, None);
+        let item1 = legacy_rec("Item1", A_SIBFOLLOWS, WORD_OPEN, 1, None);
+        let item2 = legacy_rec("Item2", 0x00, WORD_OPEN, 0, None);
+        let buf = legacy_file(vec![a, intro, tasks, item1, item2]);
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
         let tree = build_tree(&recs);
 
@@ -766,10 +1093,10 @@ mod tests {
         // Use target tmpdir for test outputs
         let mut out =
             PathBuf::from(std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "target".into()));
-        out.push("roundtrip-demo.SKP.OTL");
+        out.push("roundtrip-demo.otl");
         std::fs::create_dir_all(out.parent().unwrap()).ok();
-        std::fs::write(&out, &out_bytes).expect("write sample .OTL");
-        println!("Wrote sample .OTL to {}", out.display());
+        std::fs::write(&out, &out_bytes).expect("write sample .otl");
+        println!("Wrote sample .otl to {}", out.display());
     }
 
     #[test]
@@ -780,13 +1107,13 @@ mod tests {
         // D     (-5: never above the top level)
         //   E   (+1)
         //   F   (0)
-        let buf = otl_file(vec![
-            rec_bytes("A", 0x00, WORD_OPEN, 1, None),
-            rec_bytes("B", 0x00, WORD_OPEN, 3, None),
-            rec_bytes("C", 0x00, WORD_OPEN, -1, None),
-            rec_bytes("D", 0x00, WORD_OPEN, -5, None),
-            rec_bytes("E", 0x00, WORD_OPEN, 1, None),
-            rec_bytes("F", 0x00, WORD_OPEN, 0, None),
+        let buf = legacy_file(vec![
+            legacy_rec("A", 0x00, WORD_OPEN, 1, None),
+            legacy_rec("B", 0x00, WORD_OPEN, 3, None),
+            legacy_rec("C", 0x00, WORD_OPEN, -1, None),
+            legacy_rec("D", 0x00, WORD_OPEN, -5, None),
+            legacy_rec("E", 0x00, WORD_OPEN, 1, None),
+            legacy_rec("F", 0x00, WORD_OPEN, 0, None),
         ]);
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
         assert_eq!(depths(&recs), vec![0, 1, 0, 0, 1, 1]);
@@ -846,8 +1173,9 @@ mod tests {
     }
 
     #[test]
-    fn skplus_fixture_reads_and_writes_back_byte_for_byte() {
+    fn skplus_fixture_reads_as_legacy_and_converts() {
         let outline = parse_otl(SKPLUS_FEATURES, "cp437").expect("parse fixture");
+        assert!(outline.legacy);
         assert!(outline.anomalies.is_empty(), "{:?}", outline.anomalies);
         let recs = &outline.recs;
 
@@ -879,10 +1207,14 @@ mod tests {
         assert_eq!(recs[8].note.as_deref(), Some("line1\r\nline2"));
         assert_eq!(recs.iter().filter(|r| r.flags.cursor).count(), 1);
 
-        let tree = build_tree(recs);
+        let converted = legacy_to_new(SKPLUS_FEATURES).expect("convert fixture");
+        let new = parse_otl(&converted, "cp437").expect("parse converted");
+        assert!(!new.legacy);
+        assert!(new.anomalies.is_empty(), "{:?}", new.anomalies);
+        assert_eq!(content_essence(&new.recs), content_essence(recs));
         assert_eq!(
-            serialize_tree_to_otl(&tree, "cp437").unwrap(),
-            SKPLUS_FEATURES
+            new.recs.iter().map(|r| r.chars.clone()).collect::<Vec<_>>(),
+            recs.iter().map(|r| r.chars.clone()).collect::<Vec<_>>()
         );
     }
 
@@ -890,14 +1222,15 @@ mod tests {
     fn reads_what_skplus_reads_and_says_what_is_odd() {
         // Records in the first section are discarded; so SKPlus does.
         let mut buf = Vec::new();
-        buf.extend(MAGIC);
-        buf.extend(rec_bytes("", 0x00, WORD_OPEN, -1, None));
-        buf.extend(rec_bytes("ghost", 0x00, WORD_OPEN, 1, None));
+        buf.extend(LEGACY_MAGIC);
+        buf.extend(legacy_rec("", 0x00, WORD_OPEN, -1, None));
+        buf.extend(legacy_rec("ghost", 0x00, WORD_OPEN, 1, None));
         buf.push(SECTION_END);
-        buf.extend(rec_bytes("", 0x00, WORD_OPEN, -1, None));
-        buf.extend(rec_bytes("real", A_CURSOR, WORD_OPEN, 1, None));
+        buf.extend(legacy_rec("", 0x00, WORD_OPEN, -1, None));
+        buf.extend(legacy_rec("real", A_CURSOR, WORD_OPEN, 1, None));
         buf.push(SECTION_END);
         let outline = parse_otl(&buf, "cp437").expect("parse otl");
+        assert!(outline.legacy);
         assert_eq!(outline.recs.len(), 1);
         assert_eq!(outline.recs[0].text, "real");
         assert_eq!(outline.anomalies.len(), 1);
@@ -905,10 +1238,10 @@ mod tests {
 
         // Two empty sections: an outline with nothing in it.
         let outline = parse_otl(b"\x1a\x93\x1a\x1a", "cp437").expect("parse otl");
-        assert!(outline.recs.is_empty() && outline.anomalies.is_empty());
+        assert!(outline.legacy && outline.recs.is_empty() && outline.anomalies.is_empty());
 
         // Bytes after the closing 1A are reported.
-        let mut buf = otl_file(vec![rec_bytes("x", A_CURSOR, WORD_OPEN, 1, None)]);
+        let mut buf = legacy_file(vec![legacy_rec("x", A_CURSOR, WORD_OPEN, 1, None)]);
         buf.extend(b"junk");
         let outline = parse_otl(&buf, "cp437").expect("parse otl");
         assert_eq!(outline.recs.len(), 1);
@@ -917,9 +1250,9 @@ mod tests {
 
     #[test]
     fn rejects_what_is_not_a_whole_outline() {
-        let whole = otl_file(vec![
-            rec_bytes("one", A_CURSOR | A_SIBFOLLOWS, WORD_OPEN, 1, None),
-            rec_bytes("two", A_NOTE, WORD_OPEN, 0, Some(b"note")),
+        let whole = legacy_file(vec![
+            legacy_rec("one", A_CURSOR | A_SIBFOLLOWS, WORD_OPEN, 1, None),
+            legacy_rec("two", A_NOTE, WORD_OPEN, 0, Some(b"note")),
         ]);
         assert!(parse_otl(&whole, "cp437").is_ok());
 
@@ -941,10 +1274,10 @@ mod tests {
     // Usage:
     //   OTL_SRC_RO_DIR=/path/to/your/otl cargo test roundtrip_real_dir -- --ignored --nocapture
     //
-    // Each file must come back byte for byte, or differ only by the spaces SKPlus left
-    // plain (see TextRead::plain_spaces); those are written folded. Files that are
-    // empty or lack the closing 1A are unfinished writes caught by the watcher: they
-    // must fail to parse, and are counted apart.
+    // Each legacy file must convert to the new format and come back through the new
+    // writer with the same records and text. Files that are empty or lack the closing
+    // 1A are unfinished writes caught by the watcher: they must fail to parse, and
+    // are counted apart.
     #[test]
     #[ignore]
     fn roundtrip_real_dir() {
@@ -992,8 +1325,8 @@ mod tests {
         );
 
         let mut failures = Vec::<String>::new();
-        let (mut identical, mut refolded, mut unfinished) = (0, 0, 0);
-        println!("Found {} .OTL files; round-tripping...", files.len());
+        let (mut converted_ok, mut unfinished) = (0, 0);
+        println!("Found {} .OTL files; converting...", files.len());
 
         for path in files {
             let pretty = path.display().to_string();
@@ -1019,50 +1352,524 @@ mod tests {
                     continue;
                 }
             };
-            if !outline.anomalies.is_empty() {
+            if !outline.legacy || !outline.anomalies.is_empty() {
                 failures.push(format!("{pretty}: {:?}", outline.anomalies));
                 continue;
             }
 
+            let converted = match legacy_to_new(&buf) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    failures.push(format!("{pretty}: conversion failed: {e}"));
+                    continue;
+                }
+            };
+            let converted_outline = match parse_otl(&converted, "cp437") {
+                Ok(outline) if !outline.legacy && outline.anomalies.is_empty() => outline,
+                Ok(outline) => {
+                    failures.push(format!(
+                        "{pretty}: converted anomalies {:?}",
+                        outline.anomalies
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(format!("{pretty}: converted parse failed: {e}"));
+                    continue;
+                }
+            };
+            if content_essence(&converted_outline.recs) != content_essence(&outline.recs) {
+                failures.push(format!("{pretty}: conversion changed records"));
+                continue;
+            }
+
             let buf2 = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437").unwrap();
-            if !editor_agrees(&buf, &buf2) {
+            if !editor_agrees(&converted, &buf2) {
                 failures.push(format!("{pretty}: editor and decoder disagree"));
                 continue;
             }
-            if buf2 == buf {
-                identical += 1;
+            let again = parse_otl(&buf2, "cp437").unwrap();
+            if content_essence(&again.recs) != content_essence(&outline.recs) {
+                failures.push(format!("{pretty}: new writer changed records"));
                 continue;
             }
-            let plain_spaces: usize = outline
-                .recs
-                .iter()
-                .map(|r| {
-                    read_text(&buf, r.off_text)
-                        .expect("parsed once")
-                        .plain_spaces
-                })
-                .sum();
-            let same_content = parse_otl(&buf2, "cp437")
-                .map(|again| essence(&again.recs) == essence(&outline.recs))
-                .unwrap_or(false);
-            if same_content && plain_spaces > 0 && buf.len() == buf2.len() + plain_spaces {
-                refolded += 1;
-                println!("{pretty}: same but for {plain_spaces} space(s) SKPlus left plain");
-            } else {
-                let offset = buf
-                    .iter()
-                    .zip(&buf2)
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(buf.len().min(buf2.len()));
-                failures.push(format!("{pretty}: differs at byte {offset}"));
-            }
+            converted_ok += 1;
         }
 
         println!(
-            "{identical} byte for byte, {refolded} same but for plain spaces, \
-             {unfinished} unfinished writes rejected, {} failed",
+            "{converted_ok} converted and round-tripped, {unfinished} unfinished writes rejected, {} failed",
             failures.len()
         );
         assert!(failures.is_empty(), "{:#?}", failures);
+    }
+
+    #[test]
+    fn varuint_round_trips_and_uses_the_shortest_encoding() {
+        let mut max = vec![0xff; 9];
+        max.push(0x01);
+        let cases: Vec<(u64, Vec<u8>)> = vec![
+            (0, vec![0x00]),
+            (1, vec![0x01]),
+            (127, vec![0x7f]),
+            (128, vec![0x80, 0x01]),
+            (255, vec![0xff, 0x01]),
+            (16_383, vec![0xff, 0x7f]),
+            (16_384, vec![0x80, 0x80, 0x01]),
+            (MAX_FIELD_BYTES as u64, vec![0xff, 0xff, 0x07]),
+            (u64::MAX, max),
+        ];
+        for (value, expected) in cases {
+            let mut buf = Vec::new();
+            write_varuint(&mut buf, value);
+            assert_eq!(buf, expected, "encoding {value}");
+            let mut pos = 0;
+            assert_eq!(read_varuint(&buf, &mut pos).unwrap(), value);
+            assert_eq!(pos, buf.len(), "consumed bytes for {value}");
+        }
+    }
+
+    #[test]
+    fn varuint_rejects_malformed_overlong_and_truncated_prefixes() {
+        let kind = |bytes: &[u8]| {
+            let mut pos = 0;
+            read_varuint(bytes, &mut pos).unwrap_err().kind()
+        };
+        assert_eq!(kind(&[0x80, 0x00]), io::ErrorKind::InvalidData);
+        assert_eq!(kind(&[0x81, 0x00]), io::ErrorKind::InvalidData);
+        assert_eq!(kind(&[0xff, 0x00]), io::ErrorKind::InvalidData);
+        assert_eq!(kind(&[0x80, 0x80, 0x00]), io::ErrorKind::InvalidData);
+        assert_eq!(kind(&[0x80]), io::ErrorKind::UnexpectedEof);
+        assert_eq!(kind(&[]), io::ErrorKind::UnexpectedEof);
+        assert_eq!(kind(&[0xff; 9]), io::ErrorKind::UnexpectedEof);
+        // A tenth byte that continues or carries more than bit 0 is invalid.
+        assert_eq!(kind(&[0x80; 10]), io::ErrorKind::InvalidData);
+        let mut tenth = vec![0x80; 9];
+        tenth.push(0x02);
+        assert_eq!(kind(&tenth), io::ErrorKind::InvalidData);
+        let mut overflow = vec![0xff; 9];
+        overflow.push(0x02);
+        assert_eq!(kind(&overflow), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn new_records_handle_empty_long_and_multibyte_fields() {
+        let long_hl = vec![b'a'; 255];
+        let long_note: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        let mut record = Vec::new();
+        push_new_record(
+            &mut record,
+            &long_hl,
+            A_NOINDENT,
+            WORD_CLOSED,
+            2,
+            Some(&long_note),
+        )
+        .unwrap();
+        assert_eq!(&record[..2], &[0xff, 0x01], "255 is a two-byte prefix");
+        let note_prefix = 2 + long_hl.len() + 5;
+        assert_eq!(
+            &record[note_prefix..note_prefix + 2],
+            &[0xac, 0x02],
+            "300 is a two-byte prefix"
+        );
+
+        let mut empty = Vec::new();
+        push_new_record(&mut empty, b"", 0, WORD_OPEN, 1, Some(b"")).unwrap();
+        assert_eq!(
+            empty,
+            [0x00, A_NOTE, 0xff, 0xff, 0x01, 0x00, 0x00],
+            "empty HL and Note have length 00 and no payload"
+        );
+
+        let buf = new_file(vec![record, empty]);
+        let outline = parse_otl(&buf, "latin1").unwrap();
+        assert!(!outline.legacy);
+        assert!(outline.anomalies.is_empty());
+        assert_eq!(outline.recs.len(), 2);
+        let first = &outline.recs[0];
+        assert_eq!(first.chars, long_hl);
+        assert_eq!(first.len_text, 255);
+        assert_eq!(first.open_word, WORD_CLOSED);
+        assert_eq!(first.delta, 2);
+        let note: Vec<u8> = first
+            .note
+            .as_deref()
+            .unwrap()
+            .chars()
+            .map(|c| c as u32 as u8)
+            .collect();
+        assert_eq!(note, long_note);
+        assert_eq!(first.note_len, 300);
+
+        let second = &outline.recs[1];
+        assert!(second.chars.is_empty());
+        assert_eq!(second.note.as_deref(), Some(""));
+        assert_eq!(second.note_len, 0);
+        assert!(second.flags.has_note);
+    }
+
+    #[test]
+    fn new_payloads_keep_cp437_high_bytes_and_control_bytes_literal() {
+        let text = vec![0x00, 0x0f, 0x1a, 0x80, 0xff, b' ', 0x82, 0xda];
+        let note = vec![0x00, 0x1a, 0x80, 0xff, 0x82];
+        let mut record = Vec::new();
+        push_new_record(&mut record, &text, 0, WORD_OPEN, 1, Some(&note)).unwrap();
+        let buf = new_file(vec![record]);
+
+        let cp437 = parse_otl(&buf, "cp437").unwrap();
+        assert_eq!(cp437.recs[0].chars, text);
+        assert_eq!(cp437.recs[0].text, decode_bytes(&text, "cp437"));
+        assert_eq!(
+            cp437.recs[0].note.as_deref().unwrap(),
+            decode_bytes(&note, "cp437")
+        );
+
+        let latin1 = parse_otl(&buf, "latin1").unwrap();
+        assert_eq!(latin1.recs[0].chars, text);
+        assert_eq!(latin1.recs[0].text, decode_bytes(&text, "latin1"));
+
+        let all: Vec<u8> = (0..=255u8).collect();
+        let node = Node {
+            text: decode_bytes(&all, "cp437"),
+            note: Some(decode_bytes(&all, "cp437")),
+            collapsed: false,
+            flags: Flags {
+                has_note: true,
+                no_indent: false,
+                cursor: false,
+                has_next_sibling: false,
+                marked: false,
+            },
+            open_word: WORD_OPEN,
+            term: TEXT_END,
+            children: Vec::new(),
+        };
+        let serialized = serialize_tree_to_otl(&[node], "cp437").unwrap();
+        let parsed = parse_otl(&serialized, "cp437").unwrap();
+        assert_eq!(parsed.recs[0].chars, all);
+        let round_note: Vec<u8> = parsed.recs[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .chars()
+            .map(|c| encode_str(&c.to_string(), "cp437")[0])
+            .collect();
+        assert_eq!(round_note, all);
+    }
+
+    #[test]
+    fn new_writer_enforces_field_limits_before_appending() {
+        let too_long = vec![0u8; MAX_FIELD_BYTES + 1];
+        let mut buf = Vec::new();
+        assert!(push_new_record(&mut buf, &too_long, 0, WORD_OPEN, 0, None).is_err());
+        assert!(buf.is_empty());
+        assert!(push_new_record(&mut buf, b"x", 0, WORD_OPEN, 0, Some(&too_long)).is_err());
+        assert!(buf.is_empty());
+
+        let mut writer = OtlWriter::new();
+        let err = writer
+            .record(Record {
+                text: &too_long,
+                note: None,
+                open_word: WORD_OPEN,
+                open: true,
+                no_indent: false,
+                marked: false,
+                cursor: false,
+                sibling: false,
+                level: 0,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let only_root = writer.finish();
+        assert_eq!(
+            only_root,
+            vec![0x1a, 0x95, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]
+        );
+        let parsed = parse_otl(&only_root, "cp437").unwrap();
+        assert!(parsed.recs.is_empty() && parsed.anomalies.is_empty());
+        assert!(push_new_record(&mut Vec::new(), b"", 0, WORD_OPEN, 0, Some(&too_long)).is_err());
+
+        // Exact field limit is accepted for both HL and Note.
+        let at_limit = vec![b'x'; MAX_FIELD_BYTES];
+        let mut out = Vec::new();
+        let mut rec = Vec::new();
+        push_new_record(
+            &mut rec,
+            &at_limit,
+            A_SIBFOLLOWS,
+            WORD_OPEN,
+            1,
+            Some(&at_limit),
+        )
+        .unwrap();
+        out.extend(new_file(vec![rec]));
+        let parsed = parse_otl(&out, "cp437").unwrap();
+        assert_eq!(parsed.recs[0].len_text, MAX_FIELD_BYTES);
+        assert_eq!(parsed.recs[0].note_len, MAX_FIELD_BYTES);
+
+        // The note attribute bit is derived from the presence of a note.
+        let mut none = Vec::new();
+        push_new_record(&mut none, b"x", A_NOTE, WORD_OPEN, 0, None).unwrap();
+        assert_eq!(none[2] & A_NOTE, 0);
+        let mut empty = Vec::new();
+        push_new_record(&mut empty, b"x", 0, WORD_OPEN, 0, Some(b"")).unwrap();
+        assert_eq!(empty[2] & A_NOTE, A_NOTE);
+    }
+
+    #[test]
+    fn new_container_framing_is_exact() {
+        let mut rec = Vec::new();
+        push_new_record(&mut rec, b"A", 0, WORD_OPEN, 1, None).unwrap();
+        let file = new_file(vec![rec]);
+        let err = |buf: &[u8]| parse_otl(buf, "cp437").unwrap_err();
+
+        // A declared count shorter than the records present leaves trailing bytes.
+        let mut shorter = file.clone();
+        shorter[3..7].copy_from_slice(&1u32.to_le_bytes());
+        let e = err(&shorter);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("follow"), "{e}");
+
+        // A declared count longer than the records present is truncation.
+        let mut longer = file.clone();
+        longer[3..7].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(err(&longer).kind(), io::ErrorKind::UnexpectedEof);
+
+        // Trailing bytes after the declared records are invalid.
+        let mut trailing = file.clone();
+        trailing.push(0);
+        let e = err(&trailing);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("follow"), "{e}");
+
+        // A count of zero has no root record.
+        let mut zero = file.clone();
+        zero[3..7].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(err(&zero).kind(), io::ErrorKind::InvalidData);
+
+        // Cutting the file anywhere after the magic is truncation.
+        for cut in 2..file.len() {
+            assert_eq!(
+                err(&file[..cut]).kind(),
+                io::ErrorKind::UnexpectedEof,
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_format_rejects_a_noncanonical_root() {
+        let root = new_file(vec![]);
+        let mut bad = root.clone();
+        bad[8] = A_CURSOR;
+        let e = parse_otl(&bad, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("root record"), "{e}");
+
+        // A root with text, a note, another open word or delta is also rejected.
+        let mut bad_root = MAGIC.to_vec();
+        bad_root.push(VERSION);
+        bad_root.extend_from_slice(&1u32.to_le_bytes());
+        push_new_record(&mut bad_root, b"x", 1, 0x1234, 2, Some(b"note")).unwrap();
+        let e = parse_otl(&bad_root, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("root record"), "{e}");
+    }
+
+    #[test]
+    fn new_field_failures_are_distinct() {
+        let header = |count: u32| {
+            let mut buf = MAGIC.to_vec();
+            buf.push(VERSION);
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf
+        };
+
+        let mut overlong = header(1);
+        overlong.extend_from_slice(&[0x80, 0x00]);
+        let e = parse_otl(&overlong, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("overlong"), "{e}");
+
+        let mut truncated = header(1);
+        truncated.push(0x80);
+        let e = parse_otl(&truncated, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("length prefix"), "{e}");
+
+        let mut over_limit = header(1);
+        write_varuint(&mut over_limit, (MAX_FIELD_BYTES + 1) as u64);
+        let e = parse_otl(&over_limit, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("headline"), "{e}");
+        assert!(e.to_string().contains("exceeds the limit"), "{e}");
+
+        let mut over_note = header(1);
+        over_note.extend_from_slice(&[1, b'a', A_NOTE, 0xff, 0xff, 1, 0]);
+        write_varuint(&mut over_note, (MAX_FIELD_BYTES + 1) as u64);
+        let e = parse_otl(&over_note, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("note"), "{e}");
+        assert!(e.to_string().contains("exceeds the limit"), "{e}");
+
+        let mut short_payload = header(1);
+        short_payload.push(3);
+        short_payload.extend_from_slice(b"ab");
+        let e = parse_otl(&short_payload, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("headline's text"), "{e}");
+
+        let mut short_note = header(1);
+        short_note.extend_from_slice(&[0, A_NOTE, 0xff, 0xff, 0xff, 0xff, 5, b'h', b'i']);
+        let e = parse_otl(&short_note, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("note"), "{e}");
+
+        let mut bad_note = header(1);
+        bad_note.extend_from_slice(&[0, A_NOTE, 0xff, 0xff, 0xff, 0xff, 0x80, 0x00]);
+        let e = parse_otl(&bad_note, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("overlong"), "{e}");
+
+        let mut short_record = header(1);
+        short_record.extend_from_slice(&[0, 0, 0]);
+        let e = parse_otl(&short_record, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("record"), "{e}");
+    }
+
+    #[test]
+    fn format_dispatch_rejects_unknown_versions_and_wrong_magic() {
+        let root_only = new_file(vec![]);
+        assert!(has_otl_magic(&root_only));
+        assert!(!is_legacy(&root_only));
+        assert!(is_legacy(SKPLUS_FEATURES));
+        assert!(!has_otl_magic(SKPLUS_FEATURES));
+        assert!(!parse_otl(&root_only, "cp437").unwrap().legacy);
+        assert!(parse_otl(SKPLUS_FEATURES, "cp437").unwrap().legacy);
+
+        let mut bad_version = root_only.clone();
+        bad_version[2] = 2;
+        let e = parse_otl(&bad_version, "cp437").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("version"), "{e}");
+
+        for bad in [
+            &b""[..],
+            b"x",
+            b"\x1a",
+            b"\x1a\x94\x01\x01\x00\x00\x00",
+            b"\x41\x1a\x00",
+            b"\x93\x1a\x00",
+        ] {
+            let e = parse_otl(bad, "cp437").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+        }
+        // A truncated new-format header is truncation, not wrong magic.
+        assert_eq!(
+            parse_otl(b"\x1a\x95", "cp437").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn legacy_to_new_rejects_noncanonical_legacy_files() {
+        let headline = legacy_rec("only", 0x00, WORD_OPEN, 1, None);
+        let mut missing_root = LEGACY_MAGIC.to_vec();
+        missing_root.push(SECTION_END);
+        missing_root.extend_from_slice(&headline);
+        missing_root.push(SECTION_END);
+        let e = legacy_to_new(&missing_root).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("root record"), "{e}");
+
+        let mut noncanonical_root = LEGACY_MAGIC.to_vec();
+        noncanonical_root.push(SECTION_END);
+        push_legacy_record(
+            &mut noncanonical_root,
+            b"",
+            TEXT_END,
+            A_CURSOR,
+            WORD_OPEN,
+            -1,
+            None,
+        )
+        .unwrap();
+        noncanonical_root.push(SECTION_END);
+        let e = legacy_to_new(&noncanonical_root).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("root record"), "{e}");
+
+        let mut trailing = legacy_file(vec![legacy_rec("x", 0, WORD_OPEN, 1, None)]);
+        trailing.extend_from_slice(b"junk");
+        let e = legacy_to_new(&trailing).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("byte(s) follow"), "{e}");
+
+        let mut first_section = LEGACY_MAGIC.to_vec();
+        first_section.extend_from_slice(&legacy_rec("ghost", 0, WORD_OPEN, 1, None));
+        first_section.push(SECTION_END);
+        first_section.extend_from_slice(&legacy_rec("", 0, WORD_OPEN, -1, None));
+        first_section.extend_from_slice(&legacy_rec("real", 0, WORD_OPEN, 1, None));
+        first_section.push(SECTION_END);
+        let e = legacy_to_new(&first_section).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("first section"), "{e}");
+    }
+
+    #[test]
+    fn legacy_to_new_preserves_raw_records_and_rejects_other_formats() {
+        let mut src = LEGACY_MAGIC.to_vec();
+        src.push(SECTION_END);
+        push_legacy_record(&mut src, b"", TEXT_END, 0, WORD_OPEN, -1, None).unwrap();
+        push_legacy_record(
+            &mut src,
+            b"Caf\x82 ",
+            TEXT_END,
+            A_NOINDENT | A_MARKED | 0x03,
+            WORD_CLOSED,
+            3,
+            Some(b"note\r\n\x82"),
+        )
+        .unwrap();
+        push_legacy_record(&mut src, b"tab\x09", TEXT_END, 0x05, WORD_OPEN, -2, None).unwrap();
+        src.push(SECTION_END);
+
+        let converted = legacy_to_new(&src).unwrap();
+        assert!(has_otl_magic(&converted));
+        let new = parse_otl(&converted, "latin1").unwrap();
+        assert!(!new.legacy);
+        assert!(new.anomalies.is_empty(), "{:?}", new.anomalies);
+        assert_eq!(new.recs.len(), 2);
+
+        let first = &new.recs[0];
+        assert_eq!(first.chars, b"Caf\x82 ");
+        assert_eq!(first.attr, A_NOINDENT | A_MARKED | 0x03 | A_NOTE);
+        assert_eq!(first.open_word, WORD_CLOSED);
+        assert_eq!(first.delta, 3);
+        let note: Vec<u8> = first
+            .note
+            .as_deref()
+            .unwrap()
+            .chars()
+            .map(|c| c as u32 as u8)
+            .collect();
+        assert_eq!(note, b"note\r\n\x82");
+
+        let second = &new.recs[1];
+        assert_eq!(second.chars, b"tab\x09");
+        assert_eq!(second.attr, 0x05);
+        assert_eq!(second.open_word, WORD_OPEN);
+        assert_eq!(second.delta, -2);
+        assert!(second.note.is_none());
+
+        let empty = legacy_to_new(b"\x1a\x93\x1a\x1a").unwrap();
+        let parsed = parse_otl(&empty, "cp437").unwrap();
+        assert!(!parsed.legacy && parsed.recs.is_empty() && parsed.anomalies.is_empty());
+
+        assert!(legacy_to_new(&converted).is_err());
+        assert!(legacy_to_new(&[0x41, 0x1a, 0]).is_err());
+        assert!(legacy_to_new(b"plain").is_err());
     }
 }

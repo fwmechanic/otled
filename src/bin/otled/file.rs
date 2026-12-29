@@ -269,8 +269,7 @@ pub fn shown_filename(path: &Path) -> String {
 }
 
 pub fn is_outline(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("otl"))
+    path.extension().is_some_and(|ext| ext == "otl")
 }
 
 /// A log contains private text. Never append it to an outline, including
@@ -317,14 +316,14 @@ pub fn open_keylog(path: &Path, active: Option<&OutlineFile>) -> io::Result<File
     let mut prefix = [0; otl::format::MAGIC.len()];
     if meta.len() >= prefix.len() as u64 {
         file.read_exact(&mut prefix)?;
-        if prefix == otl::format::MAGIC {
+        if otl::format::has_otl_magic(&prefix) || otl::format::is_legacy(&prefix) {
             return Err(outline());
         }
     }
     Ok(file)
 }
 
-/// Existing regular `.OTL` files directly in `dir`, without following into
+/// Existing regular `.otl` files directly in `dir`, without following into
 /// subdirectories. A symbolic link counts as what it points to.
 pub fn outlines_in(dir: &Path) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
     outlines_in_where(dir, |_, _| true)
@@ -529,12 +528,12 @@ impl OutlineFile {
         Ok(self.folder().join(name))
     }
 
-    /// Ctrl+O and export supply .OTL if the filename has no extension.
+    /// Ctrl+O and export supply .otl if the filename has no extension.
     pub fn beside(&self, name: &str, home: &str) -> io::Result<PathBuf> {
         let name = name.trim();
         let mut path = self.reference(name, home)?;
         if path.extension().is_none() && versions::has_filename(Path::new(name)) {
-            path.as_mut_os_string().push(".OTL");
+            path.as_mut_os_string().push(".otl");
         }
         Ok(path)
     }
@@ -592,8 +591,13 @@ impl OutlineFile {
             .unwrap_or(&self.seen)
             .as_ref()
             .ok_or(io::ErrorKind::NotFound)?;
-        otl::format::parse_otl(&disk.bytes, "cp437")
+        let parsed = otl::format::parse_otl(&disk.bytes, "cp437")
             .map_err(|_| io::Error::other("Destination is not an outline"))?;
+        if parsed.legacy {
+            return Err(io::Error::other(
+                "Destination is a legacy .OTL file; otled edits only new .otl files",
+            ));
+        }
         Ok(())
     }
 
@@ -887,9 +891,40 @@ mod tests {
     }
 
     #[test]
+    fn is_outline_matches_only_lowercase_otl() {
+        assert!(is_outline(Path::new("work.otl")));
+        assert!(is_outline(Path::new("dir/work.otl")));
+        assert!(!is_outline(Path::new("work.OTL")));
+        assert!(!is_outline(Path::new("work.OtL")));
+        assert!(!is_outline(Path::new("work")));
+        assert!(!is_outline(Path::new("otl")));
+    }
+
+    #[test]
+    fn key_log_refuses_new_and_legacy_outline_magic() {
+        let dir = scratch("keylog-magic");
+        for (name, bytes) in [
+            (
+                "new",
+                &include_bytes!("../../../testdata/new_format/basic.otl")[..],
+            ),
+            (
+                "legacy",
+                &include_bytes!("../../../testdata/cases/view-close-all/in.OTL")[..],
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(open_keylog(&path, None).is_err(), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn confirmations_cover_one_exact_disk_version() {
         let dir = scratch("confirm");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"one").unwrap();
         // Start with a known mode even under a private umask.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -914,7 +949,7 @@ mod tests {
     #[test]
     fn closing_an_outline_releases_its_lock_even_with_an_inherited_descriptor() {
         let dir = scratch("inherited-lock");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         let (writer, _) = OutlineFile::open(&path).unwrap();
         let Access::Writer(lock) = &writer.access else {
@@ -934,17 +969,17 @@ mod tests {
     #[test]
     fn simultaneous_opens_elect_one_writer_and_saves_keep_its_lock() {
         let dir = scratch("concurrent");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         let neighbors = [
-            dir.join("T.OTL.tmp"),
+            dir.join("T.otl.tmp"),
             dir.join(format!(".otled-{}-0.tmp", std::process::id())),
         ];
         for neighbor in &neighbors {
             fs::write(neighbor, b"existing").unwrap();
         }
         let alias = dir.join("alias.otl");
-        std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
+        std::os::unix::fs::symlink("T.otl", &alias).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let open = |path: &Path| {
             barrier.wait();
@@ -975,7 +1010,7 @@ mod tests {
         for neighbor in &neighbors {
             assert_eq!(fs::read(neighbor).unwrap(), b"existing");
         }
-        assert!(dir.join(".T.OTL.lock").is_file());
+        assert!(dir.join(".T.otl.lock").is_file());
         assert!(!dir.join(".alias.otl.lock").exists());
     }
 
@@ -983,7 +1018,7 @@ mod tests {
     #[test]
     fn a_swap_preserves_the_actual_file_it_displaced() {
         let dir = scratch("swap");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"expected").unwrap();
         let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         let original = file.seen.as_ref().unwrap();
@@ -1004,7 +1039,7 @@ mod tests {
     #[test]
     fn returning_to_the_same_contents_creates_a_distinct_backup() {
         let dir = scratch("same-contents");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"A").unwrap();
         for (millis, next) in [(0, b"B"), (100, b"A"), (200, b"C")] {
             written_at(&path, at(0) + Duration::from_millis(millis));
@@ -1042,7 +1077,7 @@ mod tests {
     #[test]
     fn every_save_keeps_the_version_it_replaces() {
         let dir = scratch("kept");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         fs::write(&path, b"one").unwrap();
         written_at(&path, at(0));
         let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -1056,11 +1091,11 @@ mod tests {
         // The sidecar remains beside the outline across saves.
         assert_eq!(
             names(&dir),
-            [".OUTLINE.OTL.lock", ".kbackup", "OUTLINE.OTL"]
+            [".OUTLINE.otl.lock", ".kbackup", "OUTLINE.otl"]
         );
         let (one, two) = (
-            format!("OUTLINE.OTL.{}", local_stamp(at(0))),
-            format!("OUTLINE.OTL.{}", local_stamp(at(3600))),
+            format!("OUTLINE.otl.{}", local_stamp(at(0))),
+            format!("OUTLINE.otl.{}", local_stamp(at(3600))),
         );
         let kept = dir.join(".kbackup");
         assert_eq!(names(&kept), [one.clone(), two.clone()]);
@@ -1074,12 +1109,12 @@ mod tests {
     #[test]
     fn a_save_of_what_the_file_holds_writes_and_keeps_nothing() {
         let dir = scratch("same");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         fs::write(&path, b"one").unwrap();
         written_at(&path, at(0));
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(file.save(b"one", false).unwrap(), Save::Saved);
-        assert_eq!(names(&dir), [".OUTLINE.OTL.lock", "OUTLINE.OTL"]);
+        assert_eq!(names(&dir), [".OUTLINE.otl.lock", "OUTLINE.otl"]);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), at(0));
         // Nor after a save that did write.
         assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
@@ -1090,7 +1125,7 @@ mod tests {
     #[test]
     fn versions_written_in_the_same_second_are_all_kept() {
         let dir = scratch("second");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         for contents in [&b"one"[..], b"two", b"three", b"four"] {
             assert_eq!(file.save(contents, false).unwrap(), Save::Saved);
@@ -1101,9 +1136,9 @@ mod tests {
         let stamp = local_stamp(at(0));
         let kept = dir.join(".kbackup");
         let all = [
-            format!("OUTLINE.OTL.{stamp}"),
-            format!("OUTLINE.OTL.{stamp}-2"),
-            format!("OUTLINE.OTL.{stamp}-3"),
+            format!("OUTLINE.otl.{stamp}"),
+            format!("OUTLINE.otl.{stamp}-2"),
+            format!("OUTLINE.otl.{stamp}-3"),
         ];
         assert_eq!(names(&kept), all);
         assert_eq!(fs::read(kept.join(&all[0])).unwrap(), b"one");
@@ -1127,10 +1162,12 @@ mod tests {
         fs::create_dir(dir.join("folder.OTL")).unwrap();
         fs::write(dir.join("alpha.OTL"), b"one").unwrap();
         fs::write(dir.join("mixed.OtL"), b"two").unwrap();
+        fs::write(dir.join("lower.otl"), b"three").unwrap();
         fs::write(dir.join("notes.txt"), b"not an outline").unwrap();
-        fs::write(sub.join("nested.OTL"), b"deep").unwrap();
-        std::os::unix::fs::symlink(dir.join("alpha.OTL"), dir.join("link.otl")).unwrap();
-        std::os::unix::fs::symlink(dir.join("missing.OTL"), dir.join("gone.OTL")).unwrap();
+        fs::write(sub.join("nested.otl"), b"deep").unwrap();
+        fs::write(sub.join("Upper.OTL"), b"upper").unwrap();
+        std::os::unix::fs::symlink(dir.join("lower.otl"), dir.join("link.otl")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.otl"), dir.join("gone.otl")).unwrap();
         let alias = dir.join("alias");
         std::os::unix::fs::symlink(&sub, &alias).unwrap();
 
@@ -1139,10 +1176,7 @@ mod tests {
             .into_iter()
             .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(listed.len(), 3);
-        assert!(listed.contains(&"alpha.OTL".to_string()));
-        assert!(listed.contains(&"mixed.OtL".to_string()));
-        assert!(listed.contains(&"link.otl".to_string()));
+        assert_eq!(listed, ["link.otl", "lower.otl"]);
         assert!(!listed.iter().any(|name| name.ends_with(".lock")));
         assert_eq!(
             names(&dir),
@@ -1150,30 +1184,31 @@ mod tests {
                 "alias",
                 "alpha.OTL",
                 "folder.OTL",
-                "gone.OTL",
+                "gone.otl",
                 "link.otl",
+                "lower.otl",
                 "mixed.OtL",
                 "notes.txt",
                 "sub"
             ]
         );
-        assert_eq!(names(&sub), ["nested.OTL"]);
+        assert_eq!(names(&sub), ["Upper.OTL", "nested.otl"]);
 
         let through_link: Vec<_> = outlines_in(&alias)
             .unwrap()
             .into_iter()
             .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(through_link, ["nested.OTL"]);
-        assert_eq!(names(&sub), ["nested.OTL"]);
+        assert_eq!(through_link, ["nested.otl"]);
+        assert_eq!(names(&sub), ["Upper.OTL", "nested.otl"]);
     }
 
     #[test]
     fn picker_recognizes_aliases_after_the_writer_replaces_a_viewed_file() {
         let dir = scratch("picker-alias");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         let link = dir.join("alias.otl");
-        let old = dir.join("old.OTL");
+        let old = dir.join("old.otl");
         fs::write(&path, b"first").unwrap();
         std::os::unix::fs::symlink(&path, &link).unwrap();
         fs::hard_link(&path, &old).unwrap();
@@ -1191,13 +1226,13 @@ mod tests {
     #[test]
     fn outline_listing_propagates_metadata_errors_but_skips_gone_entries() {
         let dir = scratch("list-metadata-error");
-        let path = dir.join("alpha.OTL");
+        let path = dir.join("alpha.otl");
         fs::write(&path, b"one").unwrap();
-        std::os::unix::fs::symlink("missing.OTL", dir.join("gone.OTL")).unwrap();
+        std::os::unix::fs::symlink("missing.otl", dir.join("gone.otl")).unwrap();
         let (file, _) = OutlineFile::open(&path).unwrap();
         assert!(file.other_outlines().unwrap().is_empty());
 
-        let name = "lo\nop.OTL";
+        let name = "lo\nop.otl";
         let looping = dir.join(name);
         std::os::unix::fs::symlink(name, &looping).unwrap();
         let expected = looping.metadata().unwrap_err().kind();
@@ -1206,7 +1241,7 @@ mod tests {
             file.other_outlines().unwrap_err(),
         ] {
             assert_eq!(err.kind(), expected, "{err}");
-            assert!(err.to_string().starts_with("\"lo\\nop.OTL\":"), "{err}");
+            assert!(err.to_string().starts_with("\"lo\\nop.otl\":"), "{err}");
         }
         drop(file);
     }
@@ -1214,13 +1249,13 @@ mod tests {
     #[test]
     fn a_new_outline_is_reserved_before_its_first_save() {
         let dir = scratch("reserved-new");
-        let new = dir.join("new.OTL");
+        let new = dir.join("new.otl");
         let open = || OutlineFile::open(new.to_str().unwrap()).unwrap().0;
         let (writer, mut viewer) = (open(), open());
-        let (source, _) = OutlineFile::open(dir.join("source.OTL").to_str().unwrap()).unwrap();
+        let (source, _) = OutlineFile::open(dir.join("source.otl").to_str().unwrap()).unwrap();
         assert!(writer.write_new(&new, b"partial").is_err());
         assert!(writer
-            .write_new(&dir.join("./new.OTL"), b"partial")
+            .write_new(&dir.join("./new.otl"), b"partial")
             .is_err());
         assert!(writer.read_only_reason().is_none());
         assert!(viewer.read_only_reason().is_some());
@@ -1229,7 +1264,7 @@ mod tests {
         drop(writer);
         assert!(viewer.write_new(&new, b"stale").is_err());
         assert!(!new.exists());
-        viewer.write_new(&dir.join("copy.OTL"), b"copy").unwrap();
+        viewer.write_new(&dir.join("copy.otl"), b"copy").unwrap();
         source.write_new(&new, b"export").unwrap();
         assert_eq!(fs::read(new).unwrap(), b"export");
     }
@@ -1237,7 +1272,7 @@ mod tests {
     #[test]
     fn a_read_only_outline_does_not_become_writable_by_renaming_over_it() {
         let dir = scratch("read-only");
-        let path = dir.join("current.OTL");
+        let path = dir.join("current.otl");
         fs::write(&path, b"original").unwrap();
         let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
         mode(0o444);
@@ -1267,8 +1302,8 @@ mod tests {
     #[test]
     fn export_remembers_tighter_source_permissions_at_the_question() {
         let dir = scratch("export-source");
-        let path = dir.join("current.OTL");
-        let dest = dir.join("other.OTL");
+        let path = dir.join("current.otl");
+        let dest = dir.join("other.otl");
         for name in [&path, &dest] {
             fs::write(name, otl::outline::Editor::new().to_otl().unwrap()).unwrap();
             fs::set_permissions(name, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1289,7 +1324,7 @@ mod tests {
     #[test]
     fn missing_directory_names_do_not_create_regular_files() {
         let dir = scratch("missing-directory");
-        let (source, _) = OutlineFile::open(dir.join("a.OTL")).unwrap();
+        let (source, _) = OutlineFile::open(dir.join("a.otl")).unwrap();
         for name in ["missing/", "missing/.", "missing//", ".", "..", "  "] {
             if name.starts_with("missing") {
                 assert!(OutlineFile::open(dir.join(name)).is_err(), "{name}");
@@ -1297,13 +1332,13 @@ mod tests {
             let dest = source.beside(name, "").unwrap();
             assert!(source.write_new(&dest, b"part").is_err(), "{name}");
         }
-        assert_eq!(names(&dir), [".a.OTL.lock"]);
+        assert_eq!(names(&dir), [".a.otl.lock"]);
     }
 
     #[test]
     fn confirmed_save_after_a_move_keeps_the_private_mode() {
         let dir = scratch("moved-owner");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (mut file, _) = OutlineFile::open(&path).unwrap();
@@ -1319,7 +1354,7 @@ mod tests {
     #[test]
     fn conflicting_file_disappears_after_tightening_permissions() {
         let dir = scratch("mode-retries");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let (mut file, _) = OutlineFile::open(&path).unwrap();
@@ -1337,7 +1372,7 @@ mod tests {
     #[test]
     fn confirmed_save_after_chmod_keeps_the_private_mode() {
         let dir = scratch("chmod-owner");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (mut file, _) = OutlineFile::open(&path).unwrap();
@@ -1362,7 +1397,7 @@ mod tests {
     #[test]
     fn viewer_exports_keep_the_opened_files_permissions_after_a_move() {
         let dir = scratch("viewer-export");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"private").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (_writer, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -1384,9 +1419,9 @@ mod tests {
     #[test]
     fn an_unusable_lock_leaves_the_outline_readable_and_explains_why() {
         let dir = scratch("lock-error");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"original").unwrap();
-        let sidecar = dir.join(".T.OTL.lock");
+        let sidecar = dir.join(".T.otl.lock");
         fs::write(&sidecar, b"already in use").unwrap();
         let (mut view, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(&b"original"[..]));
@@ -1413,13 +1448,13 @@ mod tests {
     #[test]
     fn an_occupied_backup_name_uses_the_next_suffix() {
         let dir = scratch("occupied");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"old").unwrap();
         written_at(&path, at(0));
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         let kept = dir.join(KEPT_DIR);
         fs::create_dir(&kept).unwrap();
-        let name = format!("T.OTL.{}", local_stamp(at(0)));
+        let name = format!("T.otl.{}", local_stamp(at(0)));
         fs::create_dir(kept.join(&name)).unwrap();
         assert_eq!(file.save(b"new", false).unwrap(), Save::Saved);
         assert!(kept.join(&name).is_dir());
@@ -1429,7 +1464,7 @@ mod tests {
     #[test]
     fn a_version_that_cannot_be_kept_is_not_replaced() {
         let dir = scratch("unkept");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         fs::write(&path, b"one").unwrap();
         fs::write(dir.join(".kbackup"), b"a file where the folder is to be").unwrap();
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -1439,14 +1474,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"one");
         assert_eq!(
             names(&dir),
-            [".OUTLINE.OTL.lock", ".kbackup", "OUTLINE.OTL"]
+            [".OUTLINE.otl.lock", ".kbackup", "OUTLINE.otl"]
         );
     }
 
     #[test]
     fn nobody_reads_a_kept_version_who_may_not_read_the_file() {
         let dir = scratch("private");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         fs::write(&path, b"one").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -1458,23 +1493,24 @@ mod tests {
     }
 
     /// A new file goes beside the outline's unless its name says where, with
-    /// `.OTL` if the name has no extension.
+    /// `.otl` if the name has no extension.
     #[test]
     fn a_new_file_is_beside_the_outline() {
         let dir = scratch("beside");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"outline").unwrap();
         let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         let dir = fs::canonicalize(&dir).unwrap();
         let beside = |name: &str| file.beside(name, "/home/me").unwrap();
-        assert_eq!(beside("part"), dir.join("part.OTL"));
+        assert_eq!(beside("part"), dir.join("part.otl"));
         assert_eq!(beside(" part.otl "), dir.join("part.otl"));
+        assert_eq!(beside("part.OTL"), dir.join("part.OTL"));
         assert_eq!(beside("notes.txt"), dir.join("notes.txt"));
-        assert_eq!(beside("sub/part"), dir.join("sub/part.OTL"));
-        assert_eq!(beside("/else/part"), Path::new("/else/part.OTL"));
-        assert_eq!(beside("~/part"), Path::new("/home/me/part.OTL"));
-        assert_eq!(beside("~//part"), Path::new("/home/me/part.OTL"));
-        assert_eq!(beside("~/a.b/part"), Path::new("/home/me/a.b/part.OTL"));
+        assert_eq!(beside("sub/part"), dir.join("sub/part.otl"));
+        assert_eq!(beside("/else/part"), Path::new("/else/part.otl"));
+        assert_eq!(beside("~/part"), Path::new("/home/me/part.otl"));
+        assert_eq!(beside("~//part"), Path::new("/home/me/part.otl"));
+        assert_eq!(beside("~/a.b/part"), Path::new("/home/me/a.b/part.otl"));
         // A folder is no file to write.
         assert_eq!(beside("sub/"), dir.join("sub/"));
     }
@@ -1484,7 +1520,7 @@ mod tests {
     #[test]
     fn a_new_file_is_never_written_over_another() {
         let dir = scratch("write-new");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, b"outline").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -1511,14 +1547,14 @@ mod tests {
         assert_eq!(nowhere.kind(), io::ErrorKind::NotFound);
         assert_eq!(
             names(&dir),
-            [".T.OTL.lock", ".part.OTL.lock", "T.OTL", "part.OTL"]
+            [".T.otl.lock", ".part.otl.lock", "T.otl", "part.otl"]
         );
     }
 
     #[test]
     fn a_write_by_someone_else_is_noticed() {
         let dir = scratch("other");
-        let path = dir.join("OUTLINE.OTL");
+        let path = dir.join("OUTLINE.otl");
         fs::write(&path, b"one").unwrap();
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         fs::write(&path, b"longer than one").unwrap();
@@ -1530,9 +1566,9 @@ mod tests {
     #[test]
     fn a_save_goes_through_a_link_to_the_file() {
         let dir = scratch("link");
-        let path = dir.join("real.OTL");
+        let path = dir.join("real.otl");
         fs::write(&path, b"one").unwrap();
-        let link = dir.join("link.OTL");
+        let link = dir.join("link.otl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let (mut file, _) = OutlineFile::open(link.to_str().unwrap()).unwrap();
         assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
@@ -1544,6 +1580,6 @@ mod tests {
         // The old version is kept under the file's name, not the link's.
         let kept = names(&dir.join(".kbackup"));
         assert_eq!(kept.len(), 1);
-        assert!(kept[0].starts_with("real.OTL."), "{kept:?}");
+        assert!(kept[0].starts_with("real.otl."), "{kept:?}");
     }
 }

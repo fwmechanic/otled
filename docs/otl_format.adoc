@@ -3,7 +3,8 @@
 
 This document specifies the new outline format, written by `otl` and `otled`
 to files with the lowercase `.otl` suffix. It is the approved design for the
-first revision and is not yet implemented. The SideKick Plus 1.00A `.OTL`
+first revision and is implemented by the format core and `otl-convert`. The
+SideKick Plus 1.00A `.OTL`
 format remains read-only and is documented in
 link:../about_skplus/otl_file_format.md[the .OTL format].
 

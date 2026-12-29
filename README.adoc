@@ -5,7 +5,9 @@
 `otled` is a keyboard-driven outliner for Linux, written in Rust. It brings
 the fast headline editing and folding of Borland Sidekick Plus to a modern
 terminal, with attached notes, search, undo, links, and time-based views.
-It opens and saves the original Sidekick Plus `.OTL` files directly.
+It opens and saves the new `.otl` format directly. Legacy Sidekick Plus `.OTL`
+files remain read-only and can be converted with `otl-convert`. Text still uses
+code page 437; a UTF-8/Unicode editor text model remains deferred.
 I use it as my daily outliner.
 
 image::docs/otled.png[otled in WezTerm showing a release plan with nested headlines and a highlighted WikiWord]
@@ -30,7 +32,7 @@ highlighted below.
 * Switch outlines with Ctrl+O. Pick a nearby file or supply a filename.
   The editor saves pending changes before closing the current outline.
 * Recover earlier versions, restore deleted headlines and notes, and
-  export a branch to a new `.OTL` file. A second editor session on the same
+  export a branch to a new `.otl` file. A second editor session on the same
   outline opens it read-only.
 
 See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
@@ -41,12 +43,13 @@ See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
 From the repository root, build with a current stable Rust toolchain and Git.
 Cargo fetches the pinned https://github.com/fwmechanic/crossterm/tree/otled-keypad-center[Crossterm fork]
 for keypad-center input. Then open an existing outline, name a new one, or
-give a directory to choose one of its `.OTL` files.
+give a directory to choose one of its `.otl` files.
 
 [source,sh]
 ----
 cargo build --release
-./target/release/otled work.OTL
+./target/release/otl-convert old.OTL
+./target/release/otled work.otl
 ----
 
 Run the editor in a terminal that supports the kitty keyboard protocol.
@@ -94,9 +97,10 @@ uses Python 3 to check both input drivers against the editor's key list.
   writes a new file beside the original, and keeps the prior version in
   `.kbackup` before replacement. An OS lock on a sibling file lets only
   one `otled` session write an outline at a time.
-* The link:src/format.rs[reader and writer] preserve the on-disk format,
-  including code page 437 text, so files can still be exchanged with
-  Sidekick Plus. WikiWords and time tags use ordinary outline text.
+* The link:src/format.rs[reader and writer] read the new `.otl` format and
+  legacy SideKick Plus `.OTL` files, and write only the new format. Payload
+  text stays in code page 437; UTF-8 remains deferred. WikiWords and time
+  tags use ordinary outline text.
 
 == Development methodology
 
@@ -152,16 +156,19 @@ outside test modules and 253 tests in the default suite.
 
 The project began with a decoder for Borland Sidekick Plus's `.OTL` files
 in 2025. In December 2026 it grew into `otled`, a Rust terminal
-outliner that reads and writes those same files. The full
+outliner that reads legacy SideKick Plus files and writes the new `.otl` format.
+The full
 link:docs/history.adoc[backstory] describes why I returned to DOS-era
 outliners. The link:about_skplus/otl_file_format.md[format specification]
 documents the reverse-engineering evidence.
 
 == Original file format decoder
 
-The `otl` CLI reads `.OTL` files for text or JSON export, comparisons,
-and save history. The link:docs/decoder.adoc[decoder guide] has the commands
-and the DOSBox tools for reproducing the format research.
+The `otl` CLI reads new `.otl` files and legacy Sidekick Plus `.OTL` files
+for text or JSON export, comparisons, and save history. The
+link:docs/decoder.adoc[decoder guide] has the commands and the DOSBox tools
+for reproducing the format research. See link:docs/otl_format.adoc[the .otl
+format specification].
 
 == License
 

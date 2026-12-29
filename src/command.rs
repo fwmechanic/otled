@@ -119,12 +119,12 @@ commands! {
     BlockCopy [NOARG] "c-k c" "Block Copy";
     BlockTransfer [NOARG] "c-k v" "Block Transfer";
     BlockDelete [NOARG] "c-k y" "Block Delete";
-    WriteBlock [NOARG] "c-k w" "Export block, hoist or outline to .OTL";
+    WriteBlock [NOARG] "c-k w" "Export block, hoist or outline to .otl";
     Arg [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "kp-center, F10" "Arg (twice for regex find)";
     LastText [NOARG, NULLARG, BOXARG] "a-d" "Lasttext: edit last Arg or selection";
     Cut [BOXARG, STREAMARG] "kp-, as-x" "Cut selection to session clipboard";
     Copy [BOXARG, STREAMARG] "kp+, as-c" "Copy selection to session clipboard";
-    Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text into OTL or Arg";
+    Insert [NOARG, NULLARG, TEXTARG, BOXARG, STREAMARG] "ins" "Paste session text into outline or Arg";
     Export [NOARG, BOXARG, STREAMARG] "c-c" "Selection or session text → desktop";
     Import [NOARG] "c-v" "Desktop → session clipboard (no paste)";
     ClipText [NOARG, NULLARG] "a-y" "Cliptext: desktop first line as Arg";

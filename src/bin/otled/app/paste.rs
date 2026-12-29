@@ -403,7 +403,7 @@ impl App {
         self.continue_paste(review, rest);
     }
 
-    /// A text to paste, with each character that an .OTL file cannot hold in
+    /// A text to paste, with each character that an .otl file cannot hold in
     /// its plain form: `"` for a quote of another kind, `EUR` for the euro
     /// sign, and `?` for one that has no plain form. otled has a few forms
     /// itself (`own_plain`) and `plainer` knows the others; a character it
@@ -576,7 +576,7 @@ impl App {
                     c.to_string()
                 };
                 self.refuse(format!(
-                    "Not pasted: an .OTL file cannot hold the character {c}"
+                    "Not pasted: an .otl file cannot hold the character {c}"
                 ));
             }
             Err(NotPasted::ReadOnly) => self.refuse_read_only(),

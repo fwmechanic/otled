@@ -6,14 +6,15 @@ saves. A run takes about a second. For a key that works in the tests and did
 not in the terminal: the reported keys again, through the real binary, with the
 log of what otled took each for.
 
-  tools/otled-pty.py [-g COLSxROWS] NAME FILE.OTL [TOKEN...]
+  tools/otled-pty.py [-g COLSxROWS] NAME FILE [TOKEN...]
 
-Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
+Copies FILE to a new folder target/otled/NAME.XXXXXX/ (named at the end of
 the output), runs target/release/otled on the copy ($OTLED_BIN names another
 binary), and leaves in that folder:
   config/     private XDG_CONFIG_HOME for otled, including any URL rules
-  NAME.OTL    the copy as otled left it. To save, use c-k d from the outline
-              or f10 f10 f10 f2 from either view.
+  NAME.otl    the copy as otled left it. A legacy .OTL input is converted to
+              the new format first with target/release/otl-convert. To save,
+              use c-k d from the outline or f10 f10 f10 f2 from either view.
   keys.log    a line for each key as otled took it (its OTLED_KEYLOG), with the
               cursor's headline after it and what the status line said
   screen.txt  the screen after the last TOKEN as text, if otled was still
@@ -47,6 +48,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -280,8 +282,18 @@ def main():
         sys.exit("otled-pty: no such file: %s" % given)
     (REPO / "target/otled").mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=name + ".", dir=REPO / "target/otled"))
-    file = name + ".OTL"
+    file = name + ".otl"
     original = given.read_bytes()
+    if original[:2] == b"\x1a\x93":
+        converter = REPO / "target/release/otl-convert"
+        if not converter.is_file():
+            sys.exit("otled-pty: legacy input needs %s (make build)" % converter)
+        source = run / "source.OTL"
+        source.write_bytes(original)
+        result = subprocess.run([str(converter), str(source)])
+        if result.returncode != 0:
+            sys.exit("otled-pty: otl-convert failed on %s" % given)
+        original = (run / "source.otl").read_bytes()
     (run / file).write_bytes(original)
     stand_ins(run)
     todo = sends(tokens, run)

@@ -2,6 +2,10 @@
 #[path = "../tests/support/mod.rs"]
 mod support;
 
+#[cfg(test)]
+#[path = "../tests/support/legacy.rs"]
+mod legacy;
+
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -92,34 +96,55 @@ fn dump_recs(recs: &[Rec]) -> String {
     s
 }
 
-fn dump_offsets(recs: &[Rec]) -> String {
+fn dump_offsets(recs: &[Rec], legacy: bool) -> String {
     let mut s = String::new();
     for (idx, r) in recs.iter().enumerate() {
         let [lo, hi] = r.open_word.to_le_bytes();
-        s.push_str(&format!(
-            "#{:03} text[{:#06x}+{:>4}] 0x{:02X}[{:#06x}] attr[{:#06x}=0x{:02x}] \
+        let notes = match (r.off_note_len, r.off_note) {
+            (Some(nlen), Some(note)) => format!(" nlen[{nlen:#06x}] note[{note:#06x}]"),
+            _ => String::new(),
+        };
+        if legacy {
+            s.push_str(&format!(
+                "#{:03} text[{:#06x}+{:>4}] 0x{:02X}[{:#06x}] attr[{:#06x}=0x{:02x}] \
 open[{:#06x}={:02X} {:02X}] delta[{:#06x}]{}{}  {}\n",
-            idx,
-            r.off_text,
-            r.len_text,
-            r.term,
-            r.off_terminator,
-            r.off_attr,
-            r.attr,
-            r.off_open,
-            lo,
-            hi,
-            r.off_delta,
-            match r.off_note_len {
-                Some(o) => format!(" nlen[{:#06x}]", o),
-                None => "".into(),
-            },
-            match r.off_note {
-                Some(o) => format!(" note[{:#06x}]", o),
-                None => "".into(),
-            },
-            r.text
-        ));
+                idx,
+                r.off_text,
+                r.len_text,
+                r.term,
+                r.off_terminator,
+                r.off_attr,
+                r.attr,
+                r.off_open,
+                lo,
+                hi,
+                r.off_delta,
+                match r.off_note_len {
+                    Some(o) => format!(" nlen[{:#06x}]", o),
+                    None => "".into(),
+                },
+                match r.off_note {
+                    Some(o) => format!(" note[{:#06x}]", o),
+                    None => "".into(),
+                },
+                r.text
+            ));
+        } else {
+            s.push_str(&format!(
+                "#{:03} text[{:#06x}+{:>4}] attr[{:#06x}=0x{:02x}] \
+open[{:#06x}={:02X} {:02X}] delta[{:#06x}]{notes}  {}\n",
+                idx,
+                r.off_text,
+                r.len_text,
+                r.off_attr,
+                r.attr,
+                r.off_open,
+                lo,
+                hi,
+                r.off_delta,
+                r.text
+            ));
+        }
     }
     s
 }
@@ -211,7 +236,7 @@ fn render_canon(recs: &[Rec], show_cursor: bool, show_notes: bool) -> String {
         out.push('\n');
 
         if r.flags.has_note {
-            out.push_str(&format!("noteLen={:04x}\n", r.note_len as u16));
+            out.push_str(&format!("noteLen={:04x}\n", r.note_len));
             out.push_str("note\n");
             if !show_notes {
                 out.push_str("[note body omitted]\n/note\n");
@@ -228,11 +253,12 @@ fn render_canon(recs: &[Rec], show_cursor: bool, show_notes: bool) -> String {
     out
 }
 
-/// Print to stderr everything in the file that SKPlus itself would not have written.
-/// SKPlus loads such files all the same, so these are warnings.
-fn validate(outline: &Outline) {
-    for a in &outline.anomalies {
-        diagnostic(&format!("WARN: {a}"));
+/// Everything in the file that the format itself (new) or SKPlus (legacy) would
+/// not have written. SKPlus loads such files all the same, so these are warnings.
+fn warnings(outline: &Outline) -> Vec<String> {
+    let mut warnings = outline.anomalies.clone();
+    if !outline.legacy {
+        return warnings;
     }
     let recs = &outline.recs;
     let siblings = sibling_flags(depths(recs));
@@ -242,43 +268,43 @@ fn validate(outline: &Outline) {
         let r = &recs[i];
         let has_later_sibling = siblings[i];
         if has_later_sibling != r.flags.has_next_sibling {
-            eprintln!(
-                "WARN: rec #{:03} sibling bit mismatch (attr={}, expected={}) at attr[{:#06x}]",
+            warnings.push(format!(
+                "rec #{:03} sibling bit mismatch (attr={}, expected={}) at attr[{:#06x}]",
                 i, r.flags.has_next_sibling, has_later_sibling, r.off_attr
-            );
+            ));
         }
 
         let unknown = r.attr & !A_KNOWN;
         if unknown != 0 {
-            eprintln!(
-                "WARN: rec #{:03} unknown attr bits set: 0x{:02x} at attr[{:#06x}]",
+            warnings.push(format!(
+                "rec #{:03} unknown attr bits set: 0x{:02x} at attr[{:#06x}]",
                 i, unknown, r.off_attr
-            );
+            ));
         }
 
         if r.delta > 1 || (i == 0 && r.delta != 1) {
-            eprintln!(
-                "WARN: rec #{:03} delta {:+} at delta[{:#06x}]: SKPlus writes +1 for the first headline and never more than +1 (it reads +2 as the end of the outline, any other positive value as +1)",
+            warnings.push(format!(
+                "rec #{:03} delta {:+} at delta[{:#06x}]: SKPlus writes +1 for the first headline and never more than +1 (it reads +2 as the end of the outline, any other positive value as +1)",
                 i, r.delta, r.off_delta
-            );
+            ));
         }
         if r.open_word != WORD_OPEN && r.open_word != WORD_CLOSED {
-            eprintln!(
-                "WARN: rec #{:03} open word 0x{:04x} at open[{:#06x}] (SKPlus writes ffff or fffe unless the outline is in several windows)",
+            warnings.push(format!(
+                "rec #{:03} open word 0x{:04x} at open[{:#06x}] (SKPlus writes ffff or fffe unless the outline is in several windows)",
                 i, r.open_word, r.off_open
-            );
+            ));
         }
         if r.term != TEXT_END {
-            eprintln!(
-                "WARN: rec #{:03} text ends with 0x{:02x}, not ff, at [{:#06x}]",
+            warnings.push(format!(
+                "rec #{:03} text ends with 0x{:02x}, not ff, at [{:#06x}]",
                 i, r.term, r.off_terminator
-            );
+            ));
         }
         if r.chars.len() > MAX_TEXT_CHARS {
-            eprintln!(
-                "WARN: rec #{:03} text has more than {} characters; SKPlus drops the rest",
+            warnings.push(format!(
+                "rec #{:03} text has more than {} characters; SKPlus drops the rest",
                 i, MAX_TEXT_CHARS
-            );
+            ));
         }
         if r.flags.cursor {
             cursors += 1;
@@ -286,10 +312,17 @@ fn validate(outline: &Outline) {
     }
 
     if !recs.is_empty() && cursors != 1 {
-        eprintln!(
-            "WARN: {} headlines have the cursor bit (SKPlus sets it on exactly one)",
+        warnings.push(format!(
+            "{} headlines have the cursor bit (SKPlus sets it on exactly one)",
             cursors
-        );
+        ));
+    }
+    warnings
+}
+
+fn validate(outline: &Outline) {
+    for warning in warnings(outline) {
+        diagnostic(&format!("WARN: {warning}"));
     }
 }
 
@@ -712,7 +745,7 @@ fn decode(mut out: impl Write) -> io::Result<()> {
         // fall through to also print offsets if requested
     }
     if do_offsets {
-        out.write_all(dump_offsets(recs).as_bytes())?;
+        out.write_all(dump_offsets(recs, outline.legacy).as_bytes())?;
         if !out_json && !plain_text && !canon {
             return Ok(());
         }
@@ -732,6 +765,8 @@ fn decode(mut out: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::legacy::push_legacy_record;
 
     /// A file of a recorded case: SKPlus's outline before known keys (`in.OTL`)
     /// and after them (`out.OTL`).
@@ -995,9 +1030,9 @@ mod tests {
         let mut buf = vec![0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff];
         for i in 0..4096 {
             let open = if i == 0 { WORD_CLOSED } else { WORD_OPEN };
-            push_record(&mut buf, b"X", TEXT_END, 0, open, 1, None).unwrap();
+            push_legacy_record(&mut buf, b"X", TEXT_END, 0, open, 1, None).unwrap();
         }
-        push_record(&mut buf, b"Y", TEXT_END, 0, WORD_OPEN, -4095, None).unwrap();
+        push_legacy_record(&mut buf, b"Y", TEXT_END, 0, WORD_OPEN, -4095, None).unwrap();
         buf.push(SECTION_END);
         let recs = parse_otl(&buf, "cp437").unwrap().recs;
         let mut visible = Vec::new();
@@ -1019,10 +1054,10 @@ mod tests {
     fn plain_and_canon_show_a_note_with_lf_line_ends() {
         // Parent, then Child1 with a CRLF note one level down, then Child2 as its sibling.
         let mut buf = vec![0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff];
-        push_record(&mut buf, b"Parent", 0xff, 0x00, 0xffff, 1, None).unwrap();
+        push_legacy_record(&mut buf, b"Parent", 0xff, 0x00, 0xffff, 1, None).unwrap();
         let note: &[u8] = b"Line1\r\nLine2";
-        push_record(&mut buf, b"Child1", 0xff, 0x88, 0xffff, 1, Some(note)).unwrap();
-        push_record(&mut buf, b"Child2", 0xff, 0x00, 0xffff, 0, None).unwrap();
+        push_legacy_record(&mut buf, b"Child1", 0xff, 0x88, 0xffff, 1, Some(note)).unwrap();
+        push_legacy_record(&mut buf, b"Child2", 0xff, 0x00, 0xffff, 0, None).unwrap();
         buf.push(0x1a);
 
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
@@ -1067,5 +1102,148 @@ mod tests {
             "/note\n",
         );
         assert_eq!(canon, expected);
+    }
+
+    fn new_record(
+        buf: &mut Vec<u8>,
+        text: &[u8],
+        attr: u8,
+        open_word: u16,
+        delta: i16,
+        note: Option<&[u8]>,
+    ) {
+        write_varuint(buf, text.len() as u64);
+        buf.extend_from_slice(text);
+        buf.push(if note.is_some() {
+            attr | A_NOTE
+        } else {
+            attr & !A_NOTE
+        });
+        buf.extend_from_slice(&open_word.to_le_bytes());
+        buf.extend_from_slice(&delta.to_le_bytes());
+        if let Some(note) = note {
+            write_varuint(buf, note.len() as u64);
+            buf.extend_from_slice(note);
+        }
+    }
+
+    fn new_file(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = MAGIC.to_vec();
+        buf.push(VERSION);
+        buf.extend_from_slice(&((records.len() + 1) as u32).to_le_bytes());
+        buf.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+        for r in records {
+            buf.extend_from_slice(r);
+        }
+        buf
+    }
+
+    #[test]
+    fn new_format_views_offsets_and_validation_work() {
+        let mut parent = Vec::new();
+        new_record(&mut parent, b"Parent", 0, WORD_OPEN, 1, None);
+        let mut child = Vec::new();
+        new_record(
+            &mut child,
+            b"Child1",
+            A_NOTE | A_SIBFOLLOWS | A_CURSOR,
+            WORD_OPEN,
+            1,
+            Some(b"Line1\r\nLine2"),
+        );
+        let mut child2 = Vec::new();
+        new_record(&mut child2, b"Child2", 0, WORD_CLOSED, 0, None);
+        let buf = new_file(&[parent, child, child2]);
+
+        let outline = parse_otl(&buf, "cp437").unwrap();
+        assert!(!outline.legacy);
+        assert!(outline.anomalies.is_empty(), "{:?}", outline.anomalies);
+        assert!(warnings(&outline).is_empty());
+        let recs = &outline.recs;
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[1].note.as_deref(), Some("Line1\r\nLine2"));
+        assert_eq!(recs[1].note_len, 12);
+
+        let mut plain = Vec::new();
+        render_text(recs, true, &mut plain).unwrap();
+        assert_eq!(plain, b"Parent\n  Child1\n    Line1\n    Line2\n  Child2\n");
+        let mut marked = Vec::new();
+        render_text(recs, false, &mut marked).unwrap();
+        assert_eq!(
+            marked,
+            b"[-]  Parent\n    [-]* Child1\n        > Line1\n        > Line2\n    [+]  Child2\n"
+        );
+
+        let canon = render_canon(recs, true, true);
+        assert_eq!(
+            canon,
+            concat!(
+                "nicsm open=+ delta=+1 textLen=0006 \"Parent\"\n",
+                "NiCSm open=+ delta=+1 textLen=0006 \"Child1\"\n",
+                "noteLen=000c\n",
+                "note\n",
+                "Line1\nLine2\n",
+                "/note\n",
+                "nicsm open=- delta=+0 textLen=0006 \"Child2\"\n",
+            )
+        );
+
+        let mut json = Vec::new();
+        render_json(recs, &mut json).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value[0]["text"], "Parent");
+        assert_eq!(value[0]["children"][0]["note"], "Line1\r\nLine2");
+
+        let offsets = dump_offsets(recs, false);
+        assert!(!offsets.contains("0xFF["), "{offsets}");
+        assert!(offsets.contains("text["), "{offsets}");
+        assert!(offsets.contains("nlen["), "{offsets}");
+
+        // A noncanonical root is rejected with InvalidData.
+        let mut bad = buf.clone();
+        bad[8] = A_CURSOR;
+        let err = parse_otl(&bad, "cp437").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("root record"), "{err}");
+    }
+
+    #[test]
+    fn new_format_encoding_override_applies_to_payloads() {
+        let mut rec = Vec::new();
+        new_record(&mut rec, &[0x82, b' ', 0xda], A_CURSOR, WORD_OPEN, 1, None);
+        let buf = new_file(&[rec]);
+        let outline = parse_otl(&buf, "cp437").unwrap();
+        assert_eq!(outline.recs[0].text, "é ┌");
+        assert_eq!(outline.recs[0].chars, [0x82, b' ', 0xda]);
+        let outline = parse_otl(&buf, "latin1").unwrap();
+        assert_eq!(outline.recs[0].text, "\u{82} \u{da}");
+        assert_eq!(outline.recs[0].chars, [0x82, b' ', 0xda]);
+    }
+
+    #[test]
+    fn new_format_canon_shows_a_note_length_above_u16() {
+        let note = "x".repeat(65536);
+        let node = Node {
+            text: "big".into(),
+            note: Some(note),
+            collapsed: false,
+            flags: Flags {
+                has_note: true,
+                no_indent: false,
+                cursor: true,
+                has_next_sibling: false,
+                marked: false,
+            },
+            open_word: WORD_OPEN,
+            term: TEXT_END,
+            children: Vec::new(),
+        };
+        let buf = serialize_tree_to_otl(&[node], "cp437").unwrap();
+        let outline = parse_otl(&buf, "cp437").unwrap();
+        assert!(outline.anomalies.is_empty());
+        assert_eq!(outline.recs[0].note_len, 65536);
+        let canon = render_canon(&outline.recs, false, false);
+        assert!(canon.contains("noteLen=10000\n"), "{canon}");
+        assert!(canon.contains("[note body omitted]"));
     }
 }

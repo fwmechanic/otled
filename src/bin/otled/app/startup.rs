@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn picker_preserves_focus_for_autosave_even_while_the_window_is_too_small() {
         let dir = crate::support::scratch("focus");
-        let path = dir.join("only.OTL");
+        let path = dir.join("only.otl");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let mut autosave = Autosave::default();
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn picker_focus_gain_cancels_the_timer_along_with_focus_loss() {
         let dir = crate::support::scratch("focus-gain");
-        let path = dir.join("only.OTL");
+        let path = dir.join("only.otl");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let mut autosave = Autosave::default();
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn enter_logs_the_full_open_error_once_and_esc_logs_the_cancel_once() {
         let dir = crate::support::scratch("keylog-error");
-        let long = format!("{}.OTL", "x".repeat(120));
+        let long = format!("{}.otl", "x".repeat(120));
         fs::write(dir.join(&long), b"invalid").unwrap();
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let log_path = dir.join("events.log");
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn enter_logs_a_successful_selection_once_and_opens_it() {
         let dir = crate::support::scratch("keylog-open");
-        let path = dir.join("good.OTL");
+        let path = dir.join("good.otl");
         write_at(&path, 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let log_path = dir.join("events.log");
@@ -369,13 +369,13 @@ mod tests {
         let PickerNext::Open(app) = next else {
             panic!("expected the chosen outline");
         };
-        assert!(app.name.ends_with("good.OTL"), "{}", app.name);
+        assert!(app.name.ends_with("good.otl"), "{}", app.name);
         let text = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{text}");
         assert!(lines[0].contains("=> enter"), "{:?}", lines[0]);
         assert!(
-            lines[0].ends_with(r#"says "Opened good.OTL""#),
+            lines[0].ends_with(r#"says "Opened good.otl""#),
             "{:?}",
             lines[0]
         );
@@ -384,7 +384,12 @@ mod tests {
     #[test]
     fn startup_picker_shares_list_order_keys_and_cursor_with_ctrl_o() {
         let dir = crate::support::scratch("order");
-        for (name, time) in [("Z.OTL", 300), ("middle.OtL", 200), ("alpha.otl", 100)] {
+        for (name, time) in [
+            ("Z.OTL", 400),
+            ("middle.OtL", 300),
+            ("beta.otl", 200),
+            ("alpha.otl", 100),
+        ] {
             write_at(&dir.join(name), time);
         }
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
@@ -394,7 +399,7 @@ mod tests {
             "{:?}",
             rows
         );
-        assert_eq!(&rows[1..4], ["  Z.OTL", "  middle.OtL", "  alpha.otl"]);
+        assert_eq!(&rows[1..3], ["  beta.otl", "  alpha.otl"]);
         assert_eq!(cursor, (2, 1));
 
         press(&mut picker, "down");
@@ -406,16 +411,16 @@ mod tests {
             "{:?}",
             rows
         );
-        assert_eq!(&rows[1..4], ["  alpha.otl", "  middle.OtL", "  Z.OTL"]);
-        assert_eq!(cursor, (2, 2));
+        assert_eq!(&rows[1..3], ["  alpha.otl", "  beta.otl"]);
+        assert_eq!(cursor, (2, 1));
         press(&mut picker, "end");
-        assert_eq!(screen(&mut picker, 80, 5).1, (2, 3));
+        assert_eq!(screen(&mut picker, 80, 5).1, (2, 2));
         press(&mut picker, "home");
         assert_eq!(screen(&mut picker, 80, 5).1, (2, 1));
 
         press(&mut picker, "down");
         match press(&mut picker, "enter") {
-            Some(StartupAction::Open(path)) => assert_eq!(path, dir.join("middle.OtL")),
+            Some(StartupAction::Open(path)) => assert_eq!(path, dir.join("beta.otl")),
             _ => panic!("expected the chosen outline"),
         }
         match press(&mut picker, "esc") {
@@ -427,28 +432,28 @@ mod tests {
     #[test]
     fn startup_picker_shows_even_one_outline() {
         let dir = crate::support::scratch("single");
-        write_at(&dir.join("only.OTL"), 100);
+        write_at(&dir.join("only.otl"), 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
         let (rows, cursor) = screen(&mut picker, 60, 4);
         assert!(rows[0].contains("Outlines: newest first"), "{:?}", rows);
-        assert_eq!(rows[1], "  only.OTL");
+        assert_eq!(rows[1], "  only.otl");
         assert_eq!(cursor, (2, 1));
     }
 
     #[test]
     fn startup_picker_keeps_an_open_error_and_the_list_until_the_next_key() {
         let dir = crate::support::scratch("error");
-        write_at(&dir.join("A.OTL"), 200);
-        write_at(&dir.join("B.OTL"), 100);
+        write_at(&dir.join("A.otl"), 200);
+        write_at(&dir.join("B.otl"), 100);
         let mut picker = StartupPicker::new(crate::file::outlines_in(&dir).unwrap());
-        picker.refuse("Cannot open A.OTL: invalid outline");
+        picker.refuse("Cannot open A.otl: invalid outline");
         let (rows, cursor) = screen(&mut picker, 80, 4);
         assert!(
-            rows[0].contains("Cannot open A.OTL: invalid outline"),
+            rows[0].contains("Cannot open A.otl: invalid outline"),
             "{:?}",
             rows
         );
-        assert_eq!(&rows[1..3], ["  A.OTL", "  B.OTL"]);
+        assert_eq!(&rows[1..3], ["  A.otl", "  B.otl"]);
         assert_eq!(cursor, (2, 1));
         press(&mut picker, "down");
         let (rows, cursor) = screen(&mut picker, 80, 4);
@@ -459,10 +464,10 @@ mod tests {
     #[test]
     fn selecting_applies_indent_and_parse_errors_release_the_lock() {
         let dir = crate::support::scratch("open");
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         write_at(&path, 100);
         let mut app = open_selected(&path, 5).unwrap();
-        app.name = "T.OTL".into();
+        app.name = "T.otl".into();
         let drawn = draw(&mut app, 40, 9);
         assert_eq!(drawn.rows[1], "   A top");
         assert_eq!(drawn.rows[2], "        B mid");
@@ -474,21 +479,65 @@ mod tests {
         drop(view);
         drop(writer);
 
-        let bad = dir.join("bad.OTL");
+        let bad = dir.join("bad.otl");
         fs::write(&bad, b"invalid").unwrap();
         let err = match open_selected(&bad, 2) {
             Ok(_) => panic!("invalid outline opened"),
             Err(err) => err,
         };
-        assert!(err.starts_with("Cannot open bad.OTL:"), "{err}");
+        assert!(err.starts_with("Cannot open bad.otl:"), "{err}");
         let (next, _) = OutlineFile::open(&bad).unwrap();
         assert!(next.read_only_reason().is_none());
     }
 
     #[test]
+    fn direct_open_uses_magic_not_suffix_and_refuses_legacy() {
+        let dir = crate::support::scratch("direct-open");
+        let new = dir.join("notes.txt");
+        fs::write(&new, OUTLINE).unwrap();
+        let (file, bytes) = OutlineFile::open(&new).unwrap();
+        let app = configured_app(bytes.as_deref(), file, 2).unwrap();
+        assert_eq!(app.ed.headlines().len(), 7);
+        let legacy = dir.join("old.OTL");
+        fs::write(
+            &legacy,
+            include_bytes!("../../../../testdata/cases/view-close-all/in.OTL"),
+        )
+        .unwrap();
+        let (file, bytes) = OutlineFile::open(&legacy).unwrap();
+        let err = match configured_app(bytes.as_deref(), file, 2) {
+            Ok(_) => panic!("legacy file opened"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("otl-convert"), "{err}");
+    }
+
+    #[test]
+    fn a_kept_legacy_version_is_refused_with_the_converter_name() {
+        let dir = crate::support::scratch("kept-legacy");
+        let path = dir.join("T.otl");
+        write_at(&path, 100);
+        let kept = dir.join(otl::versions::KEPT_DIR);
+        fs::create_dir(&kept).unwrap();
+        let old = kept.join("T.otl.20261205_130411");
+        fs::write(
+            &old,
+            include_bytes!("../../../../testdata/cases/view-close-all/in.OTL"),
+        )
+        .unwrap();
+        let err = open_selected(&old, 2).err().unwrap();
+        assert!(
+            err.starts_with("Cannot open T.otl.20261205_130411:"),
+            "{err}"
+        );
+        assert!(err.contains("otl-convert"), "{err}");
+    }
+
+    #[test]
     fn selecting_a_missing_outline_leaves_no_lock_sidecar() {
         let dir = crate::support::scratch("missing");
-        let path = dir.join("Gone.OTL");
+        let path = dir.join("Gone.otl");
         write_at(&path, 100);
         let listed = crate::file::outlines_in(&dir).unwrap();
         assert_eq!(listed.len(), 1);
@@ -497,7 +546,7 @@ mod tests {
             Ok(_) => panic!("missing outline opened"),
             Err(err) => err,
         };
-        assert!(err.starts_with("Cannot open Gone.OTL:"), "{err}");
+        assert!(err.starts_with("Cannot open Gone.otl:"), "{err}");
         let left: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

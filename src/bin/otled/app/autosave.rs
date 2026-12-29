@@ -254,7 +254,7 @@ mod tests {
         let folder = app.file.folder().to_owned();
         keys(&mut app, "x");
         app.autosave.observe(&Event::FocusLost, Instant::now());
-        let path = ".kbackup/T.OTL.20261221_114600-2";
+        let path = ".kbackup/T.otl.20261221_114600-2";
         app.saved(true, Some(&folder.join(path)));
         assert!(!app.ed.changed() && app.autosave.deadline.is_none());
         let saved = app.ed.to_otl().unwrap();
@@ -302,12 +302,12 @@ mod tests {
     #[test]
     fn switch_resets_the_deadline_but_preserves_terminal_focus() {
         let (mut app, scratch) = app("auto-switch");
-        let other = scratch.dir.join("other.OTL");
+        let other = scratch.dir.join("other.otl");
         fs::write(&other, OUTLINE).unwrap();
         let now = Instant::now();
         app.autosave.observe(&Event::FocusLost, now);
         keys(&mut app, "c-o enter");
-        assert!(app.name.ends_with("other.OTL"));
+        assert!(app.name.ends_with("other.otl"));
         assert!(app.autosave.deadline.is_none());
         let edit = now + Duration::from_secs(15);
         app.autosave
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn create_a_new_file_only_after_an_edit() {
         let (_writer, scratch) = app("auto-new");
-        let new = scratch.dir.join("new.OTL");
+        let new = scratch.dir.join("new.otl");
         let (file, bytes) = OutlineFile::open(&new).unwrap();
         let mut app = App::new(bytes.as_deref(), file).unwrap();
         assert!(!away(&mut app));

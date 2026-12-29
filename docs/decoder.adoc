@@ -2,39 +2,45 @@
 :toc: preamble
 
 The original `otl` command-line utility remains useful for inspecting files,
-exporting their contents, and comparing saved versions. From the repository
-root, build it with `cargo build --release` or `make build`, then run the
-binary in `target/release/`.
+exporting their contents, and comparing saved versions. It reads both the new
+`.otl` format and legacy Sidekick Plus `.OTL` files; writers emit only the new
+format. From the repository root, build it with `cargo build --release` or
+`make build`, then run the binaries in `target/release/`.
 
 [source,sh]
 ----
-target/release/otl --canon work.OTL
-target/release/otl --json work.OTL
-target/release/otl --diff old.OTL work.OTL
-target/release/otl --history work.OTL
+target/release/otl --canon work.otl
+target/release/otl --json work.otl
+target/release/otl --diff old.otl work.otl
+target/release/otl --history work.otl
+target/release/otl-convert legacy.OTL
 ----
+
+`otl-convert legacy.OTL` writes `legacy.otl` beside the source, leaves the
+source untouched, and refuses to overwrite an existing target. `otled` refuses
+legacy files directly and names this converter.
 
 == Makefile command reference
 
-* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
+* `make run ARGS='--canon path/to/file.otl'` prints a canonical dump.
   Unknown attribute bits appear as a hexadecimal mask after the usual
   letters. For example, `nism+0x02` shows that bit 1 is set. Use
   `--show-cursor` to include the cursor flag.
-  `make json FILE=path/to/file.OTL` prints JSON for outlines up to
+  `make json FILE=path/to/file.otl` prints JSON for outlines up to
   256 levels deep. Use `--canon` or `--text` for deeper outlines.
-* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
+* `make diff PREV=prev.otl CURR=curr.otl` (`otl --diff OLD NEW`) shows the
   two versions as one outline. The marks are `<` moved away, `>` moved here,
   `~` changed text, level or note, `-` gone, and `+` new. For repeated
   titles, notes and levels break ties. The comparison ignores the cursor,
   folding and block marks. When the bytes differ but the headlines,
   levels and notes match, the CLI reports no content change. Use
   `--canon` to inspect individual record fields.
-* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
+* `make history FILE=path/to/file.otl` (`otl --history FILE`) lists saves
   from `.kbackup`, newest first. Each entry gives the time, counts of added
   (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
   headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
   matching headline came, went or changed. To compare files you supply,
-  pass them oldest first to `otl --history a.OTL b.OTL`. Unreadable
+  pass them oldest first to `otl --history a.otl b.otl`. Unreadable
   versions are reported even with `--find`. The comparison spans each gap
   between readable versions. If the current file is missing, the CLI
   warns you and shows the kept versions.
@@ -49,14 +55,15 @@ target/release/otl --history work.OTL
   If adding a timestamp and suffix would exceed the filename limit,
   the watcher puts both snapshots under `.otl-archive/long/NAME.OTL/`.
   Use a separate archive directory when watching a directory.
-* `make roundtrip` reads, rewrites and compares every `.OTL` under
-  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It checks both the decoder and
-  the editor in memory, allowing for the editor's cursor position.
-  Failures identify the file without writing a copy of its contents.
+* `make roundtrip` converts and round-trips every legacy `.OTL` under
+  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`) through the new `.otl` format. It checks
+  both the decoder and the editor in memory, allowing for the editor's cursor
+  position. Failures identify the file without writing a copy of its contents.
 
 == Reference fixtures and tools
 
-Use link:../testdata/skplus_features.OTL[the format fixture] to try the decoder.
+Use link:../testdata/skplus_features.OTL[the legacy format fixture] or
+link:../testdata/new_format/basic.otl[the new format fixture] to try the decoder.
 With Sidekick Plus installed, run link:../tools/skplus-setup.sh[`tools/skplus-setup.sh`]
 to prepare the reference harness. The link:../tools/skplus-run.sh[DOSBox runner],
 link:../tools/skplus-record.sh[case recorder], and
@@ -64,7 +71,8 @@ link:../tools/skdis.py[disassembler] support further format research.
 The link:../tools/skplus-cases.py[case generator] lists the test runs behind
 the specification and editor regressions.
 
-See the link:../about_skplus/otl_file_format.md[.OTL format specification] for the
-reverse-engineering evidence and the
+See link:../docs/otl_format.adoc[the .otl format specification] and
+link:../about_skplus/otl_file_format.md[the legacy .OTL format specification]
+for the design and reverse-engineering evidence, and the
 link:../about_skplus/Borland.Sidekick.Plus.100a_notes.txt[original DOSBox setup notes]
 for the Sidekick Plus installation and configuration.

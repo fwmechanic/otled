@@ -393,7 +393,7 @@ fn write_asks(what: Portion) -> &'static str {
 /// Desktop text for Ctrl+V or Alt+Y, or an error for the status line.
 type Clipboard = Box<dyn FnMut() -> Result<String, String>>;
 
-/// What knows the plain forms of characters that an .OTL file cannot hold,
+/// What knows the plain forms of characters that an .otl file cannot hold,
 /// for a paste: for each character asked about its form in plain ASCII, `?`
 /// if it knows none. Nothing at all if it cannot be asked.
 type Plainer = Box<dyn FnMut(&[char]) -> Option<Vec<String>>>;
@@ -1140,7 +1140,7 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
     let start = if path.is_dir() {
         let paths = crate::file::outlines_in(path).map_err(cannot_open)?;
         if paths.is_empty() {
-            return Err("No .OTL files in this directory".into());
+            return Err("No .otl files in this directory".into());
         }
         Start::Directory(StartupPicker::new(paths))
     } else {
@@ -1735,7 +1735,7 @@ impl App {
                 "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
             )),
             Outcome::NoSuchChar(c) => {
-                self.refuse(format!("An .OTL file cannot hold the character {c}"))
+                self.refuse(format!("An .otl file cannot hold the character {c}"))
             }
             Outcome::ReplaceFull => self.refuse(format!(
                 "Not replaced: a headline holds {MAX_TEXT_CHARS} characters"
@@ -2057,13 +2057,13 @@ impl App {
                 Err(e) => return self.refuse(format!("Cannot open {name}: {e}")),
             };
             if !is_outline(&path) {
-                return self.refuse("Expected an .OTL file");
+                return self.refuse("Expected an .otl file");
             }
             return self.save(AfterSave::Switch(path), false);
         }
         match self.file.other_outlines() {
             Err(e) => self.refuse(format!("Cannot list outlines: {e}")),
-            Ok(paths) if paths.is_empty() => self.refuse("No other .OTL files in this directory"),
+            Ok(paths) if paths.is_empty() => self.refuse("No other .otl files in this directory"),
             Ok(paths) => {
                 let (items, by_name) = outline_choices(paths, false);
                 self.outlines_by_name = by_name;
@@ -2239,8 +2239,7 @@ mod tests {
 
     /// A top / B mid / C deep / D deepest / B2 mid leaf / E closed leaf / F open leaf,
     /// all open but E.
-    pub(super) const OUTLINE: &[u8] =
-        include_bytes!("../../../testdata/cases/view-close-all/in.OTL");
+    pub(super) const OUTLINE: &[u8] = include_bytes!("../../../testdata/new_format/basic.otl");
 
     pub(super) struct Scratch {
         pub(super) dir: crate::support::ScratchDir,
@@ -2262,12 +2261,12 @@ mod tests {
     /// An app on a copy of the outline in a folder of its own.
     pub(super) fn app(test: &str) -> (App, Scratch) {
         let dir = crate::support::scratch(test);
-        let path = dir.join("T.OTL");
+        let path = dir.join("T.otl");
         fs::write(&path, OUTLINE).unwrap();
         let (file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         let mut app = App::new(bytes.as_deref(), file).unwrap();
         // Keep screen layouts independent of the temporary directory.
-        app.name = "T.OTL".into();
+        app.name = "T.otl".into();
         app.url_rules = url_rules::path(Some(dir.join("config")), None);
         (app, Scratch { dir, path })
     }
@@ -2393,7 +2392,7 @@ mod tests {
         keys(&mut view, "c-k w c o p y");
         assert!(draw(&mut view, 20, 6).rows[0].contains("File: copy"));
         keys(&mut view, "enter");
-        assert!(scratch.dir.join("copy.OTL").is_file());
+        assert!(scratch.dir.join("copy.otl").is_file());
         assert_eq!(fs::read(&scratch.path).unwrap(), seed);
         assert_eq!(scratch.kept().len(), 1);
         keys(&mut view, "esc");
@@ -2530,14 +2529,14 @@ mod tests {
     #[test]
     fn the_key_log_cannot_claim_or_append_to_an_outline_lock() {
         let (app, scratch) = app("log-lock");
-        let sidecar = scratch.dir.join(".T.OTL.lock");
+        let sidecar = scratch.dir.join(".T.otl.lock");
         fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(open_keylog(&sidecar, Some(&app.file)).is_err());
         let alias = scratch.dir.join("log");
         fs::hard_link(&sidecar, &alias).unwrap();
         assert!(open_keylog(&alias, None).is_err());
         assert_eq!(fs::metadata(&sidecar).unwrap().len(), 0);
-        let future = scratch.dir.join(".other.OTL.lock");
+        let future = scratch.dir.join(".other.otl.lock");
         assert!(open_keylog(&future, None).is_err());
         assert!(!future.exists());
         let no_ext = scratch.dir.join("file");
@@ -2556,9 +2555,9 @@ mod tests {
     fn recovery_and_the_picker_distinguish_control_bytes_from_literal_names() {
         let (mut app, _scratch) = app("recovery-name");
         for (name, expected) in [
-            ("a?b.OTL", "a?b.OTL"),
-            ("a\nb.OTL", "\"a\\nb.OTL\""),
-            ("a\tb.OTL", "\"a\\tb.OTL\""),
+            ("a?b.otl", "a?b.otl"),
+            ("a\nb.otl", "\"a\\nb.otl\""),
+            ("a\tb.otl", "\"a\\tb.otl\""),
         ] {
             let path = app.file.folder().join(name);
             app.displaced(&path);
@@ -2574,7 +2573,7 @@ mod tests {
         let dir = crate::support::scratch("raw-path");
         let folder = dir.join(std::ffi::OsStr::from_bytes(b"raw-\xff"));
         fs::create_dir(&folder).unwrap();
-        let path = folder.join("chosen.OTL");
+        let path = folder.join("chosen.otl");
         fs::write(&path, OUTLINE).unwrap();
         let mut app = open_selected(&path, 2).unwrap();
         let target = app.file.folder().join("doc.txt");
@@ -2748,7 +2747,7 @@ mod tests {
         assert_eq!(
             rows[..3],
             [
-                "═ T.OTL ═ ● ═ Cannot demote here   ═════════════════════════════",
+                "═ T.otl ═ ● ═ Cannot demote here   ═════════════════════════════",
                 "   A top",
                 "   ▶≡B mid",
             ]
@@ -2802,7 +2801,7 @@ mod tests {
         // What is said without a refusal, and what is asked, are plain.
         keys(&mut app, "down c-k d");
         let (buffer, _) = cells(&mut app, 64, 6);
-        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Saved ═"));
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.otl ═ Saved ═"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
         assert!(where_cells(&buffer, |cell| cell.fg == amber).is_empty());
         keys(&mut app, "x c-k q");
@@ -2811,7 +2810,7 @@ mod tests {
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
         keys(&mut app, "n f6");
         let (buffer, _) = cells(&mut app, 64, 6);
-        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ ● ═ F6 is not a command"));
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.otl ═ ● ═ F6 is not a command"));
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Red),
             cols(14, 49, 0)
@@ -3037,7 +3036,7 @@ mod tests {
         keys(&mut app, "down f1");
         let Drawn { rows, cursor, bar } = draw(&mut app, 120, 50);
         assert!(rows[0].starts_with("═ Keys, page 1 of 2:"));
-        assert!(!rows[0].contains("T.OTL"));
+        assert!(!rows[0].contains("T.otl"));
         assert_eq!(cursor.1, 0);
         assert!(bar.is_empty());
         assert_eq!(
@@ -3344,7 +3343,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "═ T.OTL ════════════════════════════════",
+                "═ T.otl ════════════════════════════════",
                 "   A top",
                 "     B mid",
                 "     ▶ C deep",
@@ -3385,18 +3384,18 @@ mod tests {
         keys(&mut app, "f6");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ F6 is not a command in this version ═"),
+            rows[0].starts_with("═ T.otl ═ F6 is not a command in this version ═"),
             "{}",
             rows[0]
         );
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         keys(&mut app, "down");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═══"), "{}", rows[0]);
         // The first key of a two-key command shows until the second comes.
         keys(&mut app, "c-k");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ c-k ═"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ c-k ═"), "{}", rows[0]);
     }
 
     #[test]
@@ -3404,18 +3403,18 @@ mod tests {
         let (mut app, _scratch) = app("narrow");
         keys(&mut app, "f6");
         // Of a path, as much of its end as there is room for.
-        app.name = "some/where/T.OTL".to_string();
+        app.name = "some/where/T.otl".to_string();
         assert_eq!(
             draw(&mut app, 58, 4).rows[0],
-            "═ some/where/T.OTL ═ F6 is not a command in this version ═"
+            "═ some/where/T.otl ═ F6 is not a command in this version ═"
         );
         assert_eq!(
             draw(&mut app, 50, 4).rows[0],
-            "═ re/T.OTL ═ F6 is not a command in this version ═"
+            "═ re/T.otl ═ F6 is not a command in this version ═"
         );
         assert_eq!(
             draw(&mut app, 47, 4).rows[0],
-            "═ T.OTL ═ F6 is not a command in this version ═"
+            "═ T.otl ═ F6 is not a command in this version ═"
         );
         // The file's own name shows whole or not at all.
         assert_eq!(
@@ -3426,57 +3425,57 @@ mod tests {
         assert_eq!(draw(&mut app, 21, 4).rows[0], "═ F6 is not a command");
         // Without a message there is room.
         keys(&mut app, "down");
-        assert_eq!(draw(&mut app, 20, 4).rows[0], "═ some/where/T.OTL ═");
+        assert_eq!(draw(&mut app, 20, 4).rows[0], "═ some/where/T.otl ═");
     }
 
     #[test]
     fn status_shows_the_resolved_path_on_open_and_switch() {
         let (writer, scratch) = app("status-path");
         drop(writer);
-        let alias = scratch.dir.join("alias.OTL");
-        std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
+        let alias = scratch.dir.join("alias.otl");
+        std::os::unix::fs::symlink("T.otl", &alias).unwrap();
         let (file, bytes) = OutlineFile::open(&alias).unwrap();
         let mut app = App::new(bytes.as_deref(), file).unwrap();
         let home = scratch.dir.join("home");
         std::os::unix::fs::symlink(".", &home).unwrap();
         app.display_home = display_home(home.to_str().unwrap());
-        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/T.OTL ═"));
+        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/T.otl ═"));
 
         fs::create_dir(scratch.dir.join("sub")).unwrap();
-        fs::write(scratch.dir.join("sub/other.OTL"), OUTLINE).unwrap();
-        std::os::unix::fs::symlink("sub/other.OTL", scratch.dir.join("next.OTL")).unwrap();
+        fs::write(scratch.dir.join("sub/other.otl"), OUTLINE).unwrap();
+        std::os::unix::fs::symlink("sub/other.otl", scratch.dir.join("next.otl")).unwrap();
         keys(&mut app, "f10 n e x t c-o");
-        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/sub/other.OTL ═"));
+        assert!(draw(&mut app, 60, 4).rows[0].starts_with("═ ~/sub/other.otl ═"));
     }
 
     /// A file in the user's home folder is named as a shell names it.
     #[test]
     fn a_path_in_the_home_folder_starts_with_a_tilde() {
         assert_eq!(
-            shown_name("/home/me/SKPLUS/A.OTL", "/home/me"),
-            "~/SKPLUS/A.OTL"
+            shown_name("/home/me/SKPLUS/A.otl", "/home/me"),
+            "~/SKPLUS/A.otl"
         );
-        assert_eq!(shown_name("/home/me/A.OTL", "/home/me/"), "~/A.OTL");
+        assert_eq!(shown_name("/home/me/A.otl", "/home/me/"), "~/A.otl");
         // Not another user's folder, a path that only starts alike, a
         // relative path, or a home that is not known.
         for (name, home) in [
-            ("/home/men/A.OTL", "/home/me"),
-            ("/srv/home/me/A.OTL", "/home/me"),
-            ("SKPLUS/A.OTL", "/home/me"),
-            ("/home/me/A.OTL", ""),
-            ("/A.OTL", "/"),
+            ("/home/men/A.otl", "/home/me"),
+            ("/srv/home/me/A.otl", "/home/me"),
+            ("SKPLUS/A.otl", "/home/me"),
+            ("/home/me/A.otl", ""),
+            ("/A.otl", "/"),
         ] {
             assert_eq!(shown_name(name, home), name, "{home}");
         }
         let (mut app, _scratch) = app("home");
         app.display_home = "/home/someone".to_string();
-        app.name = "/home/someone/notes/of/the/year/T.OTL".to_string();
+        app.name = "/home/someone/notes/of/the/year/T.otl".to_string();
         assert_eq!(
             draw(&mut app, 40, 4).rows[0],
-            "═ ~/notes/of/the/year/T.OTL ════════════"
+            "═ ~/notes/of/the/year/T.otl ════════════"
         );
         // In a narrow window its end is kept, as of any path.
-        assert_eq!(draw(&mut app, 24, 4).rows[0], "═ es/of/the/year/T.OTL ═");
+        assert_eq!(draw(&mut app, 24, 4).rows[0], "═ es/of/the/year/T.otl ═");
     }
 
     #[test]
@@ -3595,7 +3594,7 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
         assert_eq!(rows[1..4], ["   A top", "     new", "     B mid"]);
         assert_eq!(cursor, (8, 2));
-        assert!(rows[0].starts_with("═ T.OTL ═ ● ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ ● ═══"), "{}", rows[0]);
         // enter in the middle of a text cuts the headline in two; bksp at the
         // start of the lower one joins them again.
         keys(&mut app, "left enter");
@@ -3621,14 +3620,14 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 62, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Cannot demote here   ═══════════════════════════════"
+            "═ T.otl ═ Cannot demote here   ═══════════════════════════════"
         );
         // The cursor is after the message, a space apart.
         assert_eq!(cursor, (29, 0));
         // As in SKPlus the key that takes the message away does nothing else.
         keys(&mut app, "down");
         let Drawn { rows, cursor, .. } = draw(&mut app, 62, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═══"), "{}", rows[0]);
         assert_eq!(cursor, (3, 1));
         assert!(!app.ed.changed());
     }
@@ -3639,7 +3638,7 @@ mod tests {
         keys(&mut app, "down c-kp- c-y");
         let Drawn { rows, cursor, .. } = draw(&mut app, 80, 8);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ Delete hidden headlines (Y/N)?   ═"),
+            rows[0].starts_with("═ T.otl ═ Delete hidden headlines (Y/N)?   ═"),
             "{}",
             rows[0]
         );
@@ -3690,15 +3689,15 @@ mod tests {
         assert_eq!(rows[1], "   Note A top");
         assert_eq!(cursor, (8, 1));
         // The dot says the outline has changed since it was saved.
-        assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ ● ═"), "{}", rows[0]);
         // An empty internal clipboard leaves the edit where it was.
         keys(&mut app, "ins");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        let said = "═ T.OTL ═ ● ═ The internal clipboard is empty ═";
+        let said = "═ T.otl ═ ● ═ The internal clipboard is empty ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
         keys(&mut app, "c-k d");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ Saved ═"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ Saved ═"), "{}", rows[0]);
         keys(&mut app, "! c-4");
         assert!(app.leaving);
         let saved = fs::read(&scratch.path).unwrap();
@@ -3745,7 +3744,7 @@ mod tests {
         // the mark of a note, and nothing is saved yet.
         keys(&mut app, "esc");
         let Drawn { rows, cursor, .. } = draw(&mut app, 50, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ ● ═"), "{}", rows[0]);
         assert_eq!(rows[2], "    ≡B mid");
         assert_eq!(cursor, (5, 2));
         assert!(!app.leaving);
@@ -3769,7 +3768,7 @@ mod tests {
         keys(&mut app, "f9 f6");
         assert_eq!(app.message, "F6 is not a command in this version");
         app.key(Key::new(Base::Char('€'), false, false, false));
-        assert_eq!(app.message, "An .OTL file cannot hold the character €");
+        assert_eq!(app.message, "An .otl file cannot hold the character €");
         assert!(!app.ed.changed());
         // The first key of a two-key command shows while it waits for the second.
         keys(&mut app, "c-q");
@@ -3800,35 +3799,35 @@ mod tests {
         keys(&mut app, "c-k w");
         let row = status(&mut app);
         assert!(
-            row.starts_with("═ T.OTL ═ Write the whole outline to: "),
+            row.starts_with("═ T.otl ═ Write the whole outline to: "),
             "{row}"
         );
         keys(&mut app, "c o p y");
         let row = status(&mut app);
         assert!(
-            row.starts_with("═ T.OTL ═ Write the whole outline to: copy "),
+            row.starts_with("═ T.otl ═ Write the whole outline to: copy "),
             "{row}"
         );
         keys(&mut app, "enter");
-        assert_eq!(app.message, "Wrote 7 headlines to copy.OTL");
+        assert_eq!(app.message, "Wrote 7 headlines to copy.otl");
         assert!(!app.refused && app.ed.prompt().is_none() && !app.ed.changed());
-        let copy = read("copy.OTL");
+        let copy = read("copy.otl");
         assert_eq!(copy, app.ed.to_otl().unwrap());
 
         // Declining leaves the original file intact and restores the field.
         keys(&mut app, "down c-k w c o p y enter");
-        assert!(status(&mut app).contains("copy.OTL exists. Overwrite? (Y/N)"));
+        assert!(status(&mut app).contains("copy.otl exists. Overwrite? (Y/N)"));
         keys(&mut app, "n");
-        assert_eq!(read("copy.OTL"), copy);
+        assert_eq!(read("copy.otl"), copy);
         keys(&mut app, "2");
         let row = status(&mut app);
         assert!(
-            row.starts_with("═ T.OTL ═ Write the whole outline to: copy2 "),
+            row.starts_with("═ T.otl ═ Write the whole outline to: copy2 "),
             "{row}"
         );
         keys(&mut app, "enter");
-        assert_eq!(app.message, "Wrote 7 headlines to copy2.OTL");
-        assert_eq!(read("copy2.OTL"), app.ed.to_otl().unwrap());
+        assert_eq!(app.message, "Wrote 7 headlines to copy2.otl");
+        assert_eq!(read("copy2.otl"), app.ed.to_otl().unwrap());
 
         // A hoisted headline: it and those under it. A folder that is not
         // there is not made: the name is asked for again.
@@ -3837,15 +3836,15 @@ mod tests {
         assert!(row.contains("═ Write the hoisted headlines to: "), "{row}");
         keys(&mut app, "s u b / m i d enter");
         assert!(
-            app.message.starts_with("Not written: sub/mid.OTL: "),
+            app.message.starts_with("Not written: sub/mid.otl: "),
             "{}",
             app.message
         );
         assert!(app.refused && app.ed.prompt().is_some());
         keys(&mut app, "esc c-k w m i d enter");
-        assert_eq!(app.message, "Wrote 3 headlines to mid.OTL");
+        assert_eq!(app.message, "Wrote 3 headlines to mid.otl");
         assert_eq!(
-            texts(&read("mid.OTL")),
+            texts(&read("mid.otl")),
             ["0 B mid", "1 C deep", "2 D deepest"]
         );
         // None of this has changed the outline.
@@ -3857,26 +3856,26 @@ mod tests {
         let row = status(&mut app);
         assert!(row.contains("═ Write the block to: "), "{row}");
         keys(&mut app, "b l k enter");
-        assert_eq!(app.message, "Wrote 2 headlines to blk.OTL");
-        assert_eq!(texts(&read("blk.OTL")), ["0 C deep", "1 D deepest"]);
+        assert_eq!(app.message, "Wrote 2 headlines to blk.otl");
+        assert_eq!(texts(&read("blk.otl")), ["0 C deep", "1 D deepest"]);
         keys(&mut app, "c-k l down c-k l c-k w o n e enter");
-        assert_eq!(app.message, "Wrote 1 headline to one.OTL");
-        assert_eq!(texts(&read("one.OTL")), ["0 D deepest"]);
+        assert_eq!(app.message, "Wrote 1 headline to one.otl");
+        assert_eq!(texts(&read("one.otl")), ["0 D deepest"]);
 
         // A file that is elsewhere is named with its folder, and `~/` is
         // the home folder, in the name given and in what is said.
         let home = crate::support::scratch("export-home");
         app.home = home.to_string_lossy().to_string();
         keys(&mut app, "c-k w ~ / f a r enter");
-        assert_eq!(app.message, "Wrote 1 headline to ~/far.OTL");
-        let far = fs::read(home.join("far.OTL")).unwrap();
+        assert_eq!(app.message, "Wrote 1 headline to ~/far.otl");
+        let far = fs::read(home.join("far.otl")).unwrap();
         assert_eq!(texts(&far), ["0 D deepest"]);
 
         // The outline's own file is as it was.
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
     }
 
-    /// A paste has its characters that an .OTL file cannot hold made plain,
+    /// A paste has its characters that an .otl file cannot hold made plain,
     /// as far as the tool that is asked knows their plain forms, and the
     /// status line says how many. One without a plain form becomes `?`.
     /// Without the tool, or without a usable form, the paste is refused for
@@ -3961,14 +3960,14 @@ mod tests {
         app.paste("a\u{2028}b");
         assert_eq!(
             app.message,
-            "Not pasted: an .OTL file cannot hold the character \u{2028}"
+            "Not pasted: an .otl file cannot hold the character \u{2028}"
         );
         assert!(app.refused);
         app.plainer = Box::new(|_| None);
         app.paste("5\u{20ac}");
         assert_eq!(
             app.message,
-            "Not pasted: an .OTL file cannot hold the character \u{20ac}"
+            "Not pasted: an .otl file cannot hold the character \u{20ac}"
         );
         assert!(app.refused && app.ed.headlines()[0] == before);
         // Standalone addresses are encoded before being appended to the note.
@@ -4005,7 +4004,7 @@ mod tests {
         assert!(!app.refused);
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ● ═ Pasted 3 lines into the note ═"),
+            rows[0].starts_with("═ T.otl ═ ● ═ Pasted 3 lines into the note ═"),
             "{}",
             rows[0]
         );
@@ -4032,10 +4031,10 @@ mod tests {
         // What cannot go in.
         let note = app.ed.current().unwrap().note.clone();
         for (text, said) in [
-            ("a€", "Not pasted: an .OTL file cannot hold the character €"),
+            ("a€", "Not pasted: an .otl file cannot hold the character €"),
             (
                 "a\u{1b}[0m",
-                "Not pasted: an .OTL file cannot hold the character U+001B",
+                "Not pasted: an .otl file cannot hold the character U+001B",
             ),
             (
                 &"w".repeat(300)[..],
@@ -4154,7 +4153,7 @@ mod tests {
         app.key(Key::new(Base::Char('€'), false, false, false));
         let row = &draw(&mut app, 60, 6).rows[0];
         assert!(
-            row.contains("═ An .OTL file cannot hold the character €   ═"),
+            row.contains("═ An .otl file cannot hold the character €   ═"),
             "{row}"
         );
         assert!(app.refused);
@@ -4215,7 +4214,7 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Replace (Y/N/A/Q)?   ═════════════════════════════════"
+            "═ T.otl ═ Replace (Y/N/A/Q)?   ═════════════════════════════════"
         );
         assert_eq!(cursor, (29, 0));
         // The text it asks about is set off from the bar it is on: where the
@@ -4237,7 +4236,7 @@ mod tests {
         // says in how many places it replaced.
         keys(&mut app, "y");
         let Drawn { rows, cursor, .. } = draw(&mut app, 70, 6);
-        let said = "═ T.OTL ═ ● ═ Replaced in 1 place ═";
+        let said = "═ T.otl ═ ● ═ Replaced in 1 place ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
         assert!(!app.refused);
         assert!(rows[1].ends_with(" A x"), "{}", rows[1]);
@@ -4717,7 +4716,7 @@ mod tests {
             .enumerate()
         {
             let (mut app, scratch) = app(&format!("save-date-{i}"));
-            fs::write(scratch.dir.join("other.OTL"), OUTLINE).unwrap();
+            fs::write(scratch.dir.join("other.otl"), OUTLINE).unwrap();
             keys(&mut app, "end");
             app.paste(&format!("{} @wed", "x".repeat(242)));
             keys(&mut app, save);
@@ -4727,7 +4726,7 @@ mod tests {
                 app.message
             );
             assert!(app.ed.prompt().is_none(), "{save} left a pending prompt");
-            assert!(app.ed.changed() && !app.leaving && app.name == "T.OTL");
+            assert!(app.ed.changed() && !app.leaving && app.name == "T.otl");
             assert_eq!(fs::read(scratch.path.clone()).unwrap(), OUTLINE);
         }
     }
@@ -4832,10 +4831,10 @@ mod tests {
         let status = |app: &mut App| draw(app, 70, 6).rows[0].clone();
         keys(&mut app, "end space @ < t o m o r r o w space");
         // Behind the tag there is nothing to say.
-        assert!(status(&mut app).starts_with("═ T.OTL ═ ● ═══"));
+        assert!(status(&mut app).starts_with("═ T.otl ═ ● ═══"));
         keys(&mut app, "left left");
         let said = format!("deadline {}: 1d away", day_named(86_400));
-        let whole = format!("═ T.OTL ═ ● ═ {said} ═══");
+        let whole = format!("═ T.otl ═ ● ═ {said} ═══");
         assert!(status(&mut app).starts_with(&whole), "{}", status(&mut app));
         assert_eq!(app.message, "");
         // It is said as long as the cursor is on the tag, at its `@` too.
@@ -5135,7 +5134,7 @@ mod tests {
         // esc leaves, and nothing has run.
         keys(&mut app, "esc");
         assert!(app.filters.is_none() && app.ed.last_filter().is_none());
-        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.OTL ═"));
+        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.otl ═"));
         // A letter runs its filter. Nothing in this outline has a tag.
         keys(&mut app, "a-f t");
         assert_eq!(app.message, "Nothing for Today");
@@ -5177,7 +5176,7 @@ mod tests {
         keys(&mut app, "a-f t");
         let Drawn { rows, .. } = draw(&mut app, 70, 8);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ Today: 1 part, under A top ═ ● ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ Today: 1 part, under A top ═ ● ═══"),
             "{}",
             rows[0]
         );
@@ -5219,7 +5218,7 @@ mod tests {
         keys(&mut app, "a-f d");
         let rows = draw(&mut app, 70, 8).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ Done this week: 1 part, under A top ═ ● ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ Done this week: 1 part, under A top ═ ● ═══"),
             "{}",
             rows[0]
         );
@@ -5229,7 +5228,7 @@ mod tests {
         // In a window without room for it, what the part is under gives way.
         let rows = draw(&mut app, 46, 8).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ Done this week: 1 part ═ ● ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ Done this week: 1 part ═ ● ═══"),
             "{}",
             rows[0]
         );
@@ -5238,7 +5237,7 @@ mod tests {
         keys(&mut app, "a-f o");
         let rows = draw(&mut app, 70, 8).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ Overdue: 1 part ═ ● ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ Overdue: 1 part ═ ● ═══"),
             "{}",
             rows[0]
         );
@@ -5247,7 +5246,7 @@ mod tests {
         // One a-] leaves, to the whole outline.
         keys(&mut app, "a-]");
         assert!(app.ed.hoisted().is_none());
-        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.OTL ═ ● ═══"));
+        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.otl ═ ● ═══"));
     }
 
     /// The block's view says what the cursor's part is under too.
@@ -5258,20 +5257,20 @@ mod tests {
         keys(&mut app, "down down c-k l c-pgdn c-k l c-k [");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ the block: 2 parts ═══"),
             "{}",
             rows[0]
         );
         keys(&mut app, "up");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts, under B mid ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ the block: 2 parts, under B mid ═══"),
             "{}",
             rows[0]
         );
         let rows = draw(&mut app, 40, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ the block: 2 parts ═══"),
             "{}",
             rows[0]
         );
@@ -5529,12 +5528,12 @@ mod tests {
         fs::write(scratch.dir.join("my file.txt"), b"x").unwrap();
         keys(&mut app, "f9");
         app.paste(&format!(
-            "~/T.OTL\nfile://{dir}/my%20file.txt\nsee {dir}/gone.txt.\n{dir}"
+            "~/T.otl\nfile://{dir}/my%20file.txt\nsee {dir}/gone.txt.\n{dir}"
         ));
         // In the note they are underlined, and the headline has the link's mark.
         let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
         let links = where_cells(&cells(&mut app, 100, 6).0, underlined);
-        assert_eq!(links.iter().filter(|at| at.1 == 1).count(), "~/T.OTL".len());
+        assert_eq!(links.iter().filter(|at| at.1 == 1).count(), "~/T.otl".len());
         assert_eq!(
             links.iter().filter(|at| at.1 == 3).count(),
             dir.len() + "/gone.txt".len()
@@ -5545,7 +5544,7 @@ mod tests {
         assert_eq!(
             draw(&mut app, 100, 6).rows[1..5],
             [
-                "  ~/T.OTL".to_string(),
+                "  ~/T.otl".to_string(),
                 format!("  file://{dir}/my%20file.txt"),
                 format!("  {dir}/gone.txt"),
                 format!("  {dir}"),
@@ -5553,8 +5552,8 @@ mod tests {
         );
         // A path goes to the desktop whole, with the home folder for its ~.
         keys(&mut app, "enter");
-        assert_eq!(app.message, "Sent to opener ~/T.OTL");
-        assert_eq!(*opened.borrow(), [format!("{dir}/T.OTL")]);
+        assert_eq!(app.message, "Sent to opener ~/T.otl");
+        assert_eq!(*opened.borrow(), [format!("{dir}/T.otl")]);
         // An address goes as it is written.
         keys(&mut app, "f2 down enter");
         assert!(!app.refused);
@@ -5910,7 +5909,7 @@ mod tests {
         assert!(app.refused);
         keys(&mut app, "down a-[");
         let rows = draw(&mut app, 60, 12).rows;
-        assert!(rows[0].starts_with("═ T.OTL ═ ▲ B mid ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═ ▲ B mid ═══"), "{}", rows[0]);
         assert_eq!(
             rows[1..5],
             ["   B mid", "     C deep", "       D deepest", ""]
@@ -5923,7 +5922,7 @@ mod tests {
         // name gives way before the file's.
         let narrow = draw(&mut app, 50, 12).rows;
         assert!(
-            narrow[0].starts_with("═ T.OTL ═ Nothing is outside this headline ═"),
+            narrow[0].starts_with("═ T.otl ═ Nothing is outside this headline ═"),
             "{}",
             narrow[0]
         );
@@ -5935,7 +5934,7 @@ mod tests {
         assert_eq!(saved.headlines()[1].text, b"xB mid");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ xB mid ═ Saved ═"),
+            rows[0].starts_with("═ T.otl ═ ▲ xB mid ═ Saved ═"),
             "{}",
             rows[0]
         );
@@ -5945,7 +5944,7 @@ mod tests {
         // row again.
         keys(&mut app, "a-]");
         let rows = draw(&mut app, 60, 12).rows;
-        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═══"), "{}", rows[0]);
         assert_eq!(
             rows[1..5],
             [
@@ -5971,7 +5970,7 @@ mod tests {
         keys(&mut app, "down down c-k l c-pgdn c-k l c-k [");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            rows[0].starts_with("═ T.otl ═ ▲ the block: 2 parts ═══"),
             "{}",
             rows[0]
         );
@@ -5999,7 +5998,7 @@ mod tests {
         assert_eq!(saved.headlines()[6].text, b"F open leafx");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(
-            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═ Saved ═"),
+            rows[0].starts_with("═ T.otl ═ ▲ the block: 2 parts ═ Saved ═"),
             "{}",
             rows[0]
         );
@@ -6007,7 +6006,7 @@ mod tests {
         // Left, the outline is whole.
         keys(&mut app, "a-]");
         let rows = draw(&mut app, 60, 12).rows;
-        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.otl ═══"), "{}", rows[0]);
         assert_eq!(rows[1..4], ["   A top", "     B mid", "       C deep"]);
         assert_eq!(rows[7], "   F open leafx");
     }
@@ -6073,7 +6072,7 @@ mod tests {
     fn a_character_that_cannot_go_in_is_refused_on_the_status_line() {
         let (mut app, _scratch) = app("refused");
         app.key(Key::new(Base::Char('€'), false, false, false));
-        assert_eq!(app.message, "An .OTL file cannot hold the character €");
+        assert_eq!(app.message, "An .otl file cannot hold the character €");
         assert!(!app.ed.changed());
         for _ in 0..300 {
             keys(&mut app, "x");
@@ -6159,7 +6158,7 @@ mod tests {
     #[test]
     fn switching_dates_a_word_at_selection_time_but_cancel_leaves_it_alone() {
         let (mut app, scratch) = app("switch-date");
-        fs::write(scratch.dir.join("other.OTL"), OUTLINE).unwrap();
+        fs::write(scratch.dir.join("other.otl"), OUTLINE).unwrap();
         app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
         keys(&mut app, "end space @ t o d a y c-o esc");
         assert_eq!(app.ed.current().unwrap().text, b"A top @today");
@@ -6187,9 +6186,9 @@ mod tests {
         let dir = scratch.dir.join("empty");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("notes.txt"), b"not an outline").unwrap();
-        fs::create_dir(dir.join("folder.OTL")).unwrap();
+        fs::create_dir(dir.join("folder.otl")).unwrap();
         let err = run(dir.to_str().unwrap(), 2).unwrap_err();
-        assert_eq!(err, "No .OTL files in this directory");
+        assert_eq!(err, "No .otl files in this directory");
         assert_eq!(
             fs::read_dir(&dir)
                 .unwrap()
@@ -6204,41 +6203,40 @@ mod tests {
     #[test]
     fn outline_picker_toggles_order_without_changing_the_selected_file() {
         let (mut app, scratch) = app("outline-order");
-        for (name, time) in [("Z.OTL", 300), ("middle.OtL", 200), ("alpha.otl", 100)] {
+        for (name, time) in [
+            ("Z.OTL", 400),
+            ("middle.OtL", 300),
+            ("beta.otl", 200),
+            ("alpha.otl", 100),
+        ] {
             write_outline_at(&scratch.dir.join(name), time);
         }
         keys(&mut app, "c-o");
         let recent = draw(&mut app, 80, 5);
         assert!(recent.rows[0].contains("newest first  Tab A-Z"));
-        assert_eq!(
-            &recent.rows[1..4],
-            ["  Z.OTL", "  middle.OtL", "  alpha.otl"]
-        );
+        assert_eq!(&recent.rows[1..3], ["  beta.otl", "  alpha.otl"]);
         assert_eq!(recent.cursor, (2, 1));
         keys(&mut app, "tab");
         let names = draw(&mut app, 80, 5);
         assert!(names.rows[0].contains("A-Z  Tab newest first"));
-        assert_eq!(
-            &names.rows[1..4],
-            ["  alpha.otl", "  middle.OtL", "  Z.OTL"]
-        );
-        assert_eq!(names.cursor, (2, 3));
-        keys(&mut app, "home tab");
+        assert_eq!(&names.rows[1..3], ["  alpha.otl", "  beta.otl"]);
+        assert_eq!(names.cursor, (2, 2));
+        keys(&mut app, "end tab");
         let recent_again = draw(&mut app, 80, 5);
         assert_eq!(recent_again.rows, recent.rows);
-        assert_eq!(recent_again.cursor, (2, 3));
+        assert_eq!(recent_again.cursor, (2, 1));
         keys(&mut app, "tab esc c-o");
         let reopened = draw(&mut app, 80, 5);
         assert_eq!(reopened.rows, recent.rows);
         assert_eq!(reopened.cursor, (2, 1));
         keys(&mut app, "tab enter");
-        assert!(app.name.ends_with("Z.OTL"));
+        assert!(app.name.ends_with("beta.otl"));
     }
 
     #[test]
     fn outline_picker_reports_a_metadata_error_instead_of_an_empty_list() {
         let (mut app, scratch) = app("outline-picker-metadata");
-        std::os::unix::fs::symlink("loop.OTL", scratch.dir.join("loop.OTL")).unwrap();
+        std::os::unix::fs::symlink("loop.otl", scratch.dir.join("loop.otl")).unwrap();
         keys(&mut app, "c-o");
         assert!(app.refused && app.choices.is_none());
         assert!(
@@ -6246,7 +6244,7 @@ mod tests {
             "{}",
             app.message
         );
-        assert!(app.message.contains("loop.OTL"), "{}", app.message);
+        assert!(app.message.contains("loop.otl"), "{}", app.message);
     }
 
     #[test]
@@ -6256,30 +6254,27 @@ mod tests {
         assert!(app.refused && app.message.contains("No other"));
         fs::write(scratch.dir.join("x.txt"), OUTLINE).unwrap();
         fs::create_dir(scratch.dir.join("folder.OTL")).unwrap();
-        std::os::unix::fs::symlink(&scratch.path, scratch.dir.join("alias.OTL")).unwrap();
+        std::os::unix::fs::symlink(&scratch.path, scratch.dir.join("alias.otl")).unwrap();
         fs::hard_link(&scratch.path, scratch.dir.join("hard.otl")).unwrap();
-        for name in ["Z.OTL", "alpha.otl", "middle.OtL"] {
+        for name in ["Z.OTL", "alpha.otl", "middle.OtL", "beta.otl"] {
             write_outline_at(&scratch.dir.join(name), 100);
         }
         keys(&mut app, "down a-[ f9 x c-o");
         let view = draw(&mut app, 70, 6);
         assert!(view.rows[0].contains("Outlines:"));
-        assert_eq!(
-            &view.rows[1..5],
-            ["  alpha.otl", "  middle.OtL", "  Z.OTL", ""]
-        );
+        assert_eq!(&view.rows[1..5], ["  alpha.otl", "  beta.otl", "", ""]);
         assert_eq!(view.cursor, (2, 1));
         app.paste("ignored");
         keys(&mut app, "end");
         let small = draw(&mut app, 40, 3);
-        assert_eq!(small.rows[2], "  Z.OTL");
+        assert_eq!(small.rows[2], "  beta.otl");
         keys(&mut app, "esc");
         assert!(app.choices.is_none() && !app.leaving && app.ed.note().is_some());
         assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"x"[..]));
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         let edited = app.ed.to_otl().unwrap();
         keys(&mut app, "c-o end home down enter");
-        assert!(app.name.ends_with("middle.OtL"));
+        assert!(app.name.ends_with("beta.otl"));
         assert_eq!(fs::read(&scratch.path).unwrap(), edited);
         assert_eq!(scratch.kept(), [OUTLINE]);
         assert!(app.ed.hoisted().is_none() && app.ed.note().is_none());
@@ -6291,11 +6286,11 @@ mod tests {
     #[test]
     fn switching_preserves_session_text_search_and_indent_and_transfers_the_lock() {
         let (mut app, scratch) = app("switch-session");
-        let path = scratch.dir.join("new file.OTL");
+        let path = scratch.dir.join("new file.otl");
         fs::write(&path, OUTLINE).unwrap();
         app.ed.set_indent(5);
         keys(&mut app, "kp-center right kp+ f10 m i d f3 f10");
-        app.paste("\"new file.OTL\"");
+        app.paste("\"new file.otl\"");
         keys(&mut app, "c-o");
         assert_eq!(app.name, path.to_str().unwrap());
         assert_eq!(app.ed.current().unwrap().text, b"A top");
@@ -6311,7 +6306,7 @@ mod tests {
             .read_only_reason()
             .is_some());
         keys(&mut app, "a-d");
-        assert_eq!(app.ed.argument_field().unwrap().text, b"\"new file.OTL\"");
+        assert_eq!(app.ed.argument_field().unwrap().text, b"\"new file.otl\"");
         keys(&mut app, "esc f3");
         assert_eq!(app.ed.current().unwrap().text, b"B mid");
         assert_eq!(app.ed.cursor_col(), 10);
@@ -6333,16 +6328,16 @@ mod tests {
         app.home = scratch.dir.to_string_lossy().into_owned();
         let subdir = scratch.dir.join("sub");
         fs::create_dir(&subdir).unwrap();
-        let other = subdir.join("other.OTL");
+        let other = subdir.join("other.otl");
         fs::write(&other, OUTLINE).unwrap();
-        app.paste("see sub/other.OTL ");
+        app.paste("see sub/other.otl ");
         keys(&mut app, "home right right right right f10 c-o");
         assert_eq!(app.file.folder(), subdir);
         keys(&mut app, "f9");
         app.paste("../T");
         keys(&mut app, "home f10 right right right right c-o");
         assert_eq!(app.file.folder(), scratch.dir.as_ref());
-        assert_eq!(app.ed.current().unwrap().text, b"see sub/other.OTL A top");
+        assert_eq!(app.ed.current().unwrap().text, b"see sub/other.otl A top");
         keys(&mut app, "f10");
         app.paste("~/sub/other");
         keys(&mut app, "c-o");
@@ -6356,16 +6351,16 @@ mod tests {
     #[test]
     fn bad_destination_and_failed_save_keep_edits_and_the_original_lock() {
         let (mut app, scratch) = app("switch-failed");
-        let target = scratch.dir.join("bad.OTL");
+        let target = scratch.dir.join("bad.otl");
         fs::write(&target, b"invalid").unwrap();
         keys(&mut app, "x");
         let edited = app.ed.to_otl().unwrap();
         for name in [
-            "T.OTL",
-            "missing.OTL",
-            "bad.OTL",
+            "T.otl",
+            "missing.otl",
+            "bad.otl",
             "file.txt",
-            "https://a.example/x.OTL",
+            "https://a.example/x.otl",
         ] {
             keys(&mut app, "f10");
             app.paste(name);
@@ -6374,12 +6369,12 @@ mod tests {
             assert_eq!(app.ed.to_otl().unwrap(), edited);
             assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
         }
-        assert!(!scratch.dir.join("missing.OTL").exists());
+        assert!(!scratch.dir.join("missing.otl").exists());
         fs::write(&target, OUTLINE).unwrap();
         fs::write(scratch.dir.join(".kbackup"), b"not a directory").unwrap();
         keys(&mut app, "c-o enter");
         assert!(app.refused && app.message.contains("Not saved"));
-        assert!(app.ed.changed() && app.name == "T.OTL");
+        assert!(app.ed.changed() && app.name == "T.otl");
         assert_eq!(app.ed.to_otl().unwrap(), edited);
         assert!(OutlineFile::open(&scratch.path)
             .unwrap()
@@ -6396,7 +6391,7 @@ mod tests {
     #[test]
     fn switching_rechecks_the_target_after_an_overwrite_question() {
         let (mut app, scratch) = app("switch-conflict");
-        let other = scratch.dir.join("other.OTL");
+        let other = scratch.dir.join("other.otl");
         fs::write(&other, OUTLINE).unwrap();
         fs::write(&scratch.path, b"outside").unwrap();
         keys(&mut app, "x c-o enter");
@@ -6432,7 +6427,7 @@ mod tests {
     #[test]
     fn switching_to_a_locked_outline_and_back_respects_both_access_modes() {
         let (mut app, scratch) = app("switch-lock");
-        let other = scratch.dir.join("other.OTL");
+        let other = scratch.dir.join("other.otl");
         fs::write(&other, OUTLINE).unwrap();
         let (_writer, _) = OutlineFile::open(&other).unwrap();
         keys(&mut app, "x c-o enter");
@@ -6488,14 +6483,14 @@ mod tests {
             "https://wrapped.example/path"
         );
 
-        let path = scratch.dir.join("named file.OTL");
+        let path = scratch.dir.join("named file.otl");
         fs::write(&path, OUTLINE).unwrap();
         keys(&mut app, "down f9");
-        app.paste("see \"named file.OTL\" for details");
+        app.paste("see \"named file.otl\" for details");
         keys(&mut app, "home right right right right f10 f2");
         assert_eq!(opened.borrow().last().unwrap(), path.to_str().unwrap());
         assert!(app.ed.note().is_some());
-        assert_eq!(app.name, "T.OTL");
+        assert_eq!(app.name, "T.otl");
 
         keys(&mut app, "esc c-pgup W i k i W o r d space down home");
         app.ed.paste("WikiWord").unwrap();
@@ -6503,7 +6498,7 @@ mod tests {
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         assert_eq!(opened.borrow().len(), 6);
         keys(&mut app, "f10");
-        app.paste("\"named file.OTL\"");
+        app.paste("\"named file.otl\"");
         keys(&mut app, "f2");
         assert_eq!(opened.borrow()[6], path.to_str().unwrap());
         let link = format!("https://example.org/{}?foo=123", "q".repeat(270));
@@ -6756,7 +6751,7 @@ mod tests {
     #[test]
     fn export_preserves_private_modes_and_rejects_read_only_or_invalid_retries() {
         let (mut app, scratch) = app("export-permissions");
-        let path = scratch.dir.join("b.OTL");
+        let path = scratch.dir.join("b.otl");
         let old = Editor::new().to_otl().unwrap();
         fs::write(&path, &old).unwrap();
         let mode = |m| fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
@@ -6788,10 +6783,22 @@ mod tests {
     }
 
     #[test]
+    fn export_rejects_a_legacy_destination() {
+        let (mut app, scratch) = app("export-legacy");
+        let path = scratch.dir.join("b.otl");
+        let legacy = include_bytes!("../../../testdata/cases/view-close-all/in.OTL");
+        fs::write(&path, legacy).unwrap();
+        keys(&mut app, "c-k w b enter");
+        assert!(app.refused && app.asking.is_none(), "{}", app.message);
+        assert!(app.message.contains("legacy"), "{}", app.message);
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+    }
+
+    #[test]
     fn overwriting_an_export_rechecks_the_version_and_backs_it_up() {
         let (mut app, scratch) = app("overwrite-export");
         keys(&mut app, "c-k w b enter");
-        let path = scratch.dir.join("b.OTL");
+        let path = scratch.dir.join("b.otl");
         let other = Editor::new().to_otl().unwrap();
         keys(&mut app, "x c-k w b enter");
         assert!(matches!(app.asking, Some(Asking::Export { .. })));
@@ -6820,9 +6827,9 @@ mod tests {
         let (mut app, scratch) = app("recovery-gap");
         let dir = scratch.dir.join(".kbackup");
         fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("T.OTL.20260101_000000"), b"bad").unwrap();
-        std::os::unix::fs::symlink(&scratch.path, dir.join("T.OTL.20260101_000001")).unwrap();
-        fs::create_dir(dir.join("T.OTL.20260101_000002")).unwrap();
+        fs::write(dir.join("T.otl.20260101_000000"), b"bad").unwrap();
+        std::os::unix::fs::symlink(&scratch.path, dir.join("T.otl.20260101_000001")).unwrap();
+        fs::create_dir(dir.join("T.otl.20260101_000002")).unwrap();
         keys(&mut app, "a-h");
         assert!(app.message.contains("3 unreadable of 4"), "{}", app.message);
         fs::remove_file(&scratch.path).unwrap();

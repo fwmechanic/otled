@@ -14,9 +14,17 @@ further, it pauses input until you resize it.
 
 Start `otled` with a filename to open it, or name a new file to create it.
 Give a directory instead to choose among its outlines. The picker lists the
-existing regular `.OTL` files directly in that directory, not in
-subdirectories. Symbolic links to regular files count, and a symbolic link
-to a directory works as that directory.
+existing regular `.otl` files directly in that directory, not in
+subdirectories. Matching the suffix is case-sensitive. Symbolic links to
+regular files count, and a symbolic link to a directory works as that
+directory.
+
+`otled` reads and writes only the new `.otl` format. Opening a legacy
+Sidekick Plus `.OTL` file is refused with a message naming `otl-convert`;
+convert it first with `otl-convert legacy.OTL`, which writes `legacy.otl`
+beside it and leaves the original untouched. The format and magic word are
+authoritative, so a new-format file opens whatever its filename. Text still
+uses code page 437; a UTF-8/Unicode editor text model remains deferred.
 
 The list starts newest first. Use the arrows, `home` or `end`, and `tab` to
 switch between alphabetical order and newest first; the same file stays
@@ -26,8 +34,8 @@ lock is opened until you choose one.
 
 If the chosen file cannot be opened, read or parsed, the error appears on
 the status line and the picker stays open. `--indent N` and the other startup
-settings apply to the outline you choose. A directory with no `.OTL` files
-exits with `No .OTL files in this directory`. A dangling symbolic link is
+settings apply to the outline you choose. A directory with no `.otl` files
+exits with `No .otl files in this directory`. A dangling symbolic link is
 skipped, while another failure to read an entry, such as a directory without
 search permission, is reported as an error.
 
@@ -227,7 +235,7 @@ Neither command pastes into a headline or note. Both work in a read-only session
 == Switching outlines
 
 Press *Ctrl+O* (`c-o`) in a headline or an open note to choose another
-outline. The list shows other `.OTL` files in the current outline's
+outline. The list shows other `.otl` files in the current outline's
 directory, most recently modified first. It uses the same list and keys as
 the startup directory picker. Press `tab` to switch between alphabetical
 order and newest first. The same file stays selected.
@@ -235,12 +243,12 @@ Use the arrows, `home` or `end` to choose, `enter` to switch, or `esc` to
 return without saving.
 
 * To open a file by name, press Arg, type or select the filename, then
-  press `c-o`. For example, Arg then `errands` then `c-o` opens `errands.OTL`.
+  press `c-o`. For example, Arg then `errands` then `c-o` opens `errands.otl`.
 * To read a filename starting at the cursor, press Arg then `c-o`.
   Put the cursor on the opening quote for a quoted path with spaces.
 * Relative paths start in the current outline's directory. Absolute paths
   and `~/` work too. The file must exist. Include the extension as spelled
-  on disk if it differs from the default `.OTL`. When opening or exporting
+  on disk if it differs from the default `.otl`. When opening or exporting
   a file, `~//` has the same meaning as `~/`. Both require an absolute
   home directory in `HOME`.
 
@@ -258,7 +266,7 @@ start fresh. To open a reference with the desktop, use `f2`.
 * `c-k d` saves from the headline view. To save the whole outline from
   either view, press Arg three times and then `f2`.
   Each save keeps the version it replaces beside the file as
-  `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
+  `.kbackup/NAME.otl.YYYYMMDD_HHMMSS`, as k_edit does.
 * Ctrl+4 (`c-4`) saves changes and exits from either a headline or an
   open note. If the outline is unchanged, otled exits without writing.
   If saving fails, otled stays open.
@@ -327,7 +335,7 @@ more room.
 
 The outline's status line shows the absolute path after following symbolic
 links. It abbreviates your home directory as `~`. From `~/SKPLUS`, opening
-`./new.OTL` shows `~/SKPLUS/new.OTL`. If space is tight, the left end of
+`./new.otl` shows `~/SKPLUS/new.otl`. If space is tight, the left end of
 the path gives way first.
 
 If you lack write permission on the file, otled opens it read-only.
@@ -338,7 +346,7 @@ edits stay open. You can still export them to another file.
 A second opens the last saved outline with *Read-only* on the status line.
 You can browse, search, copy text, and export to another file. To edit the
 latest version, close the writer and reopen the outline. An empty file such
-as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The writer
+as `.work.otl.lock` stays beside `work.otl`. Leave it there. The writer
 releases the lock when it switches outlines or exits. If it crashes,
 the operating system releases the lock.
 
@@ -355,7 +363,7 @@ the operating system releases the lock.
   descendants. Structural edits such as joins and moves stay within
   one part. Replace All can edit text in several parts at once.
 * `c-k w` exports the marked block, the hoisted headlines, or the whole
-  outline. A name without an extension gets `.OTL`. For an existing
+  outline. A name without an extension gets `.otl`. For an existing
   outline, check the destination and press `y` to overwrite. Press `n`
   or `esc` to edit the name. Widen the window if the name cannot fit.
   otled reserves the destination, checks it again before writing and
@@ -431,7 +439,7 @@ To specify a target directly, press Arg, type or select a URL, path, or
 WikiWord, then press `f2`. An empty Arg uses the target starting at the
 cursor or the URL under the cursor in an open note. With no target there,
 the empty Arg stops without following another link from the note. Links and files,
-including `.OTL` files, open through `xdg-open`. Use `c-o` to switch
+including `.otl` files, open through `xdg-open`. Use `c-o` to switch
 outlines inside otled.
 
 === Pasting links

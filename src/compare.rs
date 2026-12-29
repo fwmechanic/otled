@@ -720,8 +720,14 @@ mod tests {
                 continue; // a case that started without a file
             };
             let case = dir.file_name().unwrap().to_string_lossy().into_owned();
-            let old = Editor::from_otl(&before).unwrap().headlines().to_vec();
-            let new = Editor::from_otl(&after).unwrap().headlines().to_vec();
+            let old = Editor::from_otl(&crate::format::legacy_fixture_to_new(&before).unwrap())
+                .unwrap()
+                .headlines()
+                .to_vec();
+            let new = Editor::from_otl(&crate::format::legacy_fixture_to_new(&after).unwrap())
+                .unwrap()
+                .headlines()
+                .to_vec();
             let steps = compare(&old, &new);
             let places = |of: fn(&Step) -> Option<usize>, not: Kind| -> Vec<usize> {
                 let here = steps.iter().filter(|s| s.kind != not);

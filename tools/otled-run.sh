@@ -3,13 +3,14 @@
 # shows, says and saves. For what the tests cannot show: how the screen looks in
 # a terminal, what the terminal makes of a key, a paste, a copy.
 #
-#   tools/otled-run.sh [-p PASTE.txt] [-s SCHEME] [-g COLSxROWS] NAME FILE.OTL [TOKEN...]
+#   tools/otled-run.sh [-p PASTE.txt] [-s SCHEME] [-g COLSxROWS] NAME FILE [TOKEN...]
 #
-# Copies FILE.OTL to a new folder target/otled/NAME.XXXXXX/ (named at the end of
-# the output), starts target/release/otled on the copy in a WezTerm on a private
-# X server, sends the TOKENs, and leaves in that folder:
+# Copies FILE to a new folder target/otled/NAME.XXXXXX/ (named at the end of
+# the output), converts a legacy .OTL input to the new format first with
+# target/release/otl-convert, starts target/release/otled on the copy in a
+# WezTerm on a private X server, sends the TOKENs, and leaves in that folder:
 #   config/     private XDG_CONFIG_HOME for otled, including any URL rules
-#   NAME.OTL       the copy as otled left it. To save, use c-k d from the
+#   NAME.otl       the copy as otled left it. To save, use c-k d from the
 #                  outline or f10 f10 f10 f2 from either view. .kbackup/ beside
 #                  the copy has the versions replaced.
 #   NAME.png       the window after the last TOKEN, twice its size
@@ -70,8 +71,18 @@ XVFB=$(command -v Xvfb || echo "$W/xvfb/usr/bin/Xvfb")
 
 mkdir -p "$REPO/target/otled"
 RUN=$(mktemp -d "$REPO/target/otled/$NAME.XXXXXX") || die "no folder for the run"
-cp -- "$FILE" "$RUN/input"
-cp -- "$RUN/input" "$RUN/$NAME.OTL"
+MAGIC=$(head -c 2 -- "$FILE" | od -An -tx1 | tr -d ' \n')
+if [ "$MAGIC" = "1a93" ]; then
+  CONVERT=${OTL_CONVERT:-$REPO/target/release/otl-convert}
+  [ -x "$CONVERT" ] || die "legacy input needs otl-convert: no $CONVERT (make build)"
+  cp -- "$FILE" "$RUN/source.OTL"
+  "$CONVERT" "$RUN/source.OTL" || die "otl-convert failed on $FILE"
+  cp -- "$RUN/source.otl" "$RUN/$NAME.otl"
+  rm -f -- "$RUN/source.OTL" "$RUN/source.otl"
+else
+  cp -- "$FILE" "$RUN/$NAME.otl"
+fi
+cp -- "$RUN/$NAME.otl" "$RUN/input"
 [ -z "$PASTE" ] || cp -- "$PASTE" "$RUN/paste.txt"
 
 # Stand-ins for what otled starts, first in its PATH: the real xdg-open can open a
@@ -113,7 +124,7 @@ fi
 # stays 30 s after otled has ended, for the last picture.
 # The child shell expands its own paths and captures otled's exit status.
 # shellcheck disable=SC2016
-PATH="$RUN/bin:$PATH" OTLED_KEYLOG="$RUN/keys.log" OTLED_RUN_BIN="$BIN" OTLED_RUN_FILE="$NAME.OTL" \
+PATH="$RUN/bin:$PATH" OTLED_KEYLOG="$RUN/keys.log" OTLED_RUN_BIN="$BIN" OTLED_RUN_FILE="$NAME.otl" \
   wezterm "${CONFIG[@]}" start --always-new-process --class "$CLASS" --cwd "$RUN" -- \
   bash -c 'XDG_CONFIG_HOME="$PWD/config" prlimit --as=4294967296 --core=0 "$OTLED_RUN_BIN" "$OTLED_RUN_FILE"; echo $? > exit.txt; sleep 30' \
   >"$RUN/wezterm.log" 2>&1 &
@@ -149,6 +160,6 @@ trap - EXIT
 [ ! -s "$RUN/opened.txt" ] || { echo "opened:"; sed 's/^/  /' "$RUN/opened.txt"; }
 [ ! -s "$RUN/clipboard.txt" ] || echo "clipboard: $(wc -c <"$RUN/clipboard.txt") bytes -> $RUN/clipboard.txt"
 if [ -e "$RUN/exit.txt" ]; then echo "otled ended: exit $(cat "$RUN/exit.txt")"; else echo "otled was still running"; fi
-if cmp -s "$RUN/input" "$RUN/$NAME.OTL"; then echo "file: as given"; else echo "file: differs from the one given -> $RUN/$NAME.OTL"; fi
+if cmp -s "$RUN/input" "$RUN/$NAME.otl"; then echo "file: as given"; else echo "file: differs from the one given -> $RUN/$NAME.otl"; fi
 echo "run: $RUN"
 if [ -e "$RUN/exit.txt" ]; then exit "$(cat "$RUN/exit.txt")"; fi

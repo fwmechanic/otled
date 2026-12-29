@@ -1112,13 +1112,20 @@ const TAB: usize = 8;
 /// The most characters two headlines may have together to be joined.
 const MAX_JOINED: usize = MAX_TEXT_CHARS - 1;
 
-/// Load a snapshot for comparison without initializing an editor.
+/// Load a snapshot for comparison without initializing an editor. Both the new
+/// `.otl` format and legacy SideKick Plus `.OTL` files are readable here.
 pub fn headlines_from_otl(buf: &[u8]) -> io::Result<Vec<Headline>> {
-    decode(buf).map(|(lines, _)| lines)
+    decode(buf, true).map(|(lines, _)| lines)
 }
 
-fn decode(buf: &[u8]) -> io::Result<(Vec<Headline>, Option<usize>)> {
+fn decode(buf: &[u8], allow_legacy: bool) -> io::Result<(Vec<Headline>, Option<usize>)> {
     let parsed = parse_otl(buf, "cp437")?;
+    if parsed.legacy && !allow_legacy {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy SideKick Plus .OTL file; convert it with otl-convert to the new .otl format",
+        ));
+    }
     let mut lines = Vec::with_capacity(parsed.recs.len());
     for (r, level) in parsed.recs.iter().zip(depths(&parsed.recs)) {
         lines.push(Headline {
@@ -1144,9 +1151,10 @@ impl Default for Editor {
 }
 
 impl Editor {
-    /// Read an outline from the bytes of an .OTL file.
+    /// Read an outline from the bytes of a new `.otl` file. Legacy SideKick Plus
+    /// `.OTL` files are refused; `otl-convert` converts them first.
     pub fn from_otl(buf: &[u8]) -> io::Result<Editor> {
-        let (lines, previous) = decode(buf)?;
+        let (lines, previous) = decode(buf, false)?;
         let mut ed = Editor::with(lines);
         // If more than one headline has the bit, the last of them.
         ed.previous = previous;
@@ -4874,7 +4882,6 @@ fn otl_of(lines: &[Headline], cursor: usize) -> io::Result<Vec<u8>> {
         writer.record(Record {
             text: &h.text,
             note: h.note.as_deref(),
-            term: h.term,
             open_word: h.open_word,
             open: h.open,
             no_indent: h.no_indent,
@@ -4978,6 +4985,7 @@ const CP437_LOW: [char; 16] = [
 )]
 mod tests {
     use super::*;
+    use crate::format::legacy_fixture_to_new as legacy_to_new;
     use crate::note::{MAX_NOTE_BYTES, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
     use std::fs;
     use std::path::Path;
@@ -5208,9 +5216,8 @@ mod tests {
     /// else can be compared; what otled's own program types is its own. (No
     /// recording yet has an hour of one digit.)
     fn skplus_date(saved: &[u8]) -> Option<String> {
-        let ed = Editor::from_otl(saved).ok()?;
-        let texts = ed
-            .lines
+        let lines = headlines_from_otl(saved).ok()?;
+        let texts = lines
             .iter()
             .flat_map(|h| [Some(&h.text), h.note.as_ref()])
             .flatten();
@@ -5319,9 +5326,14 @@ mod tests {
     /// order.
     fn replay(dir: &Path) -> Vec<String> {
         let read = |name: &str| fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The recordings hold SKPlus's legacy files; the editor takes new format.
+        let saved_new = || legacy_to_new(&read("out.OTL")).expect("out.OTL");
         // A case without in.OTL is SKPlus started with no file: a new outline.
         let mut ed = match fs::read(dir.join("in.OTL")) {
-            Ok(bytes) => Editor::from_otl(&bytes).expect("in.OTL"),
+            Ok(bytes) => {
+                let new = legacy_to_new(&bytes).expect("in.OTL");
+                Editor::from_otl(&new).expect("in.OTL")
+            }
             Err(_) => Editor::new(),
         };
         // The Search Options as SKPlus is installed: it searches the
@@ -5394,7 +5406,7 @@ mod tests {
         }
         let screen = String::from_utf8(read("screen.txt")).unwrap();
         if let Some(screen) = read_note_screen(&screen) {
-            wrong.extend(compare_note(&mut ed, &screen, &read("out.OTL")));
+            wrong.extend(compare_note(&mut ed, &screen, &saved_new()));
             return wrong;
         }
         if ed.note().is_some() {
@@ -5480,7 +5492,7 @@ mod tests {
             if notice.is_some() {
                 ed.key(Key::parse("f2").unwrap());
             }
-            if ed.to_otl().unwrap() != read("out.OTL") {
+            if ed.to_otl().unwrap() != saved_new() {
                 // Named after a key that is not known and after the box.
                 let at = wrong
                     .iter()
@@ -6952,19 +6964,36 @@ mod tests {
     #[test]
     fn marks_survive_a_save() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/skplus_features.OTL");
-        let bytes = fs::read(fixture).unwrap();
+        let bytes = legacy_to_new(&fs::read(fixture).unwrap()).unwrap();
         let ed = Editor::from_otl(&bytes).unwrap();
         assert_eq!(ed.headlines().iter().filter(|h| h.marked).count(), 2);
         // The cursor's bit is on the first headline in the fixture, as after a load,
-        // so the file comes back whole: marks, the note, bit 40h, the open word FFFD
-        // and the text ended by 05h.
+        // so the file comes back whole: marks, the note, bit 40h and open word FFFD.
         assert_eq!(ed.to_otl().unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_files_are_refused_by_the_editor_but_still_readable_for_comparison() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/skplus_features.OTL");
+        let legacy = fs::read(fixture).unwrap();
+        let err = match Editor::from_otl(&legacy) {
+            Ok(_) => panic!("legacy file opened in the editor"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("otl-convert"), "{err}");
+        let lines = headlines_from_otl(&legacy).unwrap();
+        assert!(!lines.is_empty());
+        let converted = legacy_to_new(&legacy).unwrap();
+        let ed = Editor::from_otl(&converted).unwrap();
+        assert_eq!(ed.headlines().len(), lines.len());
     }
 
     /// An outline without headlines: nothing to draw, and every command is idle.
     #[test]
     fn an_outline_without_headlines() {
-        let file = [0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x1a];
+        let legacy = [0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x1a];
+        let file = legacy_to_new(&legacy).unwrap();
         let mut ed = Editor::from_otl(&file).unwrap();
         for key in [
             "down", "up", "pgdn", "pgup", "c-pgdn", "c-pgup", "kp+", "kp-", "c-kp+",
@@ -6984,7 +7013,8 @@ mod tests {
             .join("testdata/cases")
             .join(case)
             .join("in.OTL");
-        Editor::from_otl(&fs::read(path).unwrap()).unwrap()
+        let bytes = legacy_to_new(&fs::read(path).unwrap()).unwrap();
+        Editor::from_otl(&bytes).unwrap()
     }
 
     /// Give the editor keys by name, and `text:...` to type; what each led to.
@@ -9077,8 +9107,11 @@ mod tests {
 
     #[test]
     fn the_extra_character_saved_by_skplus_can_be_reached_deleted_and_restored() {
-        let data = include_bytes!("../testdata/cases/type-limit-insert/out.OTL");
-        let mut ed = Editor::from_otl(data).unwrap();
+        let data = legacy_to_new(include_bytes!(
+            "../testdata/cases/type-limit-insert/out.OTL"
+        ))
+        .unwrap();
+        let mut ed = Editor::from_otl(&data).unwrap();
         let len = ed.text().len();
         assert_eq!(len, MAX_TEXT_CHARS + 1);
         keys(&mut ed, "end left right");
@@ -9748,7 +9781,7 @@ mod tests {
         use std::collections::BTreeSet;
         let case =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases/view-close-all/in.OTL");
-        let bytes = fs::read(case).unwrap();
+        let bytes = legacy_to_new(&fs::read(case).unwrap()).unwrap();
         // Every key there is: each key and character with each set of modifiers.
         let mut bases = vec![
             Base::Enter,
@@ -9868,7 +9901,7 @@ mod tests {
     fn the_keys_without_a_keypad() {
         let case =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases/view-close-all/in.OTL");
-        let bytes = fs::read(case).unwrap();
+        let bytes = legacy_to_new(&fs::read(case).unwrap()).unwrap();
         for (keypad, other) in [
             ("kp-", "a--"),
             ("c-kp-", "ca--"),

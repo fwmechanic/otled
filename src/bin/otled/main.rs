@@ -1,5 +1,5 @@
-//! Terminal outliner for Sidekick Plus files. Open the outline and its
-//! session lock before handing input, display and saves to the application.
+//! Terminal outliner for `.otl` files. Open the outline and its session lock
+//! before handing input, display and saves to the application.
 
 #[cfg(test)]
 #[path = "../../../tests/support/mod.rs"]
@@ -11,14 +11,14 @@ mod keytest;
 mod term;
 
 const USAGE: &str = "\
-Usage: otled [--indent N] FILE.OTL
+Usage: otled [--indent N] FILE.otl
        otled [--indent N] DIR
        otled --keytest
 
   --indent N   columns each level is indented by (0 to 8; SKPlus starts at 2)
   --keytest    ask for SKPlus's keys one at a time and say how each arrived
 
-  A DIR chooses an existing .OTL file in that directory before opening it.
+  A DIR chooses an existing .otl file in that directory before opening it.
 
   OTLED_WIKI_COLOR in the environment names the color of the WikiWords, in
   place of amber: #rrggbb, or one of the terminal's colors (cyan, lightred)
