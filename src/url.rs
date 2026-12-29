@@ -344,17 +344,12 @@ fn closing_quote(before: &str) -> Option<char> {
     }
 }
 
-/// Whether a text is one URL and nothing else: a pasted one, or one that is
-/// to be opened.
+/// Whether a text is one URL and nothing else, as an explicit target or a
+/// standalone paste may be.
 pub fn is_url(text: &str) -> bool {
     let bytes = text.as_bytes();
     start_at(bytes, 0).is_some_and(|start| bytes.len() > start)
         && !text.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// A paste made up entirely of links, with no surrounding prose.
-pub fn only_urls(text: &str) -> bool {
-    !text.trim().is_empty() && text.split_whitespace().all(is_url)
 }
 
 /// Whether a recognized link is a local path to expand before opening it.

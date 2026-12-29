@@ -185,8 +185,8 @@ to select text in a headline or note.
 * Without Arg, `kp+` and `kp-` open and close headlines or type `+` and
   `-` in a note. After an empty Arg, both keys ask for a selection.
 * Each cut or insertion is one undo step. Open a note to paste multiline text.
-* If the pasted text contains only links, `ins` and terminal paste append
-  them to the current headline's note, even if headline text is selected.
+* URLs and local paths paste like any other text, so they can live inline in
+  a headline.
 * In an Arg field, `ins` accepts only single-line session text.
 
 == Session and desktop clipboards
@@ -203,12 +203,12 @@ Neither command pastes into a headline or note. Both work in a read-only session
 === Using desktop text directly
 
 * `a-y` starts an Arg with the first line of the desktop clipboard.
-* To paste directly, use your terminal's paste shortcut. For ordinary text,
-  a single line goes into the headline if it fits and into its note
-  otherwise. Multiple lines go into the note. On an empty headline the
-  first nonblank line becomes the headline if it fits, and the remaining
-  lines go into the note. On a headline, link-only pastes go to the note.
-  In an open note, the text goes at the cursor. In an Arg field, a terminal
+* To paste directly, use your terminal's paste shortcut. A single line goes
+  into the headline if it fits and into its note otherwise. Multiple lines
+  go into the note. On an empty headline the first nonblank line becomes the
+  headline if it fits, and the remaining lines go into the note. URLs and
+  local paths paste this way too, so they can sit inline in a headline. In
+  an open note, the text goes at the cursor. In an Arg field, a terminal
   paste inserts the first nonblank line. Terminal paste leaves the session
   clipboard intact.
 * In the Search Replace and export filename prompts, `c-v` and terminal
@@ -424,7 +424,8 @@ Block sorting and sound-alike search are still unimplemented.
 
 A headline shows `↗` when its note contains a web address (`http://` or
 `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
-The address can appear anywhere in the note.
+The address can appear anywhere in the note. A URL or path can also be in a
+headline's text; then `f2` opens the one under the cursor.
 
 Press *F2* in a headline or an open note. The first match wins.
 
@@ -445,14 +446,16 @@ outlines inside otled.
 
 === Pasting links
 
-* On a headline, pasting just a URL or local path appends it to the
-  headline's note. A list of links separated by spaces or line breaks
-  goes there too, one per line. The headline stays intact. In an open
-  note the paste goes at the cursor. Links in prose stay with the text.
-  otled percent-encodes characters outside CP437 in web and file URLs. It wraps
-  long links at 248 characters and inserts a blank line when needed to
-  separate the end of a full line from the text that follows. Copying
-  or cutting a wrapped link from a note keeps it as one address.
+* URLs and local paths paste like any other text: a single line goes into
+  the headline at the cursor if it fits, or into its note otherwise;
+  several lines follow the normal multiline paste rules; in an open note
+  the paste goes at the cursor. Links in prose stay with the text. otled
+  percent-encodes characters outside CP437 in web and file URLs. A long link
+  or path that fits in a headline stays there uncut. When text goes into a
+  note (including a line that does not fit a headline and is routed to the
+  note), otled cuts long links at 248 characters and inserts a blank line
+  when needed to separate the end of a full line from the text that follows.
+  Copying or cutting a wrapped link from a note keeps it as one address.
 * This works with `ins` and direct terminal paste. After importing with
   `c-v`, press `ins` to paste. The session clipboard keeps the original.
 

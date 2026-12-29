@@ -6720,20 +6720,13 @@ mod tests {
                     typed.push("(a paste)");
                     let _ = ed.paste(PASTES[(seed >> 20) as usize % PASTES.len()]);
                 }
-                // And a URL, one that fits a note's line or one that does not: as
-                // a paste, and as the answer Y sends it to the note.
+                // And a URL, one that fits a note's line or one that does not:
+                // as a normal paste.
                 if (seed >> 9).is_multiple_of(29) {
                     let more = "x".repeat(if seed >> 21 & 1 == 0 { 3 } else { 600 });
                     let url = format!("https://a.example/{more}");
                     typed.push("(a URL)");
-                    let _ = match if ed.argument_active() {
-                        0
-                    } else {
-                        seed >> 23 & 1
-                    } {
-                        0 => ed.paste(&url),
-                        _ => ed.paste_url(&url),
-                    };
+                    let _ = ed.paste(&url);
                 }
                 // And the ways of a WikiWord: to a headline anywhere in the
                 // outline, and a headline made at its end.
@@ -9675,23 +9668,25 @@ mod tests {
     }
 
     #[test]
-    fn insert_url_leaves_a_date_word_alone_even_when_the_note_is_full() {
+    fn url_insert_follows_normal_insert_rules() {
         let mut ed = Editor::new();
         ed.set_clock(monday_noon());
         keys(&mut ed, "text:@wed");
         let url = "https://a.example";
         ed.import_clipboard(url).unwrap();
-        assert_eq!(keys(&mut ed, "ins"), [Outcome::ReviewPaste(url.into())]);
-        ed.paste_url(url).unwrap();
-        assert_eq!(ed.text(), b"@wed");
-        assert_eq!(ed.urls(), [url]);
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::PastedText]);
+        assert_eq!(ed.text(), b"@wedhttps://a.example");
         keys(&mut ed, "a-bksp");
-        assert!(ed.lines[0].note.is_none());
-        ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
-        let before = ed.to_otl().unwrap();
-        assert!(ed.paste_url(url).is_err());
-        assert_eq!(ed.to_otl().unwrap(), before);
         assert_eq!(ed.text(), b"@wed");
+        assert!(ed.lines[0].note.is_none());
+
+        // An open note that is full refuses the paste and changes nothing.
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
+        keys(&mut ed, "f9");
+        let before = ed.to_otl().unwrap();
+        assert_eq!(ed.paste(url), Err(NotPasted::NoteFull));
+        assert_eq!(ed.to_otl().unwrap(), before);
     }
 
     #[test]

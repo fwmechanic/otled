@@ -11,11 +11,10 @@ link:../about_skplus/otl_file_format.md[the .OTL format].
 == Goals and non-goals
 
 This revision supports headlines beyond the old 254-character limit, up to
-the implementation's field limit. That allows a future revision to store
-pasted URLs and other openable references inline in a headline instead of
-deferring them to its note; current paste routing is unchanged. Display-only
-compression of such references is a later revision and needs no on-disk
-support.
+the implementation's field limit. Pasted URLs and other openable references
+can be stored inline in a headline instead of being deferred to its note.
+Display-only compression of such references is a later revision and needs no
+on-disk support.
 
 In scope:
 
@@ -27,9 +26,8 @@ In scope:
 - an implementation-level field size limit, independent of the format;
 - a converter from the legacy `.OTL` format.
 
-Out of scope: display compression of references, paste-routing rules for
-openable references, changes to `open_word` or `delta`, and a UTF-8/Unicode
-editor text model. Switching the payload
+Out of scope: display compression of references, changes to `open_word` or
+`delta`, and a UTF-8/Unicode editor text model. Switching the payload
 encoding to UTF-8 is deferred to a following effort; the version byte can
 select it then without changing the record layout.
 

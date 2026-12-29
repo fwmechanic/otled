@@ -734,8 +734,8 @@ intact. Arg before `a-y` selects regex for a subsequent find.
 
 Terminal paste goes directly into the document or active field. The
 Search Replace and file name prompts also accept `c-v` to fill the field.
-When pasting only links on a headline, both `ins` and terminal paste
-append them to its note. For other text, terminal paste works as follows.
+URLs and local paths paste like any other text, so they can live inline in
+a headline. Terminal paste works as follows.
 
 - A paste of one line goes into the text of the cursor's headline at the
   cursor. A line break at its end does not count, nor do empty lines around
@@ -794,9 +794,9 @@ append them to its note. For other text, terminal paste works as follows.
 
 ## URLs
 
-To SKPlus a URL in a note is text like any other. otled finds them, shows
-where they are, and opens them. The file is the same: a note with a URL in it
-is an ordinary note.
+To SKPlus a URL is text like any other, in a headline or a note. otled finds
+them, shows where they are, and opens them. The file is the same: a URL in a
+headline or note is ordinary text.
 
 - `f2` recognizes a URL in a headline or a note. A web address starts with
   `http://` or `https://` and ends at the next space or the line's end.
@@ -841,10 +841,9 @@ is an ordinary note.
     computer cannot be looked for and is handed over as it is.
 - Both `ins` and terminal paste offer the following choices. Importing
   with `c-v` waits for insertion, and stripping leaves the clipboard intact.
-- A paste on a headline made up entirely of URLs or local paths goes to
-  the end of the headline's note, one link per line. This leaves the
-  headline intact even if it is empty or has a selection. An open note
-  takes the paste at the cursor. Links in prose stay with the prose.
+- URLs and local paths paste like any other text ("The clipboards" gives
+  the rules), so a URL can live inline in a headline or in a note. In an
+  open note the paste goes at the cursor. Links in prose stay with the prose.
 - A paste into the outline or a note offers to strip the query from each
   `http://` or `https://` address, including addresses in prose. The preview
   highlights the query in bold amber and leaves any visible fragment
@@ -861,13 +860,14 @@ is an ordinary note.
   A `?` inside a fragment, a file URL, or a local path is left alone.
   The last answer applies the paste. One undo takes it all back.
 - A URL longer than a line of a note, 248 characters, is pasted all the
-  same, where any other word that long is refused: it goes on lines of its
-  own, cut after each 248 characters. otled reads it as one again, because
-  a URL that fills its line to the last column goes on with the next line,
-  up to that line's first space. SKPlus shows the same lines and leaves them
-  as they are. A URL ending on a full line can run into the first word on
-  the next line. For both appending and inserting a link, otled leaves
-  a blank line when needed to separate it from the text that follows.
+  same, where any other word that long is refused: when it goes into a note
+  it goes on lines of its own, cut after each 248 characters. A URL or local
+  path that fits in a headline is stored inline there, uncut. otled reads a
+  cut URL as one again, because a URL that fills its line to the last column
+  goes on with the next line, up to that line's first space. SKPlus shows the
+  same lines and leaves them as they are. A URL ending on a full line can run
+  into the first word on the next line. When a link goes into a note, otled
+  leaves a blank line when needed to separate it from the text that follows.
   Address characters without an exact CP437 spelling are percent-encoded.
 
 ## Long lines in imported notes

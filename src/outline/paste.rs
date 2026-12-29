@@ -159,31 +159,6 @@ impl Editor {
         }
     }
 
-    /// Append a link-only paste to the note as one edit. Leave the headline
-    /// alone, even with a selection or an unexpanded date word at the cursor.
-    pub fn paste_url(&mut self, text: &str) -> Result<Pasted, NotPasted> {
-        if self.read_only {
-            return Err(NotPasted::ReadOnly);
-        }
-        if self.notice.is_some() || self.note.is_some() || self.lines.is_empty() {
-            return Ok(Pasted::Nothing);
-        }
-        let mut separate = false;
-        let mut lines = Vec::new();
-        for address in text.split_whitespace() {
-            separate = url::append_link(&mut lines, &line_bytes(address, 0)?, separate);
-        }
-        if lines.is_empty() {
-            return Ok(Pasted::Nothing);
-        }
-        self.prefix = None;
-        let result = self.one_step(|ed| ed.paste_into_note(&lines, None, false));
-        if matches!(result, Ok(Pasted::InNote { .. })) {
-            self.argument = None;
-        }
-        result
-    }
-
     /// The URLs in the open note, or else in the note of the cursor's headline.
     pub fn urls(&self) -> Vec<String> {
         let found = match (&self.note, self.lines.get(self.cur)) {
@@ -546,68 +521,88 @@ mod tests {
     #[test]
     fn pasted_links_stay_separate_after_a_full_url_line() {
         let mut ed = Editor::new();
+        keys(&mut ed, "text:head");
         let full = format!("https://{}", "x".repeat(MAX_LINE_CHARS - 8));
         let other = "https://other.example";
-        ed.paste_url(&full).unwrap();
-        ed.paste_url(&format!("{full} {other}")).unwrap();
+        let pasted = ed.paste(&format!("{full}\n{full} {other}")).unwrap();
+        assert!(matches!(
+            pasted,
+            Pasted::InNote {
+                headline: false,
+                too_long: false,
+                ..
+            }
+        ));
         assert_eq!(ed.urls(), [full.as_str(), full.as_str(), other]);
+        assert_eq!(ed.headlines()[0].text, b"head");
         keys(&mut ed, "a-bksp");
-        assert_eq!(ed.urls(), [full]);
+        assert!(ed.urls().is_empty());
+        assert_eq!(note_of(&ed), None);
     }
 
-    /// A URL sent to the note goes to its end on a line of its own; one longer
-    /// than a line is cut into lines, there and wherever else a paste takes it
-    /// to a note.
+    /// URLs and local paths paste like any other text: one line goes into the
+    /// headline at the cursor, several lines follow the multiline rules, and
+    /// a line the headline has no room for goes into its note.
     #[test]
-    fn a_pasted_url_goes_into_the_note() {
+    fn urls_and_paths_follow_normal_paste_routing() {
         let mut ed = Editor::new();
-        keys(&mut ed, "text:head");
-        let in_note = |lines| Pasted::InNote {
-            lines,
-            headline: false,
-            too_long: false,
-            beyond_skplus: false,
-        };
-        assert_eq!(ed.paste_url("https://a.example/x"), Ok(in_note(1)));
-        assert_eq!(note_of(&ed).unwrap(), "https://a.example/x");
-        assert_eq!(ed.paste_url("http://b.example"), Ok(in_note(1)));
+        keys(&mut ed, "text:tail home");
+        assert_eq!(ed.paste("https://a.example/x"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"https://a.example/xtail");
+        keys(&mut ed, "left");
         assert_eq!(
-            note_of(&ed).unwrap(),
-            "https://a.example/x\r\nhttp://b.example"
+            ed.url_at_cursor().as_deref(),
+            Some("https://a.example/xtail")
         );
-        assert_eq!(ed.headlines()[0].text, b"head");
+        keys(&mut ed, "end");
+        assert_eq!(ed.paste("~/file"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"https://a.example/xtail~/file");
+        assert_eq!(ed.urls(), Vec::<String>::new());
         assert!(ed.changed());
 
-        let long = format!("https://c.example/{}", "x".repeat(500));
-        assert_eq!(ed.paste_url(&long), Ok(in_note(3)));
-        assert_eq!(
-            ed.urls(),
-            ["https://a.example/x", "http://b.example", long.as_str()]
-        );
-        // The note's own undo takes it back, once its window is open.
-        keys(&mut ed, "f9 a-bksp esc");
-        assert_eq!(ed.urls().len(), 2);
+        // With text in the headline, several links go into its note.
+        let other = "http://b.example";
+        assert!(matches!(
+            ed.paste(&format!("https://one.example\n{other}")),
+            Ok(Pasted::InNote {
+                headline: false,
+                too_long: false,
+                ..
+            })
+        ));
+        assert_eq!(ed.urls(), ["https://one.example", other]);
 
-        // Pasted as any line, it is too long for the headline and goes to the
-        // note, cut the same way.
-        let too_long = Pasted::InNote {
-            lines: 3,
-            headline: false,
-            too_long: true,
-            beyond_skplus: false,
-        };
+        // On a blank headline, the first line becomes the headline if it fits
+        // and the rest goes into the note.
+        let mut ed = Editor::new();
+        assert_eq!(
+            ed.paste("https://a.example/x\nhttp://b.example"),
+            Ok(in_note(1, true, false))
+        );
+        assert_eq!(ed.headlines()[0].text, b"https://a.example/x");
+        assert_eq!(ed.urls(), ["http://b.example"]);
+
+        // A URL longer than the headline has room for goes into the note, cut
+        // into lines.
+        let mut ed = Editor::new();
         ed.lines[0].text = vec![b'x'; MAX_HEADLINE_CHARS - 2];
         keys(&mut ed, "end");
-        assert_eq!(ed.paste(&long), Ok(too_long));
-        assert_eq!(ed.urls().len(), 3);
-        // And in an open note it goes on lines of its own at the cursor.
+        let long = format!("https://c.example/{}", "x".repeat(500));
+        assert_eq!(ed.paste(&long), Ok(in_note(3, false, true)));
+        assert_eq!(ed.urls(), [long.as_str()]);
+        // And in an open note it goes at the cursor.
         keys(&mut ed, "f9 c-pgup");
         assert_eq!(ed.paste(&long), Ok(IN_TEXT));
-        assert_eq!(ed.urls().len(), 4);
-        assert_eq!(ed.urls()[0], long);
+        assert_eq!(ed.urls().len(), 2);
         // A word that long that is no URL is not pasted, as before.
         assert_eq!(ed.paste(&"w".repeat(250)), Err(NotPasted::LineFull));
-        // Not while a note's window is open: there a paste goes to the cursor.
-        assert_eq!(ed.paste_url("https://d.example"), Ok(Pasted::Nothing));
+
+        // Read-only and notice handling follow ordinary pastes for URLs too.
+        let mut ed = Editor::new();
+        ed.read_only = true;
+        assert_eq!(ed.paste("https://a.example/x"), Err(NotPasted::ReadOnly));
+        ed.read_only = false;
+        keys(&mut ed, "s-tab");
+        assert_eq!(ed.paste("https://a.example/x"), Ok(Pasted::Nothing));
     }
 }

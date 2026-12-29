@@ -557,7 +557,7 @@ impl Editor {
         }
         if self.text_clipboard.iter().any(|line| line.contains(&b'/')) {
             let text = Self::clipboard_text(&self.text_clipboard);
-            if url::only_urls(&text) || url::pasted_queries(&text).next().is_some() {
+            if url::pasted_queries(&text).next().is_some() {
                 return Outcome::ReviewPaste(text);
             }
         }

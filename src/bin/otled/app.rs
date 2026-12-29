@@ -1574,7 +1574,7 @@ impl App {
                     Base::Char('t' | 'T') => {
                         if let Some(Asking::Truncate { text, plain, .. }) = self.asking.take() {
                             let inserted = self.ed.paste_field(&text, true);
-                            self.say_pasted(inserted, None, plain);
+                            self.say_pasted(inserted, plain);
                         }
                     }
                     Base::Enter | Base::Esc => self.asking = None,
@@ -1657,7 +1657,7 @@ impl App {
                         if result == Ok(Pasted::Nothing) {
                             return self.refuse("No text to import");
                         }
-                        self.say_pasted(result, None, plain);
+                        self.say_pasted(result, plain);
                     }
                     Outcome::ClipText => {
                         let first = text.split(['\r', '\n']).next().unwrap_or_default();
@@ -1666,7 +1666,7 @@ impl App {
                             self.refuse("First clipboard line is empty");
                         } else {
                             let result = self.ed.clip_text(&line).map(|()| Pasted::Field);
-                            self.say_pasted(result, None, plain);
+                            self.say_pasted(result, plain);
                         }
                     }
                     _ => self.paste(&text),
@@ -2276,6 +2276,13 @@ mod tests {
         for name in keys.split_whitespace() {
             app.key(Key::parse(name).unwrap_or_else(|| panic!("{name}: not a key")));
         }
+    }
+
+    /// Put a URL in the current headline's note without disturbing the cursor.
+    pub(super) fn note_url(app: &mut App, url: &str) {
+        keys(app, "f9");
+        app.paste(url);
+        keys(app, "esc");
     }
 
     /// The screen as rows of text, the cursor's place, and the cells of the bar.
@@ -3971,9 +3978,10 @@ mod tests {
             "Not pasted: an .otl file cannot hold the character \u{20ac}"
         );
         assert!(app.refused && app.ed.headlines()[0] == before);
-        // Standalone addresses are encoded before being appended to the note.
+        // Standalone addresses are encoded before placement.
         app.paste("https://ex.org/\u{160}");
-        assert_eq!(app.ed.urls().last().unwrap(), "https://ex.org/%C5%A0");
+        let text = String::from_utf8_lossy(&app.ed.current().unwrap().text);
+        assert!(text.contains("https://ex.org/%C5%A0"), "{text:?}");
         assert!(app.asking.is_none());
     }
 
@@ -4443,7 +4451,7 @@ mod tests {
     fn f2_uses_the_note_for_prose_but_arg_f2_names_a_target() {
         let (mut app, _scratch) = app("open-prose");
         let opened = opened(&mut app);
-        app.ed.paste_url("https://example.org").unwrap();
+        note_url(&mut app, "https://example.org");
         keys(&mut app, "home f2");
         assert_eq!(*opened.borrow(), ["https://example.org"]);
         keys(&mut app, "f10 f2");
@@ -4467,7 +4475,7 @@ mod tests {
         keys(&mut app, "end space W i k i W o r d left f2");
         assert!(matches!(app.asking, Some(Asking::MakeHeadline(_))));
         keys(&mut app, "n");
-        app.ed.paste_url("https://note.example").unwrap();
+        note_url(&mut app, "https://note.example");
         keys(&mut app, "f2");
         assert!(app.asking.is_none());
         assert_eq!(*opened.borrow(), ["https://note.example"]);
@@ -4489,7 +4497,7 @@ mod tests {
         let file = scratch.dir.join("two words.txt");
         fs::write(&file, "content").unwrap();
         let link = "https://site.example/WikiWord";
-        app.ed.paste_url("https://other.example").unwrap();
+        note_url(&mut app, "https://other.example");
         keys(&mut app, "down home W i k i W o r d space up home");
         let text = format!("see \"{link}\", \"two words.txt\" ");
         for view in ["", "f9 enter up home"] {
@@ -4510,7 +4518,7 @@ mod tests {
     #[test]
     fn alt_u_is_unassigned_in_both_views_even_with_an_argument() {
         let (mut app, _scratch) = app("no-alt-u");
-        app.ed.paste_url("https://example.org").unwrap();
+        note_url(&mut app, "https://example.org");
         for view in ["", "f9"] {
             keys(&mut app, view);
             keys(&mut app, "a-t a-u");
@@ -5728,7 +5736,7 @@ mod tests {
 
         // It comes before a URL in the headline's note: the cursor goes to
         // the word's headline, and nothing is opened.
-        app.ed.paste_url("https://a.example/x").unwrap();
+        note_url(&mut app, "https://a.example/x");
         keys(&mut app, "f2");
         assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         assert!(opened.borrow().is_empty() && app.message.is_empty());
@@ -6463,7 +6471,7 @@ mod tests {
     fn arg_opens_explicit_urls_paths_and_wiki_words() {
         let (mut app, scratch) = app("arg-link");
         let opened = opened(&mut app);
-        app.ed.paste_url("https://note.example").unwrap();
+        note_url(&mut app, "https://note.example");
         keys(&mut app, "kp-center");
         app.paste("https://other.example/?x=1");
         keys(&mut app, "f2");
