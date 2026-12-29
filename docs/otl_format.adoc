@@ -19,22 +19,26 @@ In scope:
 - a distinct header with a version byte;
 - a varuint length prefix for headline (HL) and Note payloads;
 - removal of HL text packing and the HL terminator byte;
-- raw UTF-8 payloads;
+- raw payload bytes in the current text encoding (code page 437, with the
+  existing `--enc` override for reading);
 - an implementation-level field size limit, independent of the format;
 - a converter from the legacy `.OTL` format.
 
 Out of scope: display compression of references, lifting the editor's
-headline length and paste-routing rules, and changes to `open_word` or
-`delta`.
+headline length and paste-routing rules, changes to `open_word` or
+`delta`, and a UTF-8/Unicode editor text model. Switching the payload
+encoding to UTF-8 is deferred to a following effort; the version byte can
+select it then without changing the record layout.
 
 SideKick Plus compatibility is deliberately dropped. Files in the new
 format are not `.OTL` files and SKPlus cannot read them.
 
 == Conventions
 
-All multi-byte integers in the container are little-endian. All payload
-text is UTF-8. Lengths count serialized payload bytes, not characters,
-Unicode scalar values, or grapheme clusters.
+All multi-byte integers in the container are little-endian. Payload text
+keeps the existing encoding: code page 437, with `--enc` naming another
+decoding for reading, as with legacy files. Lengths count serialized
+payload bytes, not characters or screen columns.
 
 == Container
 
@@ -70,7 +74,7 @@ record = hl_length hl_payload attr open_word delta note?
 | Field | Bytes | Meaning |
 |-------|-------|---------|
 | `hl_length` | varuint | byte length of `hl_payload` |
-| `hl_payload` | `hl_length` | raw UTF-8 headline text |
+| `hl_payload` | `hl_length` | raw headline bytes (no packing) |
 | `attr` | 1 | attribute bits |
 | `open_word` | 2 | raw open word (FFFF open, FFFE closed) |
 | `delta` | 2 | signed level change from the previous record |
@@ -93,7 +97,7 @@ The attribute bits are unchanged from the legacy format:
 Bit 80h is derived from the presence of a note, including an empty one. An
 empty HL or Note has a length prefix of `00` and no payload bytes.
 
-Notes are stored as raw UTF-8 with lines ending in CR LF. `open_word` and
+Notes are stored as raw bytes with lines ending in CR LF. `open_word` and
 `delta` keep their legacy meaning: `delta` is a signed 16-bit climb from the
 level of the previous record, with a positive value one level deeper.
 
@@ -177,7 +181,7 @@ distinct errors.
   limit (131,071), the maximum `u64`, and with an invalid tenth byte.
 - Empty HL, empty Note, HL longer than 254 bytes, and Note longer than 127
   bytes, proving multi-byte prefixes.
-- UTF-8 payloads whose character count differs from their byte count.
+- Payload bytes, including code page 437 high bytes, preserved exactly.
 - Truncated prefix, unterminated ten-byte prefix, overlong encodings,
   truncated payload, declared length exceeding the remaining input, and
   declared length exceeding the field limit.
@@ -188,5 +192,6 @@ distinct errors.
 - Legacy `.OTL` files still read by the library and CLI, including the
   recorded cases and the byte-for-byte fixture, as read-only compatibility
   tests; new-format equivalents round-trip.
-- Converter output round-trips, preserves notes and attributes, and refuses
-  an existing target; `otled` refuses a legacy file and names the converter.
+- Converter output round-trips, preserves text bytes, notes and attributes,
+  and refuses an existing target; `otled` refuses a legacy file and names
+  the converter.
