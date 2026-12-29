@@ -31,9 +31,9 @@ impl Editor {
             Prompt::Options { .. } => return None,
         };
         if field.offered() {
-            return Some(0..MAX_TEXT_CHARS);
+            return Some(0..MAX_PROMPT_CHARS);
         }
-        let room = MAX_TEXT_CHARS.saturating_sub(field.text.len());
+        let room = MAX_PROMPT_CHARS.saturating_sub(field.text.len());
         Some(field.cursor..field.cursor + room)
     }
 
@@ -133,7 +133,7 @@ impl Editor {
             [line] => {
                 let (pos, len) = (self.pos(), self.text().len());
                 let pasted = line_bytes(line, pos)?;
-                if pos.max(len) + pasted.len() > MAX_TEXT_CHARS {
+                if pos.max(len) + pasted.len() > MAX_HEADLINE_CHARS {
                     return self.paste_into_note(&into_note(&lines)?, None, true);
                 }
                 self.change(|text| {
@@ -149,7 +149,7 @@ impl Editor {
             }
             [first, ref rest @ ..] if self.text().iter().all(|&b| b == b' ') => {
                 let headline = line_bytes(first.trim(), 0)?;
-                if headline.len() > MAX_TEXT_CHARS {
+                if headline.len() > MAX_HEADLINE_CHARS {
                     return self.paste_into_note(&into_note(&lines)?, None, true);
                 }
                 let before = rest.iter().take_while(|line| blank(line)).count();
@@ -388,28 +388,40 @@ mod tests {
         assert_eq!(ed.headlines()[1].text, b"second");
 
         // A line the headline has no room for goes into the note: a single one,
+        // when the headline is nearly full,
         let words = "word ".repeat(60);
         let mut ed = Editor::new();
-        keys(&mut ed, "text:title");
+        ed.lines[0].text = "x".repeat(MAX_HEADLINE_CHARS - 2).into_bytes();
+        keys(&mut ed, "end");
         assert_eq!(ed.paste(&words), Ok(in_note(5, false, true)));
-        assert_eq!(ed.headlines()[0].text, b"title");
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS - 2);
         let note = note_of(&ed).unwrap();
         let lines: Vec<&str> = note.split("\r\n").collect();
         assert_eq!(lines.len(), 5);
         assert!(lines[..4].iter().all(|line| line.len() == 64), "{lines:?}");
         assert_eq!(lines.join(" "), words.trim_end());
-        // or a first line, with the rest.
+        // or a first line, with the rest: above SKPlus's limit, still a headline.
         let mut ed = Editor::new();
         assert_eq!(
             ed.paste(&format!("{words}\nrest")),
-            Ok(in_note(6, false, true))
+            Ok(in_note(1, true, false))
+        );
+        assert_eq!(ed.headlines()[0].text, words.trim_end().as_bytes());
+        assert_eq!(note_of(&ed).unwrap(), "rest");
+        // A first line larger than a headline and without a break is refused
+        // rather than cut or made into a headline.
+        let mut ed = Editor::new();
+        assert_eq!(
+            ed.paste(&format!("{}\nrest", "w".repeat(MAX_HEADLINE_CHARS + 1))),
+            Err(NotPasted::NoteFull)
         );
         assert_eq!(ed.headlines()[0].text, b"");
-        assert!(note_of(&ed).unwrap().ends_with("word word\r\nrest"));
+        assert_eq!(note_of(&ed), None);
         // One line that fits what room there is goes into the text.
         let mut ed = Editor::new();
-        assert_eq!(ed.paste(&"x".repeat(254)), Ok(IN_TEXT));
-        assert_eq!(ed.headlines()[0].text.len(), 254);
+        let max = "x".repeat(MAX_HEADLINE_CHARS);
+        assert_eq!(ed.paste(&max), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
         assert_eq!(note_of(&ed), None);
     }
 
@@ -430,12 +442,12 @@ mod tests {
         );
         assert_eq!(ed.paste("a\u{1}b"), Err(NotPasted::NoSuchChar('\u{1}')));
         untouched(&ed);
-        // A word too long for a line of a note.
-        let word = "w".repeat(255);
-        assert_eq!(ed.paste(&word), Err(NotPasted::LineFull));
+        // A word too long for a headline and for a line of a note.
+        let word = "w".repeat(MAX_HEADLINE_CHARS + 1);
+        assert_eq!(ed.paste(&word), Err(NotPasted::NoteFull));
         assert_eq!(
             ed.paste(&format!("title\n{word}")),
-            Err(NotPasted::LineFull)
+            Err(NotPasted::NoteFull)
         );
         untouched(&ed);
         // More than a note holds: 1009 lines of 63 characters, after the first.
@@ -584,6 +596,8 @@ mod tests {
             too_long: true,
             beyond_skplus: false,
         };
+        ed.lines[0].text = vec![b'x'; MAX_HEADLINE_CHARS - 2];
+        keys(&mut ed, "end");
         assert_eq!(ed.paste(&long), Ok(too_long));
         assert_eq!(ed.urls().len(), 3);
         // And in an open note it goes on lines of its own at the cursor.

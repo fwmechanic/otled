@@ -216,6 +216,10 @@ fn both(old: &[Headline], new: &[Headline], o: usize, n: usize) -> Step {
     step(kind, Some(o), Some(n))
 }
 
+/// Above this many bytes, comparing two texts in order is costly enough to
+/// rule out pairs with too few common bytes first.
+const LONG_TEXT_HEURISTIC: usize = 254;
+
 /// Two texts are much alike: what they have in common, in order, is at least
 /// six tenths of the two together.
 fn alike(a: &[u8], b: &[u8]) -> bool {
@@ -232,7 +236,7 @@ fn alike(a: &[u8], b: &[u8]) -> bool {
     let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
     // Imported titles have no length cap. Before comparing a long pair
     // in order, rule out pairs without enough common bytes in any order.
-    if a.len().max(b.len()) > crate::format::MAX_TEXT_CHARS {
+    if a.len().max(b.len()) > LONG_TEXT_HEURISTIC {
         let mut counts = [0usize; 256];
         for &byte in a {
             counts[usize::from(byte)] += 1;

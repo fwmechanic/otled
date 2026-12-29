@@ -26,9 +26,9 @@ pub const SECTION_END: u8 = 0x1a;
 pub const TEXT_END: u8 = 0xff;
 /// In a headline's text: the next byte is a character as it stands.
 pub const TEXT_ESCAPE: u8 = 0x80;
-/// The editor's headline limit, independent of the file format. Legacy SKPlus
-/// drops what a headline has beyond this many characters.
-pub const MAX_TEXT_CHARS: usize = 254;
+/// The legacy SKPlus headline length warning threshold. SKPlus drops what a
+/// headline has beyond this many characters.
+pub const LEGACY_MAX_TEXT_CHARS: usize = 254;
 
 // Attribute bits
 pub const A_NOTE: u8 = 0x80; // a note follows the record (u16 length, then its bytes)

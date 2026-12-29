@@ -120,7 +120,7 @@ impl Editor {
             Err(NotPasted::NoSuchChar(c)) => return Outcome::NoSuchChar(c),
             Err(_) => return Outcome::Done,
         };
-        if text.len() > MAX_TEXT_CHARS {
+        if text.len() > MAX_HEADLINE_CHARS {
             return Outcome::Full;
         }
         let from = self.here();

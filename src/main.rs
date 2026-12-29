@@ -300,10 +300,10 @@ fn warnings(outline: &Outline) -> Vec<String> {
                 i, r.term, r.off_terminator
             ));
         }
-        if r.chars.len() > MAX_TEXT_CHARS {
+        if r.chars.len() > LEGACY_MAX_TEXT_CHARS {
             warnings.push(format!(
                 "rec #{:03} text has more than {} characters; SKPlus drops the rest",
-                i, MAX_TEXT_CHARS
+                i, LEGACY_MAX_TEXT_CHARS
             ));
         }
         if r.flags.cursor {

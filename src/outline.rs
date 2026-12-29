@@ -8,7 +8,8 @@
 
 use crate::command::{Command, DatePolicy, Form, Input, Keymap, View};
 use crate::format::{
-    depths, parse_otl, OtlWriter, Record, CP437_HIGH, MAX_TEXT_CHARS, OPEN_BIT, TEXT_END, WORD_OPEN,
+    depths, parse_otl, OtlWriter, Record, CP437_HIGH, MAX_FIELD_BYTES, OPEN_BIT, TEXT_END,
+    WORD_OPEN,
 };
 use crate::history::{Edit, History, Kept, Put};
 use crate::key::{Base, Key, KeyGroup};
@@ -160,7 +161,7 @@ impl Headline {
     /// An imported headline may already exceed the input limit. Keep
     /// its tail reachable without allowing the headline to grow.
     fn limit(&self) -> usize {
-        MAX_TEXT_CHARS.max(self.text.len())
+        MAX_HEADLINE_CHARS.max(self.text.len())
     }
 
     fn take_note(&mut self, rows: usize, cols: usize) -> Note {
@@ -1109,8 +1110,17 @@ const TEXT_COL: usize = 3;
 /// The distance between tab stops when pasting text.
 const TAB: usize = 8;
 
+/// The most characters a headline may grow to: the file format's field
+/// limit. An imported headline that is longer stays reachable and may shrink,
+/// but cannot grow.
+pub const MAX_HEADLINE_CHARS: usize = MAX_FIELD_BYTES;
+
+/// The most characters a prompt or box field may hold, as in SKPlus's own
+/// fields. Argument fields are not capped.
+const MAX_PROMPT_CHARS: usize = 254;
+
 /// The most characters two headlines may have together to be joined.
-const MAX_JOINED: usize = MAX_TEXT_CHARS - 1;
+const MAX_JOINED: usize = MAX_HEADLINE_CHARS;
 
 /// Load a snapshot for comparison without initializing an editor. Both the new
 /// `.otl` format and legacy SideKick Plus `.OTL` files are readable here.
@@ -1332,7 +1342,7 @@ impl Editor {
             return;
         }
         let mut text: Vec<u8> = name.chars().filter_map(cp437_byte).collect();
-        text.truncate(MAX_TEXT_CHARS);
+        text.truncate(MAX_PROMPT_CHARS);
         let (what, name) = (self.portion(), Field::with(text));
         self.prompt = Some(Prompt::Write { what, name });
     }
@@ -1583,7 +1593,7 @@ impl Editor {
             if self.lines.is_empty() {
                 return Outcome::Done;
             }
-            if self.pos().max(self.text().len()) + text.chars().count() > MAX_TEXT_CHARS {
+            if self.pos().max(self.text().len()) + text.chars().count() > MAX_HEADLINE_CHARS {
                 return Outcome::Full;
             }
         }
@@ -2261,7 +2271,7 @@ impl Editor {
             if !text.is_empty() {
                 add.insert(0, b' ');
             }
-            if text.len() + add.len() > MAX_TEXT_CHARS {
+            if text.len() + add.len() > MAX_HEADLINE_CHARS {
                 return Outcome::Full;
             }
             self.change(|text| text.extend(add));
@@ -3340,10 +3350,10 @@ impl Editor {
                 text: field,
                 with: None,
             }
-            | Prompt::Write { name: field, .. } => field.key(key, MAX_TEXT_CHARS),
+            | Prompt::Write { name: field, .. } => field.key(key, MAX_PROMPT_CHARS),
             Prompt::Replace {
                 with: Some(field), ..
-            } => field.key(key, MAX_TEXT_CHARS),
+            } => field.key(key, MAX_PROMPT_CHARS),
             Prompt::Options { row } => {
                 let rows = search::ROWS.len();
                 match key.base {
@@ -4083,7 +4093,7 @@ impl Editor {
 
     /// The cursor's column on headline `i`, kept where it is on the screen as
     /// far as that headline lets it: not left of the start of its text, and
-    /// not right of its farthest place (normally after the 254th character). So
+    /// not right of its farthest place (normally after the file field's limit). So
     /// from the farthest place of a deeper headline the cursor comes two
     /// columns left for each level it goes up (`col-farthest-up`,
     /// `col-farthest-up-type`, `col-farthest-up-left`,
@@ -4355,7 +4365,7 @@ impl Editor {
         let (pos, len) = (self.pos(), self.text().len());
         // The cursor cannot go beyond the place after the last character a headline
         // can hold, so nothing can be typed there.
-        if pos >= MAX_TEXT_CHARS || len >= MAX_TEXT_CHARS {
+        if pos >= MAX_HEADLINE_CHARS || len >= MAX_HEADLINE_CHARS {
             return Outcome::Full;
         }
         self.change(|text| {
@@ -4409,8 +4419,7 @@ impl Editor {
         if pos >= text.len() {
             // As with `bksp` at the start: the previous position, joined or not.
             self.previous = Some(self.cur);
-            if self.joins_next(self.cur) && pos + self.lines[self.cur + 1].text.len() <= MAX_JOINED
-            {
+            if self.can_join_next(self.cur, pos) {
                 self.join_next(pos);
             }
             return;
@@ -4443,6 +4452,25 @@ impl Editor {
             _ => return false,
         };
         a.level == b.level && !(a.note.is_some() && b.note.is_some())
+    }
+
+    /// The length `join_next` would leave, after resizing the first headline
+    /// to `at` and dropping trailing spaces.
+    fn joined_len(first: &[u8], second: &[u8], at: usize) -> usize {
+        match second.iter().rposition(|&b| b != b' ') {
+            Some(last) => at + last + 1,
+            None => first
+                .iter()
+                .take(at)
+                .rposition(|&b| b != b' ')
+                .map_or(0, |last| last + 1),
+        }
+    }
+
+    fn can_join_next(&self, first: usize, at: usize) -> bool {
+        self.joins_next(first)
+            && Self::joined_len(&self.lines[first].text, &self.lines[first + 1].text, at)
+                <= MAX_JOINED
     }
 
     /// Join the next headline to the cursor's, its text starting at `at` (the
@@ -4482,10 +4510,7 @@ impl Editor {
         self.cur = before;
         self.top = self.top.min(before);
         self.set_pos(at);
-        if !self.joins_next(before) {
-            return;
-        }
-        if at + self.lines[cur].text.len() <= MAX_JOINED {
+        if self.can_join_next(before, at) {
             self.join_next(at);
         }
     }
@@ -5922,19 +5947,17 @@ mod tests {
         assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
         assert_eq!(ed.cursor_col(), 3 + 1 + date.len());
         // A headline without room for all of it gets none of it.
-        keys(&mut ed, "ins down end");
-        keys(
-            &mut ed,
-            &format!("text:{}", "x".repeat(MAX_TEXT_CHARS - 3 - date.len() + 1)),
-        );
+        keys(&mut ed, "ins down");
+        ed.lines[1].text = vec![b'x'; MAX_HEADLINE_CHARS - date.len() + 1];
+        keys(&mut ed, "end");
         ed.set_changed(false);
         assert_eq!(ed.date(date), Outcome::Full);
         assert!(!ed.changed());
         // At a headline's end the text keeps no space, and the cursor is behind it.
         keys(&mut ed, "bksp");
         assert_eq!(ed.date(date), Outcome::Done);
-        assert_eq!(ed.headlines()[1].text.len(), MAX_TEXT_CHARS - 1);
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.headlines()[1].text.len(), MAX_HEADLINE_CHARS - 1);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS);
         // In a note, at the cursor.
         keys(&mut ed, "c-pgup f9 text:on space");
         assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
@@ -6349,13 +6372,15 @@ mod tests {
         // before it left so.
         let mut ed = Editor::new();
         keys(&mut ed, "text:ab enter");
-        for c in "ab ".repeat(84).trim_end().chars() {
-            ed.key(Key::new(Base::Char(c), false, false, false));
-        }
+        ed.lines[1].text = "ab "
+            .repeat((MAX_HEADLINE_CHARS - 1) / 3)
+            .trim_end()
+            .as_bytes()
+            .to_vec();
         keys(&mut ed, "c-pgup c-q a text:b enter text:xyz enter");
         assert_eq!(keys(&mut ed, "a"), [Outcome::ReplaceFull]);
         assert_eq!(texts(&ed)[0], "axyz");
-        assert_eq!(ed.headlines()[1].text.len(), 253);
+        assert_eq!(ed.headlines()[1].text.len(), MAX_HEADLINE_CHARS);
         assert_eq!((ed.cur, ed.pos()), (1, 6));
         assert!(ed.notice().is_none());
     }
@@ -6365,22 +6390,24 @@ mod tests {
     #[test]
     fn a_replacement_must_fit() {
         let mut ed = Editor::new();
-        for c in "ab ".repeat(84).trim_end().chars() {
-            ed.key(Key::new(Base::Char(c), false, false, false));
-        }
-        assert_eq!(ed.headlines()[0].text.len(), 251);
+        ed.lines[0].text = "ab "
+            .repeat((MAX_HEADLINE_CHARS - 1) / 3)
+            .trim_end()
+            .as_bytes()
+            .to_vec();
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS - 2);
         keys(&mut ed, "c-q a text:a enter text:xyz enter");
         assert_eq!(keys(&mut ed, "a"), [Outcome::ReplaceFull]);
         // One fit, the second did not: the cursor is on it.
         let text = &ed.headlines()[0].text;
-        assert!(text.starts_with(b"xyzb ab ab") && text.len() == 253);
+        assert!(text.starts_with(b"xyzb ab ab") && text.len() == MAX_HEADLINE_CHARS);
         assert_eq!(ed.pos(), 5);
         assert!(ed.notice().is_none());
         // Asked, the same.
         keys(&mut ed, "c-q a enter enter");
         assert_eq!(ed.notice(), Some(Notice::Replace));
         assert_eq!(keys(&mut ed, "y"), [Outcome::ReplaceFull]);
-        assert_eq!(ed.headlines()[0].text.len(), 253);
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
         assert!(ed.notice().is_none());
         // A letter with `ctrl` is no answer; `c-u` ends the command, and
         // the next key only takes away what SKPlus says to that.
@@ -6390,7 +6417,7 @@ mod tests {
         assert_eq!(ed.notice().map(Notice::text), Some("*** INTERRUPTED"));
         keys(&mut ed, "y");
         assert!(ed.notice().is_none());
-        assert_eq!(ed.headlines()[0].text.len(), 253);
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
         // What fits goes on.
         let outcomes = keys(&mut ed, "c-q a enter text:c enter y");
         assert_eq!(outcomes.last(), Some(&Outcome::Done));
@@ -6826,7 +6853,7 @@ mod tests {
             let steps = lines.windows(2).all(|w| w[1].level <= w[0].level + 1);
             check(steps, "a headline two levels below the one before it")?;
             check(
-                lines.iter().all(|h| h.text.len() <= MAX_TEXT_CHARS),
+                lines.iter().all(|h| h.text.len() <= MAX_HEADLINE_CHARS),
                 "a text too long",
             )?;
         }
@@ -7458,15 +7485,20 @@ mod tests {
     /// A headline without room for the date keeps the word, and says so once.
     #[test]
     fn a_date_that_does_not_fit() {
-        let mut ed = typed_on_monday(&format!("{} @wed", "x".repeat(247)));
-        assert_eq!(ed.lines[0].text.len(), 252);
+        let mut ed = dotted(&[&format!("{} @wed", "x".repeat(MAX_HEADLINE_CHARS - 7))]);
+        keys(&mut ed, "end");
+        assert_eq!(ed.lines[0].text.len(), MAX_HEADLINE_CHARS - 2);
         type_text(&mut ed, " ");
-        assert_eq!(ed.lines[0].text.len(), 252);
+        assert_eq!(ed.lines[0].text.len(), MAX_HEADLINE_CHARS - 2);
         assert!(text_of(&ed, 0).ends_with(" @wed"));
         assert!(ed.date_unfit() && !ed.date_unfit());
         // A date that is shorter than its word fits a full headline.
-        let mut ed = typed_on_monday(&format!("{} @12/09/2026", "x".repeat(242)));
-        assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
+        let mut ed = dotted(&[&format!(
+            "{} @12/09/2026",
+            "x".repeat(MAX_HEADLINE_CHARS - 12)
+        )]);
+        keys(&mut ed, "end");
+        assert_eq!(ed.lines[0].text.len(), MAX_HEADLINE_CHARS);
         keys(&mut ed, "home");
         assert!(text_of(&ed, 0).ends_with(" @261209") && !ed.date_unfit());
     }
@@ -7493,12 +7525,13 @@ mod tests {
         let mut ed = typed_on_monday("");
         keys(&mut ed, "a-x");
         assert_eq!(text_of(&ed, 0), "@!261207");
-        let mut ed = typed_on_monday(&"x".repeat(246));
+        let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 8)]);
+        keys(&mut ed, "end");
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Full]);
-        assert_eq!(ed.lines[0].text.len(), 246);
+        assert_eq!(ed.lines[0].text.len(), MAX_HEADLINE_CHARS - 8);
         keys(&mut ed, "bksp");
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
-        assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
+        assert_eq!(ed.lines[0].text.len(), MAX_HEADLINE_CHARS);
         // A mark typed by hand counts, wherever it is, with a date or
         // without. The cursor stays on its character.
         let mut ed = typed_on_monday("pay @!261201 the rent");
@@ -7779,49 +7812,49 @@ mod tests {
 
     #[test]
     fn hoisting_away_from_an_imported_long_headline_limits_the_new_column() {
-        let mut ed = dotted(&["short", &"x".repeat(MAX_TEXT_CHARS + 1)]);
+        let mut ed = dotted(&["short", &"x".repeat(MAX_HEADLINE_CHARS + 1)]);
         keys(&mut ed, "c-k l down end");
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS + 1);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS + 1);
         keys(&mut ed, "c-k [");
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS);
         assert_eq!(ed.text(), b"short");
         assert!(ed.cursor_col() < ed.cols);
     }
 
     #[test]
     fn imported_headlines_allow_dates_without_growth_and_clamp_after_shrinking() {
-        let mut ed = dotted(&[&format!("{} @sunday", "x".repeat(MAX_TEXT_CHARS - 7))]);
-        assert_eq!(ed.text().len(), MAX_TEXT_CHARS + 1);
+        let mut ed = dotted(&[&format!("{} @sunday", "x".repeat(MAX_HEADLINE_CHARS - 7))]);
+        assert_eq!(ed.text().len(), MAX_HEADLINE_CHARS + 1);
         keys(&mut ed, "end c-4");
         assert!(!ed.date_unfit());
         assert!(ed.text().ends_with(b" @261213"));
 
-        let mut ed = dotted(&[&format!("{} y", "x".repeat(MAX_TEXT_CHARS))]);
+        let mut ed = dotted(&[&format!("{} y", "x".repeat(MAX_HEADLINE_CHARS))]);
         keys(&mut ed, "end bksp");
-        assert_eq!(ed.text().len(), MAX_TEXT_CHARS);
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.text().len(), MAX_HEADLINE_CHARS);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS);
         sound(&ed).unwrap();
     }
 
     #[test]
     fn moving_to_another_note_clamps_the_headline_window_before_drawing() {
-        let mut heads = dotted(&[&"x".repeat(400), "next"]).lines;
+        let mut heads = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS + 100), "next"]).lines;
         for head in &mut heads {
             head.note = Some(b"content".to_vec());
         }
         let mut ed = Editor::with(heads);
         keys(&mut ed, "end f9 c-q z esc");
         assert_eq!(ed.text(), b"next");
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS);
         assert!(ed.cursor_col() < ed.cols);
     }
 
     #[test]
     fn reversing_a_selection_can_trim_an_imported_long_headline() {
-        let mut ed = dotted(&[&format!(" {}", "x".repeat(MAX_TEXT_CHARS))]);
+        let mut ed = dotted(&[&format!(" {}", "x".repeat(MAX_HEADLINE_CHARS))]);
         keys(&mut ed, "f10 end c-s");
-        assert_eq!(ed.text(), &[b'x'; MAX_TEXT_CHARS]);
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        assert_eq!(ed.text(), &[b'x'; MAX_HEADLINE_CHARS]);
+        assert_eq!(ed.pos(), MAX_HEADLINE_CHARS);
         sound(&ed).unwrap();
     }
 
@@ -8326,7 +8359,7 @@ mod tests {
 
     #[test]
     fn replace_all_keeps_completed_changes_as_one_step_when_a_later_part_is_full() {
-        let full = "x".repeat(MAX_TEXT_CHARS);
+        let full = "x".repeat(MAX_HEADLINE_CHARS);
         let mut ed = dotted(&["x", "gap x", "x", &full, "x"]);
         keys(&mut ed, "c-k l down down c-k l down c-k l c-k [");
         keys(&mut ed, "c-q a x enter y y enter");
@@ -8808,40 +8841,259 @@ mod tests {
     /// (about_skplus/otled_differences.md); the cases are in DIFFERENT_ON_PURPOSE.
     #[test]
     fn at_the_limit() {
-        // A headline of 252 characters takes two more, at its start as at its end.
-        // SKPlus takes a third at the start, and drops the last x at its next load.
-        let mut ed = editor("type-limit-insert");
-        assert_eq!(
-            keys(&mut ed, "text:abc"),
-            [Outcome::Done, Outcome::Done, Outcome::Full]
-        );
-        assert_eq!(ed.headlines()[0].text.len(), MAX_TEXT_CHARS);
-        assert!(ed.headlines()[0].text.starts_with(b"abxxx"));
-        assert_eq!(ed.cursor_col(), TEXT_COL + 2);
+        // A full headline takes none, at its start as at its end.
+        for at in ["home", "end"] {
+            let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS)]);
+            keys(&mut ed, at);
+            assert_eq!(keys(&mut ed, "text:a"), [Outcome::Full], "{at}");
+            assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+        }
 
-        // A full headline takes none.
-        let mut ed = editor("type-limit-full-insert");
-        assert_eq!(keys(&mut ed, "down text:a"), [Outcome::Done, Outcome::Full]);
-        assert_eq!(ed.headlines()[1].text, [b'y'; MAX_TEXT_CHARS]);
+        // A headline with one place free takes one more at its start or its end.
+        for (at, starts, ends) in [
+            ("home", b"ax".as_slice(), b"xx".as_slice()),
+            ("end", b"xx".as_slice(), b"xa".as_slice()),
+        ] {
+            let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 1)]);
+            keys(&mut ed, at);
+            assert_eq!(
+                keys(&mut ed, "text:ab"),
+                [Outcome::Done, Outcome::Full],
+                "{at}"
+            );
+            assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+            assert!(ed.headlines()[0].text.starts_with(starts), "{at}");
+            assert!(ed.headlines()[0].text.ends_with(ends), "{at}");
+        }
 
         // At the end of a full headline nothing more is shown, where SKPlus shows
         // the last character it refused.
-        let mut ed = editor("type-limit-append");
+        let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS)]);
         let outcomes = keys(&mut ed, "end text:abcdef");
-        assert!(outcomes[3..].iter().all(|o| *o == Outcome::Full));
+        assert_eq!(outcomes[0], Outcome::Done);
+        assert!(outcomes[1..].iter().all(|o| *o == Outcome::Full));
         assert_eq!(outcomes.len(), 7);
-        assert!(ed.window()[0].text.ends_with("xxab"));
+        assert!(ed.window()[0].text.ends_with("xx"));
 
         // The same at the farthest place the cursor goes in a short headline.
-        let mut ed = editor("char-right-260-type");
-        keys(&mut ed, "down");
-        for _ in 0..260 {
-            keys(&mut ed, "right");
-        }
+        let mut ed = dotted(&["short"]);
+        ed.set_pos(MAX_HEADLINE_CHARS);
+        ed.set_changed(false);
         assert_eq!(keys(&mut ed, "text:Z"), [Outcome::Full]);
-        assert_eq!(ed.headlines()[1].text, b"short");
-        assert_eq!(ed.window()[1].text, "");
+        assert_eq!(ed.headlines()[0].text, b"short");
         assert!(!ed.changed());
+    }
+
+    /// Headlines above SKPlus's 254 characters work like any other, up to the
+    /// file format's field limit.
+    #[test]
+    fn headlines_grow_to_the_format_limit() {
+        // Typing and pasting above 254, and the exact limit round-trips.
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abc");
+        assert_eq!(ed.paste(&"x".repeat(300)), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text.len(), 303);
+        keys(&mut ed, "text:z");
+        assert_eq!(ed.headlines()[0].text.len(), 304);
+
+        let max = "x".repeat(MAX_HEADLINE_CHARS);
+        let mut ed = Editor::new();
+        assert_eq!(ed.paste(&max), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+        assert_eq!(keys(&mut ed, "text:a"), [Outcome::Full]);
+        let data = ed.to_otl().unwrap();
+        let back = Editor::from_otl(&data).unwrap();
+        assert_eq!(back.headlines()[0].text, max.as_bytes());
+
+        // A replacement, a date and a done mark may not grow past the limit.
+        let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS)]);
+        keys(&mut ed, "c-q a text:xx enter text:yyy enter");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::ReplaceFull]);
+        keys(&mut ed, "esc");
+        ed.set_clock(monday_noon());
+        keys(&mut ed, "end");
+        assert_eq!(ed.date("20261205_1146 Sat "), Outcome::Full);
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Full]);
+
+        // A done mark still fits up to the limit.
+        let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 9)]);
+        keys(&mut ed, "end");
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+
+        // Joins above SKPlus's limit succeed, up to the limit, whether the
+        // second headline has hidden children or not.
+        let half = MAX_HEADLINE_CHARS / 2;
+        let mut ed = dotted(&[&"x".repeat(half), &"y".repeat(300)]);
+        keys(&mut ed, "end c-del");
+        assert_eq!(ed.headlines().len(), 1);
+        assert_eq!(ed.headlines()[0].text.len(), half + 300);
+        let mut ed = dotted(&[&"x".repeat(half), &"y".repeat(300), ".child"]);
+        keys(&mut ed, "end c-del");
+        assert_eq!(shape(&ed).len(), 2);
+        assert_eq!(shape(&ed)[0].len(), half + 300);
+        assert_eq!(shape(&ed)[1], ".child");
+
+        // The same when the second headline joins the one above.
+        let mut ed = dotted(&[&"x".repeat(300), &"y".repeat(300)]);
+        keys(&mut ed, "down home bksp");
+        assert_eq!(ed.headlines().len(), 1);
+        assert_eq!(ed.headlines()[0].text.len(), 600);
+
+        // A join whose combined text exceeds the limit is refused.
+        let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 2), "yyy"]);
+        keys(&mut ed, "end c-del");
+        assert_eq!(ed.headlines().len(), 2);
+        let mut ed = dotted(&["a", &"y".repeat(MAX_HEADLINE_CHARS)]);
+        ed.lines[0].text = b"xx".to_vec();
+        keys(&mut ed, "down home bksp");
+        assert_eq!(ed.headlines().len(), 2);
+
+        // Both-noted headlines still do not join.
+        let mut ed = dotted(&["a", "b"]);
+        ed.lines[0].note = Some(b"one".to_vec());
+        ed.lines[1].note = Some(b"two".to_vec());
+        keys(&mut ed, "end c-del");
+        assert_eq!(ed.headlines().len(), 2);
+
+        // A WikiWord headline may be made up to the limit, no more.
+        let mut ed = Editor::new();
+        assert_eq!(
+            ed.make_headline(&"x".repeat(MAX_HEADLINE_CHARS)),
+            Outcome::Done
+        );
+        assert_eq!(
+            ed.headlines().last().unwrap().text.len(),
+            MAX_HEADLINE_CHARS
+        );
+        assert_eq!(
+            ed.make_headline(&"x".repeat(MAX_HEADLINE_CHARS + 1)),
+            Outcome::Full
+        );
+    }
+
+    #[test]
+    fn joins_check_the_post_trim_length_at_the_limit() {
+        for backward in [false, true] {
+            let join = |ed: &mut Editor| {
+                if backward {
+                    keys(ed, "down home bksp");
+                } else {
+                    keys(ed, "end c-del");
+                }
+            };
+
+            // Exactly at the limit succeeds; one more refuses.
+            let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 1), "y"]);
+            join(&mut ed);
+            assert_eq!(ed.headlines().len(), 1, "{backward}");
+            assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+
+            let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 1), "yy"]);
+            join(&mut ed);
+            assert_eq!(ed.headlines().len(), 2, "{backward}");
+            assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS - 1);
+
+            // Trailing spaces are trimmed before the limit is checked.
+            let mut ed = dotted(&[&"x".repeat(MAX_HEADLINE_CHARS - 1), "y "]);
+            join(&mut ed);
+            assert_eq!(ed.headlines().len(), 1, "{backward}");
+            assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+
+            // The same when the second headline is all spaces.
+            let full = "x".repeat(MAX_HEADLINE_CHARS);
+            let mut ed = dotted(&[&full, "   "]);
+            join(&mut ed);
+            assert_eq!(ed.headlines().len(), 1, "{backward}");
+            assert_eq!(ed.headlines()[0].text, full.as_bytes());
+
+            // Trimming still leaves one character too many: refused.
+            let mut ed = dotted(&[&full, "y "]);
+            join(&mut ed);
+            assert_eq!(ed.headlines().len(), 2, "{backward}");
+        }
+
+        // A cursor beyond a short headline's end fills the gap before the
+        // second headline, and trailing spaces in that one still trim.
+        let mut ed = dotted(&["x", "y "]);
+        ed.set_pos(MAX_HEADLINE_CHARS - 1);
+        keys(&mut ed, "c-del");
+        assert_eq!(ed.headlines().len(), 1);
+        assert_eq!(ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
+        assert!(ed.headlines()[0].text.ends_with(b"y"));
+
+        let mut ed = dotted(&["x", "y"]);
+        ed.set_pos(MAX_HEADLINE_CHARS);
+        keys(&mut ed, "c-del");
+        assert_eq!(ed.headlines().len(), 2);
+    }
+
+    #[test]
+    fn argument_replacement_stops_at_the_headline_limit() {
+        let head = format!("{}abcde", "x".repeat(MAX_HEADLINE_CHARS - 5));
+        let select_bcd = |ed: &mut Editor| {
+            ed.set_pos(MAX_HEADLINE_CHARS - 4);
+            keys(ed, "f10 right right right");
+        };
+
+        // Insert replaces the selection at the limit and keeps the tail.
+        let mut ed = dotted(&[&head]);
+        ed.import_clipboard("XYZ").unwrap();
+        select_bcd(&mut ed);
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::PastedText]);
+        assert_eq!(ed.text().len(), MAX_HEADLINE_CHARS);
+        assert!(ed.text().ends_with(b"aXYZe"));
+        assert_eq!(ed.argument_form(), Form::NoArg);
+
+        // One character more is refused, leaving the headline and selection.
+        let mut ed = dotted(&[&head]);
+        ed.import_clipboard("WXYZ").unwrap();
+        select_bcd(&mut ed);
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::Full]);
+        assert_eq!(ed.text(), head.as_bytes());
+        assert_eq!(ed.argument_form(), Form::BoxArg);
+        assert_eq!(ed.text_clipboard, [b"WXYZ".to_vec()]);
+
+        // Reviewed insertion takes the same boundary.
+        let mut ed = dotted(&[&head]);
+        ed.import_clipboard("abc?q=1").unwrap();
+        select_bcd(&mut ed);
+        assert_eq!(ed.insert_reviewed(&[3..7]), Outcome::PastedText);
+        assert_eq!(ed.text().len(), MAX_HEADLINE_CHARS);
+        assert!(ed.text().ends_with(b"aabce"));
+
+        let mut ed = dotted(&[&head]);
+        ed.import_clipboard("abcd?q=1").unwrap();
+        select_bcd(&mut ed);
+        assert_eq!(ed.insert_reviewed(&[4..8]), Outcome::Full);
+        assert_eq!(ed.text(), head.as_bytes());
+
+        // Cut deletes a selection at the limit, copies only the selection,
+        // and keeps the tail.
+        let mut ed = dotted(&[&head]);
+        select_bcd(&mut ed);
+        assert_eq!(keys(&mut ed, "kp-").last(), Some(&Outcome::CutText));
+        assert_eq!(ed.text().len(), MAX_HEADLINE_CHARS - 3);
+        assert_eq!(
+            ed.text(),
+            format!("{}ae", "x".repeat(MAX_HEADLINE_CHARS - 5)).as_bytes()
+        );
+        assert_eq!(ed.text_clipboard, [b"bcd".to_vec()]);
+    }
+
+    #[test]
+    fn prompt_fields_keep_the_skplus_limit() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:a c-q a");
+        keys(&mut ed, &format!("text:{}", "q".repeat(300)));
+        assert!(
+            matches!(ed.prompt(), Some(Prompt::Replace { text, with: None }) if text.text.len() == 254)
+        );
+        keys(&mut ed, "esc c-k w");
+        assert_eq!(ed.paste_columns(), Some(0..254));
+        assert_eq!(ed.paste(&"b".repeat(300)), Err(NotPasted::FieldFull(254)));
+        keys(&mut ed, &format!("text:{}", "b".repeat(300)));
+        assert!(matches!(ed.prompt(), Some(Prompt::Write { name, .. }) if name.text.len() == 254));
     }
 
     /// Sideways the window is back at the outline's left edge as soon as the
@@ -9113,14 +9365,18 @@ mod tests {
         .unwrap();
         let mut ed = Editor::from_otl(&data).unwrap();
         let len = ed.text().len();
-        assert_eq!(len, MAX_TEXT_CHARS + 1);
+        assert_eq!(len, 255);
         keys(&mut ed, "end left right");
         assert_eq!(ed.pos(), len);
         keys(&mut ed, "bksp a-bksp");
         assert_eq!((ed.text().len(), ed.pos()), (len, len));
-        assert_eq!(keys(&mut ed, "text:x"), [Outcome::Full]);
+        // This headline is now within the new limit and can still grow.
+        assert_eq!(keys(&mut ed, "text:x"), [Outcome::Done]);
+        assert_eq!((ed.text().len(), ed.pos()), (len + 1, len + 1));
+        keys(&mut ed, "bksp");
+        assert_eq!(ed.text().len(), len);
         keys(&mut ed, "f10 left del");
-        assert_eq!(ed.text().len(), MAX_TEXT_CHARS);
+        assert_eq!(ed.text().len(), len - 1);
     }
 
     #[test]
@@ -9493,10 +9749,11 @@ mod tests {
         ed.paste("Z abc").unwrap();
         keys(&mut ed, "f9 x esc home f10 x f3 esc");
         assert!(ed.search.resume.is_some());
-        ed.import_clipboard(&"z".repeat(255)).unwrap();
+        ed.import_clipboard(&"z".repeat(MAX_HEADLINE_CHARS + 1))
+            .unwrap();
         keys(&mut ed, "ins");
         assert!(ed.search.resume.is_some());
-        assert!(ed.paste(&"Q".repeat(500)).is_err());
+        assert!(ed.paste(&"Q".repeat(MAX_HEADLINE_CHARS + 1)).is_err());
         assert!(ed.search.resume.is_some());
         ed.paste("Q").unwrap();
         keys(&mut ed, "f10 text:abc f3");
@@ -10046,16 +10303,23 @@ mod tests {
             "enter-keypad-alt",
             &["file", "line and level", "rows", "bar", "cursor"],
         ),
-        // SKPlus takes a 255th character, which its own loader then drops.
+        // SKPlus caps headlines at 254 characters and takes a 255th whose
+        // loader then drops; otled grows them to the file field's limit.
         ("type-limit-insert", &["file", "rows", "cursor"]),
+        ("type-limit-full-insert", &["file", "rows", "cursor"]),
+        ("type-limit-append", &["file", "rows"]),
+        ("char-right-260-type", &["file", "rows", "changed"]),
+        ("char-right-300-left-type", &["file"]),
+        ("col-farthest-up", &["cursor"]),
+        ("col-farthest-up-left", &["cursor"]),
+        ("col-farthest-up-left-type", &["file", "rows", "cursor"]),
         (
-            "type-limit-full-insert",
+            "col-farthest-up-type",
             &["file", "rows", "changed", "cursor"],
         ),
-        // So does its Search Replace, and cuts off what is beyond it; here a
-        // replacement that the headline has no room for is not made.
-        ("replace-too-long", &["file", "cursor"]),
-        ("replace-too-long-full", &["file", "changed", "cursor"]),
+        // SKPlus caps its Search Replace at 255 characters and cuts off what
+        // is beyond it; otled refuses growth past the file field's limit.
+        ("replace-too-long", &["file"]),
         // SKPlus uses ? as a wildcard. Search Replace here takes it literally.
         (
             "replace-wildcard",
@@ -10070,9 +10334,9 @@ mod tests {
         ),
         ("replace-ask-q", &["box", "file"]),
         // SKPlus puts its time and date into a headline that has no room for
-        // them, and cuts the headline off behind its 255th character, one more
-        // than a headline holds. Here none of it goes in.
-        ("date-no-room", &["file", "rows", "changed", "cursor"]),
+        // them, and cuts the headline off behind its 255th character. Here the
+        // headline is within the new limit and the date goes in.
+        ("date-no-room", &["file"]),
         // SKPlus's Search Replace starts at once on `enter` in its first field
         // when it has a replacement from last time; here it asks for both.
         ("replace-remembered", &["file", "rows", "cursor"]),
@@ -10103,10 +10367,6 @@ mod tests {
         ("replace-whole", &["file"]),
         // Marking alone no longer restricts a search.
         ("replace-marked", &["file", "rows"]),
-        // SKPlus shows a character it has refused, where the cursor can go no further.
-        ("type-limit-append", &["rows"]),
-        ("char-right-260-type", &["rows"]),
-        ("col-farthest-up-type", &["rows"]),
         // SKPlus's question takes only Y or N; here esc is a No, as at otled's own.
         (
             "delete-headline-closed-other-key",
@@ -10130,11 +10390,16 @@ mod tests {
         ("block-start-after-save", &["changed"]),
         ("block-transfer-after-save", &["changed"]),
         ("block-copy-hidden-mark", &["changed"]),
-        // bksp between two headlines that are too long to join:
-        ("join-before-254", &["changed"]),
-        ("join-before-255", &["changed"]),
-        ("join-before-256", &["changed"]),
-        ("join-before-too-long", &["changed"]),
+        // SKPlus refuses joins over 253 characters; otled joins up to the
+        // file field's limit.
+        ("join-before-254", &["file", "rows"]),
+        ("join-before-255", &["file", "rows"]),
+        ("join-before-256", &["file", "rows"]),
+        ("join-before-too-long", &["file", "rows"]),
+        ("join-next-254", &["file", "rows", "changed"]),
+        ("join-next-255", &["file", "rows", "changed"]),
+        ("join-next-256", &["file", "rows", "changed"]),
+        ("join-next-too-long", &["file", "rows", "changed"]),
         // and a No at "Delete hidden headlines (Y/N)?".
         ("delete-headline-closed-no", &["changed"]),
         // and a text that Search Replace puts in the place of the same text.
@@ -10478,13 +10743,12 @@ mod tests {
         for (up, to) in [("up", 1), ("pgup", 0)] {
             let mut ed = Editor::new();
             keys(&mut ed, "text:A a-enter text:b a-enter text:c");
-            for _ in 0..300 {
-                keys(&mut ed, "right");
-            }
-            assert_eq!((ed.cur, ed.pos()), (2, MAX_TEXT_CHARS));
+            ed.lines[2].text = vec![b'c'; MAX_HEADLINE_CHARS];
+            keys(&mut ed, "end");
+            assert_eq!((ed.cur, ed.pos()), (2, MAX_HEADLINE_CHARS));
             let was = ed.col;
             keys(&mut ed, up);
-            assert_eq!((ed.cur, ed.pos()), (to, MAX_TEXT_CHARS), "{up}");
+            assert_eq!((ed.cur, ed.pos()), (to, MAX_HEADLINE_CHARS), "{up}");
             assert!(ed.col < was, "{up}");
             assert_eq!(keys(&mut ed, "text:Z"), [Outcome::Full], "{up}");
             sound(&ed).unwrap();
@@ -10493,11 +10757,12 @@ mod tests {
         // not left of where it was on the way up.
         let mut ed = Editor::new();
         keys(&mut ed, "text:A a-enter text:b");
-        for _ in 0..300 {
-            keys(&mut ed, "right");
-        }
-        keys(&mut ed, "up down");
-        assert_eq!(ed.pos(), MAX_TEXT_CHARS - (ed.text_col(1) - ed.text_col(0)));
+        ed.lines[1].text = vec![b'b'; MAX_HEADLINE_CHARS];
+        keys(&mut ed, "end up down");
+        assert_eq!(
+            ed.pos(),
+            MAX_HEADLINE_CHARS - (ed.text_col(1) - ed.text_col(0))
+        );
     }
 
     /// A search that is repeated from inside a note's window (`f3`) and

@@ -4,13 +4,12 @@ use crate::file::{is_outline, open_keylog, shown_filename, shown_path, OutlineFi
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::command::{Command as EditorCommand, Form};
-use otl::format::MAX_TEXT_CHARS;
 use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
     cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Notice, Outcome, Pasted,
-    Portion, Prompt, Wiki, MARK_CLOSED, MARK_NOTE,
+    Portion, Prompt, Wiki, MARK_CLOSED, MARK_NOTE, MAX_HEADLINE_CHARS,
 };
 use otl::search::{self, Direction};
 use otl::tag::{self, Clock, Filter};
@@ -1419,7 +1418,7 @@ impl App {
         }
         if self.message.is_empty() {
             self.refuse(format!(
-                "No room for the date: a headline holds {MAX_TEXT_CHARS} characters"
+                "No room for the date: a headline holds {MAX_HEADLINE_CHARS} characters"
             ));
         } else {
             self.refuse(format!("No room for the date. {}", self.message));
@@ -1726,7 +1725,9 @@ impl App {
             Outcome::PartsFirst => self.refuse("A part's first headline stays on the top level"),
             Outcome::NoPlaceBack => self.refuse("No place to go back to"),
             Outcome::NoPlaceAhead => self.refuse("No place to go forward to"),
-            Outcome::Full => self.refuse(format!("A headline holds {MAX_TEXT_CHARS} characters")),
+            Outcome::Full => {
+                self.refuse(format!("A headline holds {MAX_HEADLINE_CHARS} characters"))
+            }
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
             )),
@@ -1738,7 +1739,7 @@ impl App {
                 self.refuse(format!("An .otl file cannot hold the character {c}"))
             }
             Outcome::ReplaceFull => self.refuse(format!(
-                "Not replaced: a headline holds {MAX_TEXT_CHARS} characters"
+                "Not replaced: a headline holds {MAX_HEADLINE_CHARS} characters"
             )),
             Outcome::ReplaceLineFull => self.refuse(format!(
                 "Not replaced: a line of a note holds {MAX_LINE_CHARS} characters"
@@ -2032,8 +2033,8 @@ impl App {
                 self.ed.go_to_headline(*at);
             }
             [] if self.file.read_only_reason().is_some() => self.refuse_read_only(),
-            [] if wiki.word.chars().count() > MAX_TEXT_CHARS => {
-                self.refuse(format!("A headline holds {MAX_TEXT_CHARS} characters"))
+            [] if wiki.word.chars().count() > MAX_HEADLINE_CHARS => {
+                self.refuse(format!("A headline holds {MAX_HEADLINE_CHARS} characters"))
             }
             [] => {
                 self.asking = Some(Asking::MakeHeadline(wiki.word));
@@ -3565,7 +3566,7 @@ mod tests {
         assert!(app.ed.current().unwrap().text.ends_with(b"@today"));
         app.ed = Editor::from_otl(OUTLINE).unwrap();
         keys(&mut app, "end");
-        app.paste(&"x".repeat(242));
+        app.paste(&"x".repeat(MAX_HEADLINE_CHARS - 12));
         keys(&mut app, "space @ w e d a-m 1 enter");
         assert!(
             app.message
@@ -4021,7 +4022,11 @@ mod tests {
             "Pasted: the headline, and 1 line into its note"
         );
         assert_eq!(app.ed.current().unwrap().text, b"Title");
-        // A line too long for the headline.
+        // A line too long for the headline, when its room is nearly gone.
+        let long = "x".repeat(MAX_HEADLINE_CHARS - 7);
+        app.paste(&long);
+        let headline = format!("Title{long}");
+        assert_eq!(app.ed.current().unwrap().text, headline.as_bytes());
         app.paste(&"word ".repeat(60));
         assert_eq!(
             app.message,
@@ -4037,8 +4042,8 @@ mod tests {
                 "Not pasted: an .otl file cannot hold the character U+001B",
             ),
             (
-                &"w".repeat(300)[..],
-                "Not pasted: a word is longer than a note's line, 248 characters",
+                &"w".repeat(MAX_HEADLINE_CHARS + 1)[..],
+                "Not pasted: a note holds 65535 bytes",
             ),
             (
                 &"words and words\n".repeat(5000)[..],
@@ -4049,7 +4054,7 @@ mod tests {
             assert_eq!(app.message, said);
             assert!(app.refused);
         }
-        assert_eq!(app.ed.current().unwrap().text, b"Title");
+        assert_eq!(app.ed.current().unwrap().text, headline.as_bytes());
         assert_eq!(app.ed.current().unwrap().note, note);
         // Beyond what SKPlus's Notepad holds, it says so with the rest.
         app.paste(&"words and words\n".repeat(500));
@@ -4718,7 +4723,7 @@ mod tests {
             let (mut app, scratch) = app(&format!("save-date-{i}"));
             fs::write(scratch.dir.join("other.otl"), OUTLINE).unwrap();
             keys(&mut app, "end");
-            app.paste(&format!("{} @wed", "x".repeat(242)));
+            app.paste(&format!("{} @wed", "x".repeat(MAX_HEADLINE_CHARS - 12)));
             keys(&mut app, save);
             assert!(
                 app.refused && app.message.contains("No room for the date"),
@@ -4735,7 +4740,7 @@ mod tests {
     fn a_date_warning_during_a_modal_command_cannot_block_a_later_save() {
         let (mut app, scratch) = app("wiki-date");
         keys(&mut app, "end");
-        app.paste(&format!("{} @wed", "x".repeat(242)));
+        app.paste(&format!("{} @wed", "x".repeat(MAX_HEADLINE_CHARS - 12)));
         keys(&mut app, "f10 U n i q u e W i k i f2 y");
         assert_eq!(app.ed.headlines().last().unwrap().text, b"UniqueWiki");
         assert!(
@@ -4755,7 +4760,7 @@ mod tests {
     fn a_paste_that_changes_an_unexpandable_word_does_not_block_the_next_save() {
         let (mut app, _scratch) = app("changed-date");
         keys(&mut app, "end");
-        app.paste(&format!("{} @wed", "x".repeat(242)));
+        app.paste(&format!("{} @wed", "x".repeat(MAX_HEADLINE_CHARS - 12)));
         app.paste("q");
         assert!(app.message.contains("No room for the date"));
         assert!(app.ed.headlines()[0].text.ends_with(b" @wedq"));
@@ -4768,18 +4773,21 @@ mod tests {
         let (mut app, _scratch) = app("tag-room");
         app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
         keys(&mut app, "end");
-        app.paste(&"x".repeat(242));
-        assert_eq!(app.ed.headlines()[0].text.len(), 247);
+        app.paste(&"x".repeat(MAX_HEADLINE_CHARS - 12));
+        assert_eq!(app.ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS - 7);
         // The mark that says done has no room either.
         keys(&mut app, "a-x");
-        assert_eq!(app.message, "A headline holds 254 characters");
+        assert_eq!(
+            app.message,
+            format!("A headline holds {MAX_HEADLINE_CHARS} characters")
+        );
         assert!(app.refused);
         keys(&mut app, "space @ w e d");
         assert_eq!(app.message, "");
         keys(&mut app, "space");
         assert_eq!(
             app.message,
-            "No room for the date: a headline holds 254 characters"
+            format!("No room for the date: a headline holds {MAX_HEADLINE_CHARS} characters")
         );
         assert!(app.refused);
         assert!(app.ed.headlines()[0].text.ends_with(b"x @wed"));
@@ -6074,11 +6082,13 @@ mod tests {
         app.key(Key::new(Base::Char('€'), false, false, false));
         assert_eq!(app.message, "An .otl file cannot hold the character €");
         assert!(!app.ed.changed());
-        for _ in 0..300 {
-            keys(&mut app, "x");
-        }
-        assert_eq!(app.message, "A headline holds 254 characters");
-        assert_eq!(app.ed.headlines()[0].text.len(), 254);
+        app.paste(&"x".repeat(MAX_HEADLINE_CHARS - 5));
+        keys(&mut app, "x");
+        assert_eq!(
+            app.message,
+            format!("A headline holds {MAX_HEADLINE_CHARS} characters")
+        );
+        assert_eq!(app.ed.headlines()[0].text.len(), MAX_HEADLINE_CHARS);
     }
 
     #[test]
@@ -6135,11 +6145,11 @@ mod tests {
     fn an_overlong_wikiword_cannot_create_a_truncated_target() {
         let (mut app, _scratch) = app("long-word");
         keys(&mut app, "f10");
-        let word = "AbA".repeat(100);
+        let word = "AbA".repeat(MAX_HEADLINE_CHARS / 3 + 1);
         app.paste(&word);
         keys(&mut app, "f2");
         assert!(app.asking.is_none());
-        assert!(app.message.contains("254"));
+        assert!(app.message.contains(&MAX_HEADLINE_CHARS.to_string()));
         assert_eq!(app.ed.make_headline(&word), Outcome::Full);
         assert!(!app.ed.changed());
     }

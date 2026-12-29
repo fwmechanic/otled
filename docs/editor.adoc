@@ -68,9 +68,10 @@ With the cursor on the `c` in `abcde`, Arg then `f3` searches for
 
 `otled` uses SKPlus's keys to move through the outline, edit headline text,
 and make, cut, join, delete, promote, demote or move headlines.
-New headlines hold up to 254 characters. If a file already contains a
-longer headline, you can move through the entire text, select it, and
-replace or shorten it. You cannot make it longer.
+New headlines hold up to 131071 characters, the `.otl` format's field
+limit. If a file already contains a longer headline, you can move through
+the entire text, select it, and replace or shorten it. You cannot make it
+longer.
 
 [cols="1,1,1",options="header"]
 |===

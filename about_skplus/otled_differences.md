@@ -262,15 +262,22 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 
 ## A headline's text
 
-- A headline holds 254 characters. SKPlus lets a 255th in when it is typed
-  before the headline's end, saves it, and loses it at the next load
-  (`type-limit-insert`, `type-limit-full-insert`); otled refuses it, so that
-  what is saved is what comes back. If a file already has a longer
-  headline, otled keeps all of it and lets the cursor reach its end.
-  A replacement can preserve or shorten that length.
+- A headline holds up to 131071 characters, the new `.otl` format's field
+  limit (one byte per CP437 character). SKPlus holds 254, lets a 255th in
+  when it is typed before the headline's end, saves it, and loses it at the
+  next load (`type-limit-insert`, `type-limit-full-insert`,
+  `type-limit-append`). otled grows headlines to the new limit and refuses
+  a character past it, so that what is saved is what comes back. If a file
+  already has a longer headline, otled keeps all of it and lets the cursor
+  reach its end. A replacement can preserve or shorten that length.
 - A character that is refused is not shown. SKPlus draws it at the cursor's
   farthest place although the headline does not have it (`type-limit-append`,
-  `char-right-260-type`, `col-farthest-up-type`).
+  `char-right-260-type`, `col-farthest-up-type`). The cursor's farthest
+  place, and the column it keeps going up, are bounded by the new limit
+  instead of SKPlus's 254, so recordings that move that far differ
+  (`char-right-260-type`, `char-right-300-left-type`, `col-farthest-up`,
+  `col-farthest-up-type`, `col-farthest-up-left`,
+  `col-farthest-up-left-type`).
 - A refused character is named on the status line, with the reason: the
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
@@ -293,8 +300,10 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
 - At a headline's end, the cursor moves past the trailing space even
   though the headline's text omits it.
 - A headline without room for all of it gets none of it, and the status
-  line says that a headline holds 254 characters. SKPlus puts its date in
-  and cuts the headline off behind its 255th character (`date-no-room`).
+  line says that a headline holds 131071 characters. SKPlus puts its date
+  in and cuts the headline off behind its 255th character. The recorded
+  `date-no-room` starts at 252 characters, so under the new limit the date
+  fits and only its saved file differs.
 - In a note the date goes in as a paste of one line does, and the note's
   undo takes it back.
 
@@ -319,9 +328,6 @@ SKPlus counts these as changes too, though they change nothing:
   (`block-transfer-after-save`);
 - *Block Copy* that finds nothing to copy, the marked headlines being hidden
   under one that is not marked (`block-copy-hidden-mark`);
-- `bksp` at the start of a headline that is too long to join the one above
-  (`join-before-254`, `join-before-255`, `join-before-256`,
-  `join-before-too-long`);
 - N at "Delete hidden headlines (Y/N)?" (`delete-headline-closed-no`);
 - a *Search Replace* that puts a text in the place of the same text
   (`replace-by-the-same`);
@@ -509,6 +515,12 @@ the window shows the outline's own headlines, not copies.
   (`block-copy-leaves-out`), and its transfer deletes them and puts them
   nowhere (`block-transfer-loses`). In otled they go along, a level below
   the family's headline.
+- Two headlines join whenever their combined text fits in 131071 characters,
+  including past SKPlus's 254-character ceiling; SKPlus joins only up to 253
+  together (`join-next-254`, `join-next-255`, `join-next-256`,
+  `join-next-too-long`, `join-before-254`, `join-before-255`,
+  `join-before-256`, `join-before-too-long`). Both headlines having notes
+  still prevents a join, and hidden children of the second do not.
 
 ## Notes
 
@@ -674,12 +686,13 @@ headline or note line.
   in the terminal's own colors where the bar is reverse video itself. A
   headline can have the text in several places. SKPlus has its cursor in
   the question's box and leaves the place unmarked.
-- If a replacement would lengthen a headline beyond 254 characters,
+- If a replacement would lengthen a headline beyond 131071 characters,
   the command ends there with the cursor on the place, and the status
-  line says "Not replaced: a headline holds 254 characters". SKPlus makes
-  the headline 255 characters long, one more than its loader keeps, cuts off
-  what does not fit, and goes on (`replace-too-long`,
-  `replace-too-long-full`).
+  line says "Not replaced: a headline holds 131071 characters". SKPlus caps
+  a headline at 254 characters and cuts a save off behind the 255th, and
+  goes on. Replacements that grow past 254 now succeed up to the new limit,
+  so `replace-too-long` differs in its saved file; a single replacement that
+  stops at SKPlus's 255 (`replace-too-long-full`) coincides.
 - *Search Options* is a list in the outline's place, as the list of keys is:
   its four rows with their YES or NO, the cursor's row under the bar. `up`,
   `down`, `enter` and `esc` do what they do in SKPlus's menu.
@@ -1005,7 +1018,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   own, and puts the cursor back at the word, which becomes its date again
   when the cursor leaves it; the changes that were taken back before it can
   still be put back then. A headline without room for the date keeps the
-  word, and the status line says "No room for the date: a headline holds 254
+  word, and the status line says "No room for the date: a headline holds 131071
   characters".
 - `a-x` marks the cursor's headline done: `@!` with today's date, at the end
   of its text. On a headline that has a done mark it takes the mark away, each
@@ -1234,12 +1247,10 @@ Looks like a mistake:
   block" takes the cursor to the block's first headline once the box is
   gone; a refused transfer does not (`block-copy-inside-next-key`,
   `block-transfer-inside`).
-- Two headlines join only if they have at most 253 characters together, one
-  less than a headline holds (`join-next-253`, `join-next-254`,
-  `join-before-253`, `join-before-254`).
-- `bksp` at the start of a headline that cannot join the one above, for their
-  length or because both have a note, still takes the cursor to the end of
-  the upper headline (`join-before-too-long`, `join-before-both-noted`).
+- `bksp` at the start of a headline that cannot join the one above, because
+  both have a note or their combined text would exceed 131071 characters,
+  still takes the cursor to the end of the upper headline
+  (`join-before-both-noted`).
 - An outline without headlines, which a file can hold, takes no key at all:
   it can never get a headline (`show-empty-keys`, `empty-type`,
   `enter-empty`).
