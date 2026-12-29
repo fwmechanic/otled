@@ -5,6 +5,7 @@
 use crate::note::MAX_LINE_CHARS;
 use crate::outline::screen_char;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// What an address starts with. Besides these only a local path (`path_at`)
 /// is ever taken for a link.
@@ -412,6 +413,21 @@ pub fn local_path(url: &str, home: &str) -> Option<String> {
         }
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The directory to open instead of `path` when `path` itself is not there and
+/// its last component contains a wildcard (`*`): the parent directory, if it
+/// exists and is a directory. Intermediate wildcards do not resolve.
+pub fn wildcard_parent(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return None;
+    }
+    let leaf = path.file_name()?.to_str()?;
+    if !leaf.contains('*') {
+        return None;
+    }
+    let parent = path.parent()?;
+    parent.is_dir().then(|| parent.to_path_buf())
 }
 
 /// Where each pasted web address and its query are in the original text.

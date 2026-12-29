@@ -432,8 +432,11 @@ Press *F2* in a headline or an open note. The first match wins.
 
 . Open the URL under the cursor, including a path beginning with `/` or `~/`.
 . Follow a reference to a defined WikiWord.
-. Open an existing file under the cursor. Relative paths start in the
-  outline's directory. Quote filenames containing spaces.
+. Open an existing file or directory under the cursor. Relative paths start
+  in the outline's directory. Quote filenames containing spaces. If the final
+  path component contains `*` and the literal path does not exist, its parent
+  directory opens instead when that is a directory; wildcards in intermediate
+  components do not resolve.
 . Open the link in the current headline's note. If there are several,
   choose one with the arrow keys and press `enter` to open or `c-c` to copy.
 . Offer to create a headline for an undefined WikiWord at the cursor.

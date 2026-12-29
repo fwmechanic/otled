@@ -2004,6 +2004,9 @@ impl App {
             if path.exists() {
                 return self.open_target(name, path.as_os_str());
             }
+            if let Some(parent) = url::wildcard_parent(&path) {
+                return self.open_target(name, parent.as_os_str());
+            }
         }
         // Ordinary words need not be filenames. Only NOARG can fall back
         // to the note, before offering to create an undefined WikiWord.
@@ -2092,6 +2095,10 @@ impl App {
             url::local_path(url, &self.home).map(PathBuf::from)
         };
         if file.as_ref().is_some_and(|file| !file.exists()) {
+            let parent = file.as_deref().and_then(url::wildcard_parent);
+            if let Some(parent) = parent {
+                return self.open_target(url, parent.as_os_str());
+            }
             return self.refuse(format!("No such file: {url}"));
         }
         // Keep file:// URLs as URLs. Only local paths need ~/ expanded.
@@ -5803,6 +5810,81 @@ mod tests {
         // A file on another computer cannot be looked for: it is handed over.
         app.open("file://server/share/x");
         assert_eq!(opened.borrow().last().unwrap(), "file://server/share/x");
+    }
+
+    /// A missing path whose final component contains `*` opens its parent
+    /// directory; literal paths and intermediate wildcards are unchanged.
+    #[test]
+    fn f2_opens_the_parent_of_a_wildcard_leaf() {
+        let (mut app, scratch) = app("open-wildcard");
+        let opened = opened(&mut app);
+        let dir = scratch.dir.to_str().unwrap().to_string();
+        app.home = dir.clone();
+        let sub = scratch.dir.join("sub");
+        let spaced = scratch.dir.join("my dir");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(&spaced).unwrap();
+        let sub_text = sub.to_str().unwrap().to_string();
+        let spaced_text = spaced.to_str().unwrap().to_string();
+
+        // An absolute path: parent handed over, original text in the status.
+        let wildcard = format!("{dir}/*");
+        app.open(&wildcard);
+        assert_eq!(opened.borrow().last().unwrap(), &dir);
+        assert_eq!(app.message, format!("Sent to opener {wildcard}"));
+        assert!(!app.refused);
+        // A home folder path: the status keeps the `~/` as written.
+        app.open("~/sub/*");
+        assert_eq!(opened.borrow().last().unwrap(), &sub_text);
+        assert_eq!(app.message, "Sent to opener ~/sub/*");
+        // A file:// address: handed its resolved parent path with spaces decoded.
+        let url = format!("file://{dir}/my%20dir/*");
+        app.open(&url);
+        assert_eq!(opened.borrow().last().unwrap(), &spaced_text);
+        assert_eq!(app.message, format!("Sent to opener {url}"));
+        // A relative target through Arg and through F2 under the cursor.
+        app.follow(Some("sub/*"));
+        assert_eq!(opened.borrow().last().unwrap(), &sub_text);
+        assert_eq!(app.message, "Sent to opener sub/*");
+        app.paste("sub/* ");
+        keys(&mut app, "home right f2");
+        assert_eq!(opened.borrow().last().unwrap(), &sub_text);
+        assert_eq!(app.message, "Sent to opener sub/*");
+
+        // No opener runs when there is no parent directory, the parent is a
+        // regular file, or only an intermediate component is a wildcard.
+        let before = opened.borrow().len();
+        fs::write(scratch.dir.join("plain"), "x").unwrap();
+        for target in [
+            format!("{dir}/missing/*"),
+            format!("{dir}/plain/*"),
+            format!("{dir}/*/child"),
+            format!("{dir}/*/*"),
+            format!("{dir}/gone.txt"),
+        ] {
+            app.open(&target);
+            assert_eq!(app.message, format!("No such file: {target}"));
+            assert!(app.refused);
+        }
+        app.follow(Some("missing/*"));
+        assert_eq!(app.message, "No such file: missing/*");
+        assert!(app.refused);
+        app.follow(Some("plain/*"));
+        assert_eq!(app.message, "No such file: plain/*");
+        assert!(app.refused);
+        assert_eq!(opened.borrow().len(), before);
+
+        // A literal file or folder whose name contains `*` still opens as it is.
+        let star_file = scratch.dir.join("star*file");
+        fs::write(&star_file, "x").unwrap();
+        let star_dir = scratch.dir.join("*");
+        fs::create_dir(&star_dir).unwrap();
+        for path in [&star_file, &star_dir] {
+            let text = path.to_str().unwrap().to_string();
+            app.open(&text);
+            assert_eq!(opened.borrow().last().unwrap(), &text);
+            assert_eq!(app.message, format!("Sent to opener {text}"));
+        }
     }
 
     #[test]
