@@ -1,0 +1,192 @@
+= The .otl file format
+:toc: preamble
+
+This document specifies the new outline format, written by `otl` and `otled`
+to files with the lowercase `.otl` suffix. It is the approved design for the
+first revision and is not yet implemented. The SideKick Plus 1.00A `.OTL`
+format remains read-only and is documented in
+link:../about_skplus/otl_file_format.md[the .OTL format].
+
+== Goals and non-goals
+
+This revision prepares for headlines without a 254-character limit, so that
+pasted URLs and other openable references can live inline in a headline
+instead of being deferred to its note. Display-only compression of such
+references is a later revision and needs no on-disk support.
+
+In scope:
+
+- a distinct header with a version byte;
+- a varuint length prefix for headline (HL) and Note payloads;
+- removal of HL text packing and the HL terminator byte;
+- raw UTF-8 payloads;
+- an implementation-level field size limit, independent of the format;
+- a converter from the legacy `.OTL` format.
+
+Out of scope: display compression of references, lifting the editor's
+headline length and paste-routing rules, and changes to `open_word` or
+`delta`.
+
+SideKick Plus compatibility is deliberately dropped. Files in the new
+format are not `.OTL` files and SKPlus cannot read them.
+
+== Conventions
+
+All multi-byte integers in the container are little-endian. All payload
+text is UTF-8. Lengths count serialized payload bytes, not characters,
+Unicode scalar values, or grapheme clusters.
+
+== Container
+
+----
+file    = magic version count record*count
+magic   = 1A 95
+version = 01
+count   = u32 little-endian record count, including the root record
+----
+
+- The two-section layout and its `1A` sentinel belong to the legacy format
+  and are not used. Records are self-delimiting; `count` ends the stream.
+- The stream must end exactly after the last record. Should `count` declare
+  more records than the remaining bytes hold, the file is truncated.
+  Trailing bytes after the declared records are an error.
+- The first record is the root record: an empty HL (length 0), `attr` 00,
+  `open_word` FFFF, and `delta` -1. It has no note. The headlines follow
+  depth first, in the order they show on screen.
+- A reader that does not know `version` must reject the file and must not
+  parse it as version 1.
+
+The magic word distinguishes the new format from every word the legacy
+loader accepts: `1A 93`, and the scrambled leading words `41 1A` and
+`93 1A`. The file suffix and the magic are separate signals; the magic is
+authoritative.
+
+== Record
+
+----
+record = hl_length hl_payload attr open_word delta note?
+----
+
+| Field | Bytes | Meaning |
+|-------|-------|---------|
+| `hl_length` | varuint | byte length of `hl_payload` |
+| `hl_payload` | `hl_length` | raw UTF-8 headline text |
+| `attr` | 1 | attribute bits |
+| `open_word` | 2 | raw open word (FFFF open, FFFE closed) |
+| `delta` | 2 | signed level change from the previous record |
+| `note?` | if `attr` bit 80h is set | `note_length` varuint, then `note_payload` |
+
+There is no HL terminator byte and no text packing. Payload bytes are
+literal: `00`, `0F`, `1A`, `80` and `FF` carry no special meaning inside
+either payload.
+
+The attribute bits are unchanged from the legacy format:
+
+| Bit | Meaning |
+|-----|---------|
+| 80h | a note follows the record |
+| 40h | shown at the left edge, whatever its level |
+| 20h | the cursor was on this headline at the save |
+| 08h | a later headline is its sibling; SKPlus works it out again on load |
+| 04h | part of the marked block |
+
+Bit 80h is derived from the presence of a note, including an empty one. An
+empty HL or Note has a length prefix of `00` and no payload bytes.
+
+Notes are stored as raw UTF-8 with lines ending in CR LF. `open_word` and
+`delta` keep their legacy meaning: `delta` is a signed 16-bit climb from the
+level of the previous record, with a positive value one level deeper.
+
+== Varuint
+
+Lengths use the unsigned base-128 varint encoding of Protocol Buffers
+(unsigned LEB128): each byte carries seven bits of the value, the most
+significant bit says whether another byte follows, and groups are written
+least-significant first.
+
+- `0xxxxxxx`: final byte.
+- `1xxxxxxx`: another byte follows.
+
+| Value | Encoded bytes | Size |
+|------:|---------------|-----:|
+| 0 | `00` | 1 |
+| 1 | `01` | 1 |
+| 127 | `7F` | 1 |
+| 128 | `80 01` | 2 |
+| 255 | `FF 01` | 2 |
+| 16,383 | `FF 7F` | 2 |
+| 16,384 | `80 80 01` | 3 |
+
+The on-disk value is an unsigned 64-bit integer (`u64`) and uses at most ten
+bytes. The tenth byte may contain only bit 0 as value data and must not set
+the continuation bit.
+
+The encoder always emits the shortest representation. One shared
+`write_varuint` writes both HL and Note lengths; one shared `read_varuint`
+reads both. Field-specific code supplies only the length limit and handles
+the payload.
+
+The decoder must:
+
+. Read no more than ten bytes for one value.
+. Stop at the first byte whose high bit is clear.
+. Reject a value still unterminated after the tenth byte.
+. Reject overflow, including any invalid tenth byte.
+. Reject non-canonical (overlong) encodings, such as `80 00` for zero.
+. Reject a decoded value that cannot be converted to `usize`.
+. Check the decoded length against the field limit and against the remaining
+  input before allocating or reading the payload.
+. Read exactly the declared number of payload bytes and report truncation if
+  fewer remain.
+
+Invalid lengths are rejected, not clamped or wrapped, and are never
+reinterpreted as another encoding.
+
+== Field size limit
+
+Both HL and Note lengths are capped at 128 KiB − 1 (131,071) serialized
+bytes. This is an implementation limit, not a format limit: the encoding can
+represent larger values, and a later build may raise the cap without
+changing the file format. The limit is the same for both fields.
+
+Over-limit, truncated, and malformed-prefix failures are reported as
+distinct errors.
+
+== Legacy files and tools
+
+- The library and the `otl` CLI read legacy `.OTL` files (magic `1A 93`)
+  through the existing decoder. Scrambled files (leading words `41 1A` or
+  `93 1A`) remain unsupported. Legacy files are never written back in the
+  legacy format.
+- `otl --canon`, `--validate`, `--diff`, `--history`, and the watcher read
+  either format. Writers emit only the new format.
+- A separate converter reads a legacy `.OTL` file and writes a new `.otl`
+  file. It refuses to overwrite an existing target and leaves the source
+  untouched. Conversion preserves headlines, order, notes, and attributes.
+- `otled` reads and writes only the new format, using the lowercase `.otl`
+  suffix for its picker, lock sidecars, kept versions, backups, and default
+  export names. Opening a legacy `.OTL` file is refused with a message that
+  names the converter.
+- The suffix is a convenience, not a discriminator. Parsing dispatches on
+  the magic word; a renamed or linked legacy file is still decoded as
+  legacy.
+
+== Tests
+
+- Varuint round trips at 0, 1, 127, 128, 255, 16,383, 16,384, the field
+  limit (131,071), the maximum `u64`, and with an invalid tenth byte.
+- Empty HL, empty Note, HL longer than 254 bytes, and Note longer than 127
+  bytes, proving multi-byte prefixes.
+- UTF-8 payloads whose character count differs from their byte count.
+- Truncated prefix, unterminated ten-byte prefix, overlong encodings,
+  truncated payload, declared length exceeding the remaining input, and
+  declared length exceeding the field limit.
+- Exact container framing: declared count shorter or longer than the
+  records present, and trailing bytes after the last record.
+- Unknown version byte and wrong magic rejected without falling back to
+  another layout.
+- Legacy `.OTL` files still read by the library and CLI, including the
+  recorded cases and the byte-for-byte fixture, as read-only compatibility
+  tests; new-format equivalents round-trip.
+- Converter output round-trips, preserves notes and attributes, and refuses
+  an existing target; `otled` refuses a legacy file and names the converter.
