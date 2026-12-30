@@ -91,6 +91,21 @@ clear_work() {
   (cd -- "$1" && rm -f -- bin raw previous current warn) && rmdir -- "$1"
 }
 
+# Some mktemp implementations reject paths with non-UTF-8 bytes. Create
+# a private scratch folder with mkdir and a random name instead.
+new_scratch() {
+  local var=$1 parent=$2 prefix=$3 dir
+  umask 077
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    dir="$parent/$prefix.$$.$RANDOM$RANDOM"
+    if mkdir -- "$dir" 2>/dev/null; then
+      printf -v "$var" '%s' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Lock the baseline and work on a single copy of this event.
 baseline_folder() {
   if [[ -L $1 ]] || ! mkdir -p -- "$1" || [[ $1 -ef $DIR ]]; then
@@ -110,7 +125,7 @@ start_event() {
   if [[ -L $base || -e $base && ! -f $base || $base -ef $1 ]]; then
     die "Cannot use $base as a baseline for $1."
   fi
-  work=$(mktemp -d "$STATE/.event.XXXXXX") || return 1
+  new_scratch work "$STATE" .event || return 1
   trap 'clear_work "$work"' EXIT
 }
 
@@ -163,7 +178,7 @@ archive_pair() (
   # Stage both copies before publishing either. Cleanup is confined to
   # this scratch directory even if a destination appeared during copying.
   local stage
-  stage=$(mktemp -d "$dir/.pair.XXXXXX") || return 1
+  new_scratch stage "$dir" .pair || return 1
   trap 'clear_work "$stage"' EXIT
   cp -- "$bin" "$stage/bin" && cp -- "$canon" "$stage/raw" || return 1
   # A no-clobber move can report success on a skipped file. Check that
