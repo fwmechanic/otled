@@ -29,12 +29,19 @@ fn watcher(temp: &Path) -> (PathBuf, impl Fn(&Path) -> Command) {
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
     (events, move |target| {
+        // Keep raw path bytes out of timeout's argument list.
         let mut cmd = Command::new("timeout");
-        cmd.args(["10", "bash", "tools/watch-otl.sh"])
-            .arg(target)
-            .env("PATH", &path)
-            .env_remove("OTL_ARCHDIR")
-            .env_remove("ALWAYS_ARCHIVE");
+        cmd.args([
+            "10",
+            "bash",
+            "-c",
+            r#"exec bash tools/watch-otl.sh "$OTL_WATCH_TARGET" "$@""#,
+            "watch",
+        ])
+        .env("OTL_WATCH_TARGET", target)
+        .env("PATH", &path)
+        .env_remove("OTL_ARCHDIR")
+        .env_remove("ALWAYS_ARCHIVE");
         cmd
     })
 }
