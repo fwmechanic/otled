@@ -148,6 +148,14 @@ impl Note {
         self.conceal(self.row).to_display(self.col)
     }
 
+    /// Move to another line, keeping the cursor's display column.
+    fn set_row(&mut self, row: usize) {
+        let display = self.display_col();
+        self.row = row;
+        let conceal = self.conceal(self.row);
+        self.col = conceal.normalize(conceal.to_source(display));
+    }
+
     /// Reverse replaces a span of the current line without moving the cursor.
     /// The row and link under the cursor, if any.
     pub(crate) fn link_at_cursor(&self) -> Option<(usize, Url)> {
@@ -320,6 +328,7 @@ impl Note {
     /// the text is that *Search Replace* asks about.
     pub fn window_cells(&self, row: usize, cols: Range<usize>) -> Option<(usize, Range<usize>)> {
         let at = row.checked_sub(self.top).filter(|&at| at < self.rows)?;
+        let cols = url::Conceal::of(&self.lines[row], self.reveal).map_range(cols)?;
         let shown = |col: usize| col.saturating_sub(self.left).min(self.cols);
         let cells = shown(cols.start)..shown(cols.end);
         (!cells.is_empty()).then_some((at, cells))
@@ -493,8 +502,20 @@ impl Note {
             Command::PreviousChar if col == 0 && row > 0 => {
                 self.go_to(row - 1, self.lines[row - 1].len());
             }
-            Command::NextChar => self.go_to(row, (col + 1).min(self.lines[row].len())),
-            Command::PreviousChar => self.go_to(row, col.saturating_sub(1)),
+            Command::NextChar => {
+                let conceal = self.conceal(row);
+                let display = conceal.to_display(col) + 1;
+                let pos = conceal
+                    .normalize(conceal.to_source(display))
+                    .min(self.lines[row].len());
+                self.go_to(row, pos);
+            }
+            Command::PreviousChar => {
+                let conceal = self.conceal(row);
+                let display = conceal.to_display(col).saturating_sub(1);
+                let pos = conceal.normalize(conceal.to_source(display));
+                self.go_to(row, pos);
+            }
             _ => {
                 self.edited = false;
                 self.run(command);
@@ -650,8 +671,8 @@ impl Note {
         // A page is the window less one row.
         let page = self.rows - 1;
         match command {
-            Command::PreviousLine => self.row = self.row.saturating_sub(1),
-            Command::NextLine => self.row = (self.row + 1).min(last),
+            Command::PreviousLine => self.set_row(self.row.saturating_sub(1)),
+            Command::NextLine => self.set_row((self.row + 1).min(last)),
             Command::PreviousChar => {
                 let conceal = self.conceal(self.row);
                 let display = conceal.to_display(self.col).saturating_sub(1);
@@ -669,26 +690,26 @@ impl Note {
             // The window and the cursor both go a page; the cursor keeps its row.
             Command::PreviousScreen => {
                 self.top = self.top.saturating_sub(page);
-                self.row = self.row.saturating_sub(page);
+                self.set_row(self.row.saturating_sub(page));
             }
             // Going down the window may end up with the note's last line alone
             // on its first row.
             Command::NextScreen => {
                 self.top = (self.top + page).min(last);
-                self.row = (self.row + page).min(last);
+                self.set_row((self.row + page).min(last));
             }
             Command::StartOfNote => (self.row, self.col) = (0, 0),
             Command::EndOfNote => (self.row, self.col) = (last, self.lines[last].len()),
             // The window's first row, and the row before its last: the cursor
             // keeps its column.
-            Command::StartOfWindow => self.row = self.top,
-            Command::EndOfWindow => self.row = (self.top + self.rows - 2).min(last),
+            Command::StartOfWindow => self.set_row(self.top),
+            Command::EndOfWindow => self.set_row((self.top + self.rows - 2).min(last)),
             // The window goes a line toward the note's start. The cursor stays
             // on its line, but keeps off the window's last row.
             Command::ScrollUp => {
                 if self.top > 0 {
                     self.top -= 1;
-                    self.row = self.row.min(self.top + self.rows - 2);
+                    self.set_row(self.row.min(self.top + self.rows - 2));
                 }
             }
             // The window goes a line toward the note's end, until its last row
@@ -696,7 +717,7 @@ impl Note {
             Command::ScrollDown => {
                 if self.top + self.rows <= self.lines.len() {
                     self.top += 1;
-                    self.row = self.row.max(self.top);
+                    self.set_row(self.row.max(self.top));
                 }
             }
             // The two places change: the cursor goes to the previous position,
@@ -711,10 +732,21 @@ impl Note {
             Command::DeletePreviousChar => self.delete_before(),
             Command::DeleteChar => self.delete(),
             Command::DeletePreviousWord => {
-                let line = &self.lines[self.row];
+                let line = self.lines[self.row].clone();
                 let at = self.col.min(line.len());
-                let from = crate::word::previous(line, at).unwrap_or(0);
                 let conceal = self.conceal(self.row);
+                if let Some(open) = url::urls(&[&line]).iter().find_map(|u| {
+                    if u.parts.len() != 1 {
+                        return None;
+                    }
+                    let label = u.label.as_ref()?;
+                    (label.at.1.start == at || label.at.1.start + 1 == at || u.parts[0].1.end == at)
+                        .then_some(label.at.1.start)
+                }) {
+                    self.delete_word_before_link(open);
+                    return;
+                }
+                let from = crate::word::previous(&line, at).unwrap_or(0);
                 if from < at
                     && !conceal.is_hidden(from)
                     && !conceal.is_hidden(at.saturating_sub(1))
@@ -722,20 +754,6 @@ impl Note {
                 {
                     self.delete_from(from, at);
                     self.col = from;
-                } else if conceal.hidden_around(at.saturating_sub(1)).is_some() {
-                    // Backing over the hidden URL would take the link apart:
-                    // act on the text before its label instead.
-                    if let Some(label) = url::urls(&[line]).iter().find_map(|u| {
-                        let label = u.label.as_ref()?;
-                        (u.parts.len() == 1 && u.parts[0].1.end == at).then_some(label)
-                    }) {
-                        let end = label.at.1.start;
-                        let start = crate::word::previous(line, end).unwrap_or(0);
-                        if start < end && !conceal.is_hidden(start) {
-                            self.delete_from(start, end);
-                            self.col = start;
-                        }
-                    }
                 }
             }
             Command::DeleteWord => self.delete_word(),
@@ -1237,6 +1255,60 @@ impl Note {
     /// character, the letters and digits right after it, and the spaces that
     /// follow (in a headline only one of them goes). At the end of a line or
     /// beyond it the next line joins this one.
+    /// Delete the visible word after a link, keeping the space that separates
+    /// it from the link's URL.
+    fn delete_word_after_link(&mut self, end: usize) {
+        let line = &self.lines[self.row];
+        let mut start = end;
+        while start < line.len() && line[start] == b' ' {
+            start += 1;
+        }
+        if start < line.len() {
+            let mut to = start + 1;
+            if line[start] != b' ' {
+                while to < line.len() && line[to].is_ascii_alphanumeric() {
+                    to += 1;
+                }
+                if to < line.len() && line[to] == b' ' {
+                    to += 1;
+                }
+            }
+            self.delete_from(start, to);
+        } else if end < line.len() {
+            // Only trailing spaces after the link: safe to remove them.
+            self.delete_from(end, line.len());
+        }
+    }
+
+    /// Delete the visible word before a link without taking the whitespace
+    /// that makes its label a label.
+    fn delete_word_before_link(&mut self, open: usize) {
+        let line = self.lines[self.row].clone();
+        let mut word_end = open;
+        while word_end > 0 && line[word_end - 1].is_ascii_whitespace() {
+            word_end -= 1;
+        }
+        if word_end == 0 {
+            return;
+        }
+        let start = crate::word::previous(&line, word_end).unwrap_or(0);
+        if start >= word_end {
+            return;
+        }
+        let removed = word_end - start;
+        let cursor = self.col;
+        self.delete_from(start, word_end);
+        self.col = if cursor >= word_end {
+            cursor - removed
+        } else {
+            start
+        };
+    }
+
+    /// *Delete Word*. On a space: the spaces from the cursor on. On anything else: that
+    /// character, the letters and digits right after it, and the spaces that
+    /// follow (in a headline only one of them goes). At the end of a line or
+    /// beyond it the next line joins this one.
     fn delete_word(&mut self) {
         let pos = self.col;
         let line = &self.lines[self.row];
@@ -1245,13 +1317,18 @@ impl Note {
             return;
         }
         let conceal = self.conceal(self.row);
-        if conceal.is_hidden(pos)
-            || url::urls(&[line]).iter().any(|u| {
-                u.label
-                    .as_ref()
-                    .is_some_and(|label| label.at.1.start == pos || label.at.1.end - 1 == pos)
-            })
-        {
+        if let Some(end) = url::urls(&[line]).into_iter().find_map(|u| {
+            if u.parts.len() != 1 {
+                return None;
+            }
+            let label = u.label?;
+            (label.at.1.start == pos || label.at.1.end - 1 == pos || u.parts[0].1.end == pos)
+                .then_some(u.parts[0].1.end)
+        }) {
+            self.delete_word_after_link(end);
+            return;
+        }
+        if conceal.is_hidden(pos) {
             return;
         }
         let mut end = pos + 1;

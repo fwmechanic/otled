@@ -396,8 +396,16 @@ impl Editor {
             return Outcome::Done;
         }
         match command {
-            Command::PreviousChar => self.set_pos(at.at.saturating_sub(1)),
-            Command::NextChar => self.set_pos((at.at + 1).min(self.text().len())),
+            Command::PreviousChar => {
+                let conceal = self.conceal();
+                let display = conceal.to_display(at.at).saturating_sub(1);
+                self.set_pos(conceal.to_source(display));
+            }
+            Command::NextChar => {
+                let conceal = self.conceal();
+                let display = conceal.to_display(at.at) + 1;
+                self.set_pos(conceal.to_source(display).min(self.text().len()));
+            }
             _ => return self.run(command),
         }
         Outcome::Done

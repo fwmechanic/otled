@@ -3327,25 +3327,20 @@ impl Editor {
                 let at = self.pos().min(self.text().len());
                 let line = self.text().to_vec();
                 let conceal = url::Conceal::of(&line, self.reveal);
-                let mut from = crate::word::previous(conceal.display(), conceal.to_display(at))
-                    .map(|pos| conceal.to_source(pos))
-                    .unwrap_or(0);
-                if conceal.is_hidden(at.saturating_sub(1)) {
-                    if let Some(label) = url::urls(&[&line]).iter().find_map(|u| {
-                        let label = u.label.as_ref()?;
-                        (u.parts.len() == 1 && u.parts[0].1.end == at).then_some(label)
-                    }) {
-                        let end = label.at.1.start;
-                        from = crate::word::previous(&line, end).unwrap_or(0);
-                        if from < end && !conceal.is_hidden(from) {
-                            self.change(|text| {
-                                text.drain(from..end);
-                            });
-                            self.set_pos(from);
-                        }
+                if let Some(open) = url::urls(&[&line]).iter().find_map(|u| {
+                    if u.parts.len() != 1 {
+                        return None;
                     }
+                    let label = u.label.as_ref()?;
+                    (label.at.1.start == at || label.at.1.start + 1 == at || u.parts[0].1.end == at)
+                        .then_some(label.at.1.start)
+                }) {
+                    self.delete_word_before_link(open);
                     return Outcome::Done;
                 }
+                let from = crate::word::previous(conceal.display(), conceal.to_display(at))
+                    .map(|pos| conceal.to_source(pos))
+                    .unwrap_or(0);
                 if from < at && !conceal.is_hidden(from) && !line[from..at].contains(&b'[') {
                     self.change(|text| {
                         text.drain(from..at);
@@ -4292,8 +4287,20 @@ impl Editor {
     /// Put the cursor on a headline that shows. It keeps its column, but is never
     /// left of the start of the headline's text; it may be right of its end.
     fn go_to(&mut self, i: usize) {
+        let display = if self.lines.is_empty() {
+            self.col
+        } else {
+            let conceal = url::Conceal::of(self.text(), self.reveal);
+            self.text_col(self.cur) + conceal.to_display(self.pos())
+        };
         self.cur = i;
-        self.col = self.col_on(i);
+        let start = self.text_col(i);
+        let desired = display.saturating_sub(start);
+        let conceal = url::Conceal::of(&self.lines[i].text, self.reveal);
+        let pos = conceal
+            .normalize(conceal.to_source(desired))
+            .min(self.lines[i].limit());
+        self.col = start + pos;
     }
 
     /// The cursor's column on headline `i`, kept where it is on the screen as
@@ -4724,8 +4731,68 @@ impl Editor {
     /// if one follows. So a word goes with the space after it, and a mark such as
     /// `(` goes with the word it stands before. At the end of the text or beyond
     /// it, the next headline joins this one.
+    /// Delete the visible word after a concealed link, keeping the space that
+    /// separates it from the link's URL.
+    fn delete_word_after_link(&mut self, end: usize) {
+        let line = self.text().to_vec();
+        let mut start = end;
+        while start < line.len() && line[start] == b' ' {
+            start += 1;
+        }
+        if start < line.len() {
+            let mut to = start + 1;
+            if line[start] != b' ' {
+                while to < line.len() && line[to].is_ascii_alphanumeric() {
+                    to += 1;
+                }
+                if to < line.len() && line[to] == b' ' {
+                    to += 1;
+                }
+            }
+            self.change(|text| {
+                text.drain(start..to);
+            });
+        } else if end < line.len() {
+            self.change(|text| {
+                text.drain(end..line.len());
+            });
+        }
+    }
+
+    /// Delete the visible word before a link without taking the whitespace
+    /// that makes its label a label.
+    fn delete_word_before_link(&mut self, open: usize) {
+        let line = self.text().to_vec();
+        let mut word_end = open;
+        while word_end > 0 && line[word_end - 1].is_ascii_whitespace() {
+            word_end -= 1;
+        }
+        if word_end == 0 {
+            return;
+        }
+        let start = crate::word::previous(&line, word_end).unwrap_or(0);
+        if start >= word_end {
+            return;
+        }
+        let removed = word_end - start;
+        let cursor = self.pos();
+        self.change(|text| {
+            text.drain(start..word_end);
+        });
+        self.set_pos(if cursor >= word_end {
+            cursor - removed
+        } else {
+            start
+        });
+    }
+
+    /// *Delete Word*. On a space: the spaces from the cursor on. On anything
+    /// else: that character, the letters and digits right after it, and one space
+    /// if one follows. So a word goes with the space after it, and a mark such as
+    /// `(` goes with the word it stands before. At the end of the text or beyond
+    /// it, the next headline joins this one.
     fn delete_word(&mut self) {
-        let (pos, text) = (self.pos(), self.text());
+        let (pos, text) = (self.pos(), self.text().to_vec());
         if pos >= text.len() {
             // As with `bksp` at the start: the previous position, joined or not.
             self.previous = Some(self.cur);
@@ -4734,14 +4801,19 @@ impl Editor {
             }
             return;
         }
-        let conceal = url::Conceal::of(text, self.reveal);
-        if conceal.is_hidden(pos)
-            || url::urls(&[text]).iter().any(|u| {
-                u.label
-                    .as_ref()
-                    .is_some_and(|label| label.at.1.start == pos || label.at.1.end - 1 == pos)
-            })
-        {
+        let conceal = url::Conceal::of(&text, self.reveal);
+        if let Some(end) = url::urls(&[&text]).into_iter().find_map(|u| {
+            if u.parts.len() != 1 {
+                return None;
+            }
+            let label = u.label?;
+            (label.at.1.start == pos || label.at.1.end - 1 == pos || u.parts[0].1.end == pos)
+                .then_some(u.parts[0].1.end)
+        }) {
+            self.delete_word_after_link(end);
+            return;
+        }
+        if conceal.is_hidden(pos) {
             return;
         }
         let mut end = pos + 1;
@@ -6805,6 +6877,102 @@ mod tests {
             .ends_with("Read [article] https://b.example/y today"));
         keys(&mut ed, "a-v");
         assert!(ed.window()[0].text.ends_with("Read [article] today"));
+    }
+
+    #[test]
+    fn concealed_link_boundaries_delete_surrounding_words_and_keep_the_link() {
+        let url = "https://a.example/x";
+        let raw = format!("one two [label] {url} three four");
+        let open = raw.find('[').unwrap();
+        let url_end = raw.find(url).unwrap() + url.len();
+        let after = format!("one two [label] {url} four");
+        for cursor in [open, url_end] {
+            let mut ed = Editor::new();
+            ed.lines[0].text = raw.clone().into_bytes();
+            ed.set_pos(cursor);
+            keys(&mut ed, "c-del");
+            assert_eq!(ed.lines[0].text, after.as_bytes());
+            let urls = url::urls(&[&ed.lines[0].text]);
+            assert_eq!(urls.len(), 1);
+            assert_eq!(urls[0].text, url);
+            assert_eq!(urls[0].label.as_ref().unwrap().text, "label");
+        }
+        // Backward from after the link removes the word before its label and
+        // keeps the whitespace that makes the label a label.
+        let mut ed = Editor::new();
+        ed.lines[0].text = raw.clone().into_bytes();
+        ed.set_pos(url_end);
+        keys(&mut ed, "c-bksp");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            format!("one  [label] {url} three four")
+        );
+        assert_eq!(url::urls(&[&ed.lines[0].text])[0].text, url);
+        // In a note too.
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(raw.clone().into_bytes());
+        keys(&mut ed, "f9");
+        ed.note.as_mut().unwrap().go_to(0, open);
+        keys(&mut ed, "c-del");
+        assert_eq!(ed.note().unwrap().lines()[0], after.as_bytes());
+        ed.note.as_mut().unwrap().go_to(0, url_end);
+        keys(&mut ed, "c-bksp");
+        assert_eq!(
+            ed.note().unwrap().lines()[0],
+            format!("one  [label] {url} four").as_bytes()
+        );
+        assert_eq!(url::urls(ed.note().unwrap().lines())[0].text, url);
+    }
+
+    #[test]
+    fn concealment_keeps_selection_moves_and_vertical_columns_display_mapped() {
+        let url = "https://a.example/x";
+        let raw = format!("A [label] {url} Z");
+        let label_end = raw.find(']').unwrap() + 1;
+        let close = label_end - 1;
+        let url_end = raw.find(url).unwrap() + url.len();
+        let mut ed = Editor::new();
+        ed.lines[0].text = raw.clone().into_bytes();
+        ed.set_pos(close);
+        keys(&mut ed, "f10 right");
+        assert_eq!(ed.pos(), url_end);
+        let row = &ed.window()[0];
+        assert_eq!(row.selected, Some(3 + close..3 + label_end));
+        // In a note: movement and the selected columns both skip the URL.
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(raw.clone().into_bytes());
+        keys(&mut ed, "f9");
+        ed.note.as_mut().unwrap().go_to(0, close);
+        keys(&mut ed, "f10 right");
+        assert_eq!(ed.note().unwrap().place(), (0, url_end));
+        assert!(ed
+            .note_selection()
+            .iter()
+            .any(|(row, cols)| *row == 0 && *cols == (close..label_end)));
+
+        // Moving down keeps the display column, not the source column.
+        let second = format!("[label] {url} Z");
+        let z = second.find('Z').unwrap();
+        let mut ed = Editor::new();
+        ed.lines[0].text = b"0123456789".to_vec();
+        keys(&mut ed, "end enter");
+        ed.lines[1].text = second.clone().into_bytes();
+        keys(&mut ed, "up");
+        ed.set_pos(8);
+        let before = ed.cursor_col();
+        keys(&mut ed, "down");
+        assert_eq!(ed.cursor_col(), before);
+        assert_eq!(ed.pos(), z);
+        keys(&mut ed, "up");
+        assert_eq!(ed.pos(), 8);
+        // In a note too.
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(format!("0123456789\r\n{second}").into_bytes());
+        keys(&mut ed, "f9");
+        ed.note.as_mut().unwrap().go_to(0, 8);
+        keys(&mut ed, "down");
+        assert_eq!(ed.note().unwrap().place(), (1, z));
+        assert_eq!(ed.note().unwrap().cursor_col(), 8);
     }
 
     #[test]
