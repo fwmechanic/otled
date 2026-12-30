@@ -22,13 +22,9 @@ pub const SKPLUS_NOTE_COLS: usize = 48;
 /// line that has more characters than this.
 pub const MARGIN: usize = 65;
 
-/// The most characters a line has. SKPlus's Notepad breaks a longer one in two
-/// when it opens the note ("Line too long - CR inserted").
-pub const MAX_LINE_CHARS: usize = 248;
-
-/// The most bytes a note has in the editor, CR LF between its lines counted.
-/// This is an editor limit, independent of the file format.
-pub const MAX_NOTE_BYTES: usize = 65_535;
+/// The most bytes a note has in the editor, CR LF between its lines counted:
+/// the new `.otl` format's field limit.
+pub const MAX_NOTE_BYTES: usize = crate::format::MAX_FIELD_BYTES;
 
 /// What SKPlus's Notepad holds: of a longer note it keeps the first 8192 bytes
 /// once the note's window has been opened there.
@@ -41,8 +37,7 @@ const LINE_END: &[u8] = b"\r\n";
 pub(crate) enum Step {
     ReadOnly,
     Done,
-    /// The key would have made a line, or the note, longer than it can be.
-    LineFull,
+    /// The key would have made the note longer than it can be.
     NoteFull,
     /// The key was taken, and the note is now longer than SKPlus's Notepad holds.
     BeyondSkplus,
@@ -81,6 +76,8 @@ pub struct Note {
     /// The changes made to the note, for `a-bksp` and `as-bksp`. The note's
     /// headline keeps them while the window is closed.
     history: History<u8>,
+    /// Show every link in full, or hide the URL after `[label]`.
+    reveal: bool,
 }
 
 #[derive(Default)]
@@ -90,8 +87,6 @@ pub struct NoteSpans {
     pub wiki: Vec<Vec<Range<usize>>>,
     pub unmade: Vec<Vec<Range<usize>>>,
 }
-
-pub(crate) type PreparedLinks = (Vec<Vec<u8>>, Range<(usize, usize)>);
 
 impl Note {
     /// Open a headline's note, or a new one for a headline without: the cursor at
@@ -110,6 +105,7 @@ impl Note {
             cols: 1,
             changed: false,
             edited: false,
+            reveal: false,
         };
         note.set_size(rows, cols);
         note
@@ -127,17 +123,78 @@ impl Note {
         self.history.key();
         self.row = row.min(self.lines.len() - 1);
         // Keep virtual columns on short lines and reach real matches beyond
-        // the normal editing limit in imported notes.
+        // the note's byte limit
         self.col = col;
         self.clamp_column();
         self.follow();
     }
 
     fn clamp_column(&mut self) {
-        self.col = self.col.min(self.lines[self.row].len().max(MAX_LINE_CHARS));
+        let limit = self.lines[self.row].len().max(MAX_NOTE_BYTES);
+        self.col = self.conceal(self.row).normalize(self.col.min(limit));
+    }
+
+    pub(crate) fn set_reveal(&mut self, reveal: bool) {
+        self.reveal = reveal;
+        self.clamp_column();
+        self.follow();
+    }
+
+    fn conceal(&self, row: usize) -> url::Conceal {
+        url::Conceal::of(&self.lines[row], self.reveal)
+    }
+
+    fn display_col(&self) -> usize {
+        self.conceal(self.row).to_display(self.col)
     }
 
     /// Reverse replaces a span of the current line without moving the cursor.
+    /// The row and link under the cursor, if any.
+    pub(crate) fn link_at_cursor(&self) -> Option<(usize, Url)> {
+        self.urls()
+            .into_iter()
+            .find(|u| u.at(self.row, self.col) && u.parts.len() == 1)
+            .map(|u| (self.row, u))
+    }
+
+    /// Remove a labeled link's brackets and URL, leaving its label as text.
+    pub(crate) fn unlink_at_cursor(&mut self) -> bool {
+        let Some((label, part)) = self.urls().into_iter().find_map(|u| {
+            if !u.at(self.row, self.col) || u.parts.len() != 1 {
+                return None;
+            }
+            Some((u.label?, u.parts[0].1.clone()))
+        }) else {
+            return false;
+        };
+        let open = label.at.1.start;
+        let close = label.at.1.end - 1;
+        let end = part.end;
+        self.change(|note| {
+            let line = &mut note.lines[note.row];
+            line.drain(close..end);
+            line.remove(open);
+            note.col = open;
+        });
+        true
+    }
+
+    /// Replace the URL of a labeled link, keeping its label and cursor.
+    pub(crate) fn replace_link_target(
+        &mut self,
+        row: usize,
+        range: Range<usize>,
+        with: &[u8],
+    ) -> bool {
+        if row >= self.lines.len() || range.end > self.lines[row].len() || with.is_empty() {
+            return false;
+        }
+        self.change(|note| {
+            note.lines[row].splice(range, with.iter().copied());
+        });
+        true
+    }
+
     pub(crate) fn overwrite(&mut self, start: usize, with: &[u8]) {
         self.edited = false;
         self.history.key();
@@ -162,15 +219,21 @@ impl Note {
         let mut offset = 0;
         let mut count = 0;
         let mut step = Step::Done;
+        let mut targets = url::target_spans(&self.lines);
         'rows: for (row, line) in self.lines.iter_mut().enumerate() {
             if row >= start.0 {
                 let mut from = if row == start.0 { start.1 } else { 0 };
                 while let Some(col) = matcher.find(line, from, Direction::Forward) {
                     let end = col + len;
+                    if targets[row]
+                        .iter()
+                        .any(|span| col < span.end && span.start < end)
+                    {
+                        from = col + 1;
+                        continue;
+                    }
                     let next_size = size - len + with.len();
-                    if line.len() - len + with.len() > MAX_LINE_CHARS.max(line.len()) {
-                        step = Step::LineFull;
-                    } else if next_size > MAX_NOTE_BYTES {
+                    if next_size > MAX_NOTE_BYTES {
                         step = Step::NoteFull;
                     }
                     if step != Step::Done {
@@ -195,6 +258,15 @@ impl Note {
                     ) {
                         self.edited = true;
                         self.changed = true;
+                    }
+                    let delta = with.len() as isize - len as isize;
+                    if delta != 0 {
+                        for span in &mut targets[row] {
+                            if span.start >= end {
+                                span.start = (span.start as isize + delta).max(0) as usize;
+                                span.end = (span.end as isize + delta).max(0) as usize;
+                            }
+                        }
                     }
                     count += 1;
                     size = next_size;
@@ -325,7 +397,7 @@ impl Note {
     }
 
     pub fn cursor_col(&self) -> usize {
-        self.col - self.left
+        self.display_col().saturating_sub(self.left)
     }
 
     /// The window's rows from the top, without trailing spaces; fewer than its
@@ -336,7 +408,9 @@ impl Note {
             .skip(self.top)
             .take(self.rows)
             .map(|line| {
-                let shown: String = line
+                let conceal = url::Conceal::of(line, self.reveal);
+                let shown: String = conceal
+                    .display()
                     .iter()
                     .skip(self.left)
                     .take(self.cols)
@@ -352,13 +426,12 @@ impl Note {
         url::urls(&self.lines)
     }
 
-    /// The URL the cursor is on, if it is on one.
+    /// The URL the cursor is on, if it is on one or on its label.
     pub fn url_at_cursor(&self) -> Option<String> {
-        let on = |url: &Url| {
-            let mut parts = url.parts.iter();
-            parts.any(|(row, cols)| *row == self.row && cols.contains(&self.col))
-        };
-        self.urls().into_iter().find(on).map(|url| url.text)
+        self.urls()
+            .into_iter()
+            .find(|url| url.at(self.row, self.col))
+            .map(|url| url.text)
     }
 
     /// The WikiWord that the cursor is in or right behind, if it is at one
@@ -378,7 +451,7 @@ impl Note {
             .partition(|(row, at)| is_name(&self.lines[*row][at.clone()]));
         NoteSpans {
             has_links: !urls.is_empty(),
-            links: self.in_window(urls.into_iter().flat_map(|u| u.parts)),
+            links: self.in_window(urls.into_iter().flat_map(|u| u.spans())),
             wiki: self.in_window(known.into_iter()),
             unmade: self.in_window(unknown.into_iter()),
         }
@@ -396,6 +469,9 @@ impl Note {
             if !(self.top..self.top + rows).contains(&row) {
                 continue;
             }
+            let Some(cols) = url::Conceal::of(&self.lines[row], self.reveal).map_range(cols) else {
+                continue;
+            };
             if let Some(cols) = window_span(cols, self.left, self.cols) {
                 links[row - self.top].push(cols);
             }
@@ -483,8 +559,8 @@ impl Note {
     }
 
     /// Do what a key says. If the text comes out other than it was, the note has
-    /// changed; if a line or the note comes out longer than it can be, the key
-    /// is refused and nothing has happened.
+    /// changed; if the note comes out longer than it can be, the key is refused
+    /// and nothing has happened.
     fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
         self.try_change(|note| {
             change(note);
@@ -497,9 +573,7 @@ impl Note {
         let result = change(self);
         let changed = self.lines != before.lines;
         if let Err(step) = result.and_then(|()| {
-            if changed && !lines_fit(&before.lines, &self.lines) {
-                Err(Step::LineFull)
-            } else if changed && self.size() > MAX_NOTE_BYTES.max(before.size()) {
+            if changed && self.size() > MAX_NOTE_BYTES.max(before.size()) {
                 Err(Step::NoteFull)
             } else {
                 Ok(())
@@ -578,8 +652,16 @@ impl Note {
         match command {
             Command::PreviousLine => self.row = self.row.saturating_sub(1),
             Command::NextLine => self.row = (self.row + 1).min(last),
-            Command::PreviousChar => self.col = self.col.saturating_sub(1),
-            Command::NextChar => self.col += 1,
+            Command::PreviousChar => {
+                let conceal = self.conceal(self.row);
+                let display = conceal.to_display(self.col).saturating_sub(1);
+                self.col = conceal.normalize(conceal.to_source(display));
+            }
+            Command::NextChar => {
+                let conceal = self.conceal(self.row);
+                let display = conceal.to_display(self.col) + 1;
+                self.col = conceal.normalize(conceal.to_source(display));
+            }
             Command::PreviousWord => self.word_left(),
             Command::NextWord => self.word_right(),
             Command::StartOfLine => self.col = 0,
@@ -632,10 +714,29 @@ impl Note {
                 let line = &self.lines[self.row];
                 let at = self.col.min(line.len());
                 let from = crate::word::previous(line, at).unwrap_or(0);
-                if from < at {
+                let conceal = self.conceal(self.row);
+                if from < at
+                    && !conceal.is_hidden(from)
+                    && !conceal.is_hidden(at.saturating_sub(1))
+                    && !line[from..at].contains(&b'[')
+                {
                     self.delete_from(from, at);
+                    self.col = from;
+                } else if conceal.hidden_around(at.saturating_sub(1)).is_some() {
+                    // Backing over the hidden URL would take the link apart:
+                    // act on the text before its label instead.
+                    if let Some(label) = url::urls(&[line]).iter().find_map(|u| {
+                        let label = u.label.as_ref()?;
+                        (u.parts.len() == 1 && u.parts[0].1.end == at).then_some(label)
+                    }) {
+                        let end = label.at.1.start;
+                        let start = crate::word::previous(line, end).unwrap_or(0);
+                        if start < end && !conceal.is_hidden(start) {
+                            self.delete_from(start, end);
+                            self.col = start;
+                        }
+                    }
                 }
-                self.col = from;
             }
             Command::DeleteWord => self.delete_word(),
             // The line goes, and the cursor to the start of the one that takes
@@ -673,10 +774,11 @@ impl Note {
             self.top = self.row - last_row;
         }
         let last_col = self.cols - 1;
-        if self.col < self.left {
-            self.left = self.col;
-        } else if self.col > self.left + last_col {
-            self.left = self.col - last_col;
+        let col = self.display_col();
+        if col < self.left {
+            self.left = col;
+        } else if col > self.left + last_col {
+            self.left = col - last_col;
         }
     }
 
@@ -685,9 +787,10 @@ impl Note {
     /// The start of the word the cursor is in or after. With no word before the
     /// cursor on its line: the end of the line above.
     fn word_left(&mut self) {
-        let line = &self.lines[self.row];
-        if let Some(pos) = crate::word::previous(line, self.col) {
-            self.col = pos;
+        let conceal = self.conceal(self.row);
+        let display = conceal.to_display(self.col);
+        if let Some(pos) = crate::word::previous(conceal.display(), display) {
+            self.col = conceal.normalize(conceal.to_source(pos));
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.lines[self.row].len();
@@ -700,14 +803,17 @@ impl Note {
     /// word. From the end of a line or beyond it: the first word of the lines
     /// below, or the end of the note if they have none.
     fn word_right(&mut self) {
-        let line = &self.lines[self.row];
-        if self.col < line.len() {
-            self.col = crate::word::next(line, self.col);
+        let conceal = self.conceal(self.row);
+        let display = conceal.to_display(self.col);
+        if display < conceal.display().len() {
+            let pos = crate::word::next(conceal.display(), display);
+            self.col = conceal.normalize(conceal.to_source(pos));
             return;
         }
         for row in self.row + 1..self.lines.len() {
-            if let Some(pos) = self.lines[row].iter().position(u8::is_ascii_alphanumeric) {
-                (self.row, self.col) = (row, pos);
+            let conceal = self.conceal(row);
+            if let Some(pos) = conceal.display().iter().position(u8::is_ascii_alphanumeric) {
+                (self.row, self.col) = (row, conceal.to_source(pos));
                 return;
             }
         }
@@ -728,6 +834,7 @@ impl Note {
     /// that happens every time.
     fn put(&mut self, byte: u8) -> Result<(), Step> {
         let col = self.col;
+        let after_link = self.conceal(self.row).hides_end(col);
         let line = &mut self.lines[self.row];
         if byte == b' ' && col >= line.len() {
             self.col += 1;
@@ -736,8 +843,16 @@ impl Note {
         if col > line.len() {
             line.resize(col, b' ');
         }
-        line.insert(col, byte);
-        self.col += 1;
+        if after_link && byte != b' ' && col <= line.len() {
+            // A letter typed just after a concealed link must not extend its
+            // URL; a space separates the new text from the link.
+            line.insert(col, b' ');
+            line.insert(col + 1, byte);
+            self.col += 2;
+        } else {
+            line.insert(col, byte);
+            self.col += 1;
+        }
         if self.col > MARGIN && self.lines[self.row].len() > MARGIN {
             self.wrap()?;
         }
@@ -809,10 +924,10 @@ impl Note {
     /// Text from the host's clipboard goes in at the cursor, whatever the typing
     /// mode. `pasted` are its lines: the first goes behind what is before the
     /// cursor on its line, and what was after the cursor follows the last. A
-    /// line that pasted text made longer than the margin is cut into lines
-    /// there, as `wrap` cuts a paragraph, but lines are never joined: the text
-    /// keeps its own. The cursor ends behind the pasted text. If a line or the
-    /// note comes out longer than it can be, nothing is pasted.
+    /// line that pasted text made longer than the margin is cut at its spaces,
+    /// as `wrap` cuts a paragraph, but lines are never joined: the text keeps
+    /// its own. The cursor ends behind the pasted text. If the note comes out
+    /// longer than it can be, nothing is pasted.
     pub(crate) fn paste(&mut self, pasted: &[Vec<u8>]) -> Step {
         self.edited = false;
         self.history.key();
@@ -828,11 +943,7 @@ impl Note {
         self.edited = false;
         self.history.key();
         let here = (self.row, self.col);
-        let prepared = self.link_lines(pasted, selected.clone());
-        let (pasted, range) = match &prepared {
-            Some((lines, range)) => (lines.as_slice(), range.clone()),
-            None => (pasted, selected.unwrap_or(here..here)),
-        };
+        let range = selected.unwrap_or(here..here);
         let (first, start) = range.start;
         let (last, end) = range.end;
         let tail = self.lines[last].len().saturating_sub(end);
@@ -863,71 +974,9 @@ impl Note {
         })
     }
 
-    /// Insert full-width addresses on their own rows. Work on CP437 bytes
-    /// after query review so surrounding text is never decoded a second time.
-    fn link_lines(
-        &self,
-        pasted: &[Vec<u8>],
-        selection: Option<Range<(usize, usize)>>,
-    ) -> Option<PreparedLinks> {
-        let here = self.place();
-        let range = selection.unwrap_or(here..here);
-        let (row, at) = range.start;
-        let mut full = false;
-        let prefix = &self.lines[row][..at.min(self.lines[row].len())];
-        if prefix.len() >= MAX_LINE_CHARS
-            || at == 0 && row > 0 && self.lines[row - 1].len() >= MAX_LINE_CHARS
-        {
-            let mut before: Vec<_> = self.lines[..row].iter().map(Vec::as_slice).collect();
-            if at > 0 {
-                before.push(prefix);
-            }
-            full = url::full_link(&before);
-        }
-        let wide = pasted.iter().enumerate().any(|(i, line)| {
-            let width = if i == 0 { at + line.len() } else { line.len() };
-            width >= MAX_LINE_CHARS
-                && (url::wide_address(line)
-                    || url::address_bytes(line.trim_ascii())
-                    || url::full_link(&[line]))
-        });
-        if (!full && !wide) || pasted.iter().all(Vec::is_empty) {
-            return None;
-        }
-        let mut lines = Vec::new();
-        if at > 0 {
-            lines.push(Vec::new());
-        }
-        for line in pasted {
-            full = url::append_line(&mut lines, line, full);
-        }
-        let (last, end) = range.end;
-        let tail = end < self.lines[last].len();
-        if full && (tail || self.lines.get(last + 1).is_some_and(|l| !l.is_empty())) {
-            lines.push(Vec::new());
-        }
-        if tail {
-            lines.push(Vec::new());
-        }
-        Some((lines, range))
-    }
-
     /// Terminal text wraps at the margin. Insert preserves exact lines.
     pub(crate) fn paste_terminal(&mut self, pasted: &[Vec<u8>]) -> Step {
-        let Some((lines, range)) = self.link_lines(pasted, None) else {
-            return self.paste(pasted);
-        };
-        self.edited = false;
-        self.history.key();
-        self.try_change(|note| {
-            note.col = range.start.1;
-            note.put_lines(&lines)
-        })
-    }
-
-    #[cfg(test)]
-    fn paste_long_url(&mut self, bytes: &[u8]) -> Step {
-        self.paste_terminal(&[bytes.to_vec()])
+        self.paste(pasted)
     }
 
     /// The same at the note's end, on a line of its own: after a last line that
@@ -938,15 +987,6 @@ impl Note {
         let own_line = self.lines[last].is_empty();
         let mut lines = Vec::new();
         if !own_line {
-            lines.push(Vec::new());
-        }
-        let before = &self.lines[..self.lines.len() - usize::from(own_line)];
-        if before
-            .last()
-            .is_some_and(|line| line.len() >= MAX_LINE_CHARS)
-            && url::full_link(&before.iter().map(Vec::as_slice).collect::<Vec<_>>())
-            && pasted.first().is_some_and(|line| !line.is_empty())
-        {
             lines.push(Vec::new());
         }
         lines.extend_from_slice(pasted);
@@ -967,18 +1007,41 @@ impl Note {
         let head = std::mem::take(line);
         let mut out = Wrapped::default();
         for (i, piece) in pasted.iter().enumerate() {
-            let mut text = if i == 0 { head.clone() } else { Vec::new() };
-            text.extend_from_slice(piece);
-            // The cursor's place: behind the last piece.
-            let mark = (i == last).then_some(text.len());
-            if i == last {
-                text.extend_from_slice(&tail);
-            }
-            // Only a line that got pasted text is cut at the margin.
-            if piece.is_empty() {
-                out.push(0, &text, mark)?;
+            let piece_tail: &[u8] = if i == last { &tail } else { &[] };
+            let apart = i == 0
+                && (paste_apart(piece, &head, piece_tail)
+                    || !piece.is_empty() && legacy_full_link(&head));
+            if apart {
+                if !head.is_empty() {
+                    out.push(0, &head, None)?;
+                    if legacy_full_link(&head) {
+                        out.push(0, &[], None)?;
+                    }
+                }
+                out.append(piece, (i == last).then_some(piece.len()), true)?;
+                if i == last && !tail.is_empty() {
+                    if out.lines.last().is_some_and(|line| legacy_full_link(line)) {
+                        out.push(0, &[], None)?;
+                    }
+                    out.push(0, &tail, None)?;
+                }
             } else {
-                out.append(&text, mark, true)?;
+                let mut text = if i == 0 { head.clone() } else { Vec::new() };
+                text.extend_from_slice(piece);
+                // The cursor's place: behind the last piece.
+                let mark = (i == last).then_some(text.len());
+                if i == last {
+                    text.extend_from_slice(&tail);
+                }
+                // Only a line that got pasted text is cut at the margin.
+                if piece.is_empty() {
+                    out.push(0, &text, mark)?;
+                } else {
+                    out.append(&text, mark, true)?;
+                }
+            }
+            if i < last && out.lines.last().is_some_and(|line| legacy_full_link(line)) {
+                out.push(0, &[], None)?;
             }
         }
         let (at, col) = out.place.expect("pasted cursor");
@@ -1040,26 +1103,112 @@ impl Note {
         let len = self.lines[self.row].len();
         if self.col > len {
             self.col -= 1;
-        } else if self.col > 0 {
-            self.col -= 1;
-            self.delete_from(self.col, self.col + 1);
-        } else if self.row > 0 {
-            let line = self.lines.remove(self.row);
-            self.line_out(self.row, true);
-            self.row -= 1;
-            self.col = self.lines[self.row].len();
-            self.lines[self.row].extend(line);
+            return;
         }
+        if self.col == 0 {
+            if self.row > 0 {
+                let line = self.lines.remove(self.row);
+                self.line_out(self.row, true);
+                self.row -= 1;
+                self.col = self.lines[self.row].len();
+                self.lines[self.row].extend(line);
+            }
+            return;
+        }
+        let pos = self.col;
+        let line = self.lines[self.row].clone();
+        let conceal = self.conceal(self.row);
+        let links = url::urls(&[&line]);
+        // Before the closing bracket with only one label character left:
+        // remove the whole label syntax, leaving the URL as it was.
+        if let Some(link) = links.iter().find(|u| {
+            u.label
+                .as_ref()
+                .is_some_and(|label| label.at.1.end == pos + 1 && label.text.chars().count() == 1)
+        }) {
+            let start = link.label.as_ref().unwrap().at.1.start;
+            let end = link.parts[0].1.start;
+            self.delete_from(start, end);
+            self.col = start;
+            return;
+        }
+        // Just after `[` or after the concealed URL: keep the link, act on
+        // the visible character before its label.
+        if let Some(label) = links.iter().find_map(|u| {
+            let label = u.label.as_ref()?;
+            (u.parts.len() == 1 && (u.parts[0].1.end == pos || label.at.1.start + 1 == pos))
+                .then_some(label)
+        }) {
+            let open = label.at.1.start;
+            let mut at = open.saturating_sub(1);
+            if open > 0 && line.get(at).is_some_and(u8::is_ascii_whitespace) {
+                if at > 0 && !line[at - 1].is_ascii_whitespace() {
+                    at -= 1;
+                } else if at == 0 {
+                    return;
+                }
+            }
+            if open > 0 && !conceal.is_hidden(at) {
+                self.delete_from(at, at + 1);
+                self.col = pos.saturating_sub(1);
+            }
+            return;
+        }
+        let from = pos - 1;
+        if conceal.is_hidden(from) {
+            return;
+        }
+        self.delete_from(from, pos);
+        self.col = from;
     }
 
     /// `del`. At the end of a line or beyond it the next line joins this one at
     /// the cursor, the gap filled with spaces.
     fn delete(&mut self) {
-        if self.col < self.lines[self.row].len() {
-            self.delete_from(self.col, self.col + 1);
-        } else {
+        let len = self.lines[self.row].len();
+        if self.col >= len {
             self.join_next();
+            return;
         }
+        let pos = self.col;
+        let line = self.lines[self.row].clone();
+        let conceal = self.conceal(self.row);
+        let links = url::urls(&[&line]);
+        if let Some(link) = links.iter().find(|u| {
+            u.label.as_ref().is_some_and(|label| {
+                u.parts.len() == 1 && (label.at.1.start == pos || label.at.1.end - 1 == pos)
+            })
+        }) {
+            // Before `[` or before `]`: keep the link, remove the visible
+            // character after its URL.
+            let end = link.parts[0].1.end;
+            if end < len {
+                let at = if line[end].is_ascii_whitespace()
+                    && line.get(end + 1).is_some_and(|b| !b.is_ascii_whitespace())
+                {
+                    end + 1
+                } else {
+                    end
+                };
+                self.delete_from(at, at + 1);
+            }
+            return;
+        }
+        if let Some(link) = links.iter().find(|u| {
+            u.label
+                .as_ref()
+                .is_some_and(|label| label.at.1.start + 1 == pos && label.text.chars().count() == 1)
+        }) {
+            let start = link.label.as_ref().unwrap().at.1.start;
+            let end = link.parts[0].1.start;
+            self.delete_from(start, end);
+            self.col = start;
+            return;
+        }
+        if conceal.is_hidden(pos) {
+            return;
+        }
+        self.delete_from(pos, pos + 1);
     }
 
     /// Take characters out of the cursor's line.
@@ -1095,6 +1244,16 @@ impl Note {
             self.join_next();
             return;
         }
+        let conceal = self.conceal(self.row);
+        if conceal.is_hidden(pos)
+            || url::urls(&[line]).iter().any(|u| {
+                u.label
+                    .as_ref()
+                    .is_some_and(|label| label.at.1.start == pos || label.at.1.end - 1 == pos)
+            })
+        {
+            return;
+        }
         let mut end = pos + 1;
         if line[pos] != b' ' {
             while end < line.len() && line[end].is_ascii_alphanumeric() {
@@ -1104,8 +1263,44 @@ impl Note {
         while end < line.len() && line[end] == b' ' {
             end += 1;
         }
+        if conceal.is_hidden(end.saturating_sub(1)) {
+            return;
+        }
         self.delete_from(pos, end);
     }
+}
+
+/// Whether a pasted URL or labeled link would run into neighboring text and
+/// needs a line of its own.
+fn paste_apart(piece: &[u8], head: &[u8], tail: &[u8]) -> bool {
+    let links = url::urls(&[piece]);
+    if links.is_empty() {
+        return false;
+    }
+    let starts = links.iter().any(|url| {
+        url.parts[0].1.start == 0
+            || url
+                .label
+                .as_ref()
+                .is_some_and(|label| label.at.0 == 0 && label.at.1.start == 0)
+    });
+    let ends = links.iter().any(|url| {
+        url.parts
+            .last()
+            .is_some_and(|(row, cols)| *row + 1 == 1 && cols.end == piece.len())
+    });
+    (!head.is_empty() && starts && !head.last().is_some_and(u8::is_ascii_whitespace))
+        || (!tail.is_empty() && ends && !tail.first().is_some_and(u8::is_ascii_whitespace))
+}
+
+/// A line that looks like a piece of an old 248-byte cut URL and would be
+/// joined to the line after it.
+fn legacy_full_link(line: &[u8]) -> bool {
+    line.len() == url::LEGACY_CUT_LINE
+        && url::urls(&[line])
+            .last()
+            .and_then(|url| url.parts.last())
+            .is_some_and(|(row, cols)| *row == 0 && cols.end == line.len())
 }
 
 fn owned_lines(text: &[u8]) -> Vec<Vec<u8>> {
@@ -1127,25 +1322,6 @@ pub(crate) fn lines_of(text: &[u8]) -> Vec<&[u8]> {
 /// Where `what` starts in `text`, if it is there.
 fn find(text: &[u8], what: &[u8]) -> Option<usize> {
     text.windows(what.len()).position(|w| w == what)
-}
-
-// Imported overlong lines may survive an edit on another row or shrink
-// in place. Ignore an unchanged prefix and any shifted suffix.
-fn lines_fit(before: &[Vec<u8>], after: &[Vec<u8>]) -> bool {
-    if after.iter().all(|row| row.len() <= MAX_LINE_CHARS) {
-        return true;
-    }
-    let (prefix, suffix) = crate::matching_ends(before, after, PartialEq::eq);
-    let before = &before[prefix..before.len() - suffix];
-    let after = &after[prefix..after.len() - suffix];
-    after.iter().enumerate().all(|(i, line)| {
-        line.len() <= MAX_LINE_CHARS
-            || (before.len() == after.len() && line.len() <= before[i].len())
-            // Splitting a long line or deleting across a line break can
-            // leave an intact prefix or suffix of the original row.
-            || (i == 0 && before.first().is_some_and(|old| old.starts_with(line)))
-            || (i + 1 == after.len() && before.last().is_some_and(|old| old.ends_with(line)))
-    })
 }
 
 /// Collect only emitted rows. Wrapping a paste can exceed the note limit
@@ -1183,7 +1359,31 @@ impl Wrapped {
         let mut body = &text[indent..];
         let width = MARGIN.saturating_sub(indent);
         while body.len() > width {
-            let space = |&i: &usize| body[i] == b' ';
+            // A labeled link stays together: no break inside `[label]` or
+            // between its closing bracket and URL.
+            let links = if body.contains(&b'[') {
+                url::urls(&[body])
+            } else {
+                Vec::new()
+            };
+            let protected = |at: usize| {
+                links.iter().any(|link| {
+                    let Some(label) = &link.label else {
+                        return false;
+                    };
+                    let (row, cols) = &label.at;
+                    if *row != 0 {
+                        return false;
+                    }
+                    if cols.contains(&at) {
+                        return true;
+                    }
+                    link.parts.first().is_some_and(|(target_row, target)| {
+                        *target_row == 0 && at >= cols.end && at < target.start
+                    })
+                })
+            };
+            let space = |&i: &usize| body[i] == b' ' && !protected(i);
             let Some(at) = (1..=width)
                 .rev()
                 .find(space)
@@ -1201,11 +1401,6 @@ impl Wrapped {
                 break;
             }
             self.push(indent, &body[..at], mark.filter(|&pos| pos <= indent + at))?;
-            // Wrapping removes the space that separated this URL from
-            // the next word. A full row otherwise implies continuation.
-            if paste && indent == 0 && at == MAX_LINE_CHARS && url::full_link(&[&body[..at]]) {
-                self.push(0, &[], None)?;
-            }
             mark = mark
                 .filter(|&pos| pos > indent + at)
                 .map(|pos| indent + pos.saturating_sub(indent + after));
@@ -1393,46 +1588,34 @@ mod tests {
         assert_eq!(text(&para), format!("{address}\r\nmid next line"));
     }
 
-    /// A line takes 248 characters, as in SKPlus's Notepad, and a note 65535
-    /// bytes, as the editor does; a key that would go beyond is refused and changes
-    /// nothing.
+    /// A new note line can grow past 248 characters, wrapped only at the
+    /// margin, while the note keeps to its byte limit; a key that would go
+    /// beyond the note is refused and changes nothing.
     #[test]
     fn what_a_note_holds() {
+        // An unbroken line grows past 248 characters up to the note's limit.
         let mut line = note(b"");
-        let typed = keys(
-            &mut line,
-            &format!("text:{}", "x".repeat(MAX_LINE_CHARS + 1)),
-        );
-        assert!(typed[..MAX_LINE_CHARS].iter().all(|s| *s == Step::Done));
-        assert_eq!(typed[MAX_LINE_CHARS], Step::LineFull);
-        assert_eq!(text(&line).len(), MAX_LINE_CHARS);
-        assert_eq!(line.line_and_col(), (1, MAX_LINE_CHARS + 1));
-        // A space typed at the cursor's farthest place leaves it there.
-        let mut wide = note(b"");
-        keys(&mut wide, &"right ".repeat(MAX_LINE_CHARS + 2));
-        assert_eq!(wide.line_and_col(), (1, MAX_LINE_CHARS + 1));
-        assert_eq!(keys(&mut wide, "space"), [Step::Done]);
-        assert_eq!(wide.line_and_col(), (1, MAX_LINE_CHARS + 1));
-        assert_eq!(keys(&mut wide, "text:x"), [Step::LineFull]);
-        assert_eq!(wide.bytes(), None);
-        // Two lines too long together do not join.
-        let mut two = note(&[&[b'x'; 200][..], b"\r\n", &[b'y'; 49]].concat());
-        assert_eq!(keys(&mut two, "end del"), [Step::Done, Step::LineFull]);
-        assert_eq!(two.lines.len(), 2);
+        let long = "x".repeat(300);
         assert_eq!(
-            keys(&mut two, "c-y end del"),
-            [Step::Done, Step::Done, Step::Done]
+            keys(&mut line, &format!("text:{long}")),
+            vec![Step::Done; 300]
         );
-        assert_eq!(two.lines.len(), 1);
+        assert_eq!(text(&line), long);
+        assert_eq!(line.line_and_col(), (1, 301));
+        // The cursor may stand beyond a shorter line's end, up to the note's
+        // byte limit, and typing pads with spaces.
+        let mut short = note(b"x");
+        short.go_to(0, 10);
+        assert_eq!(short.line_and_col(), (1, 11));
+        keys(&mut short, "text:y");
+        assert_eq!(text(&short), format!("x{}y", " ".repeat(9)));
+        let mut wide = note(b"");
+        wide.go_to(0, MAX_NOTE_BYTES + 5);
+        assert_eq!(wide.line_and_col(), (1, MAX_NOTE_BYTES + 1));
 
-        // A line of 61 characters and 1023 of 62 are 65533 bytes with the CR LF
-        // between them.
-        let mut full = vec![b'z'; 61];
-        for _ in 0..1023 {
-            full.extend_from_slice(b"\r\n");
-            full.extend_from_slice(&[b'z'; 62]);
-        }
-        let mut big = note(&full);
+        // A note of MAX_NOTE_BYTES - 2 bytes takes two more characters, and
+        // then no more; two characters fewer make room for a new line.
+        let mut big = note(&vec![b'z'; MAX_NOTE_BYTES - 2]);
         assert_eq!(keys(&mut big, "text:ab"), [Step::Done, Step::Done]);
         assert_eq!(
             keys(&mut big, "text:c enter"),
@@ -1440,12 +1623,12 @@ mod tests {
         );
         assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
         assert_eq!(big.line_and_col(), (1, 3));
-        // Two characters fewer, and the two bytes of a new line fit.
         assert_eq!(
             keys(&mut big, "bksp bksp enter"),
             [Step::Done, Step::Done, Step::Done]
         );
         assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
+        assert_eq!(big.line_and_col(), (2, 1));
     }
 
     #[test]
@@ -1455,65 +1638,94 @@ mod tests {
         assert!(wrapped.lines.iter().map(Vec::capacity).sum::<usize>() <= 20_000);
         let mut n = note(b"keep");
         let before = n.clone();
-        assert_eq!(n.paste(&[b"a ".repeat(40_000)]), Step::NoteFull);
+        assert_eq!(n.paste(&[b"a ".repeat(80_000)]), Step::NoteFull);
         assert_eq!(n, before);
         assert_eq!(n.history.count(), 0);
     }
 
     #[test]
-    fn full_width_addresses_keep_both_neighbors() {
-        for n in [248, 496] {
-            let link = format!("https://{}", "a".repeat(n - 8));
-            let mut n = note(b"tail");
-            assert_eq!(n.paste_long_url(link.as_bytes()), Step::Done);
+    fn a_legacy_full_line_stays_apart_from_a_pasted_line() {
+        let full = format!("https://{}", "x".repeat(240));
+        let other = "https://other.example";
+        let mut n = note(b"");
+        assert_eq!(
+            n.paste_terminal(&[full.as_bytes().to_vec(), other.as_bytes().to_vec()]),
+            Step::Done
+        );
+        let urls = n.urls();
+        assert_eq!(
+            urls.iter().map(|url| url.text.as_str()).collect::<Vec<_>>(),
+            [full.as_str(), other]
+        );
+        // Appending to a line that is already a legacy full URL separates it.
+        let mut n = note(full.as_bytes());
+        keys(&mut n, "end");
+        assert_eq!(n.paste_terminal(&[b"more text".to_vec()]), Step::Done);
+        assert_eq!(n.urls()[0].text, full);
+    }
+
+    #[test]
+    fn long_urls_stay_on_one_line_and_keep_both_neighbors() {
+        for width in [248, 300, 496] {
+            let link = format!("https://{}", "a".repeat(width - 8));
+            let mut n = note(b"");
+            assert_eq!(n.paste_terminal(&[link.as_bytes().to_vec()]), Step::Done);
+            assert_eq!(n.lines, [link.as_bytes().to_vec()]);
             assert_eq!(n.urls()[0].text, link);
-            assert_eq!(n.lines.last().unwrap(), b"tail");
-            let mut n = note(b"prefix\r\nafter");
-            keys(&mut n, "end");
-            n.paste_long_url(link.as_bytes());
-            assert_eq!(n.urls()[0].text, link);
+            assert_eq!(n.line_and_col(), (1, link.len() + 1));
+            let mut end = note(b"tail");
+            assert_eq!(end.paste_at_end(&pasted(&link)), (Step::Done, 1));
+            assert_eq!(text(&end), format!("tail\r\n{link}"));
+            assert_eq!(end.urls()[0].text, link);
         }
     }
 
     #[test]
     fn both_clipboards_protect_links_and_preserve_neighboring_text() {
-        let short = format!("https://{}", "a".repeat(236));
-        let full = format!("{short}abcd");
-        let mut n = note(b"See \r\ntail");
-        keys(&mut n, "end");
-        assert_eq!(n.paste_text(&pasted(&short), None), Step::Done);
-        assert_eq!(n.urls()[0].text, short);
-        assert_eq!(n.lines.last().unwrap(), b"tail");
-
-        let mut n = note(format!("{full}\r\n").as_bytes());
-        keys(&mut n, "down");
+        let short = format!("https://{}", "a".repeat(60));
+        let mut n = note(b"See tail");
         assert_eq!(
-            n.paste_text(&pasted(&format!("a\tb\n{full}")), None),
+            n.paste_text(&pasted(&short), Some((0, 4)..(0, 8))),
             Step::Done
         );
-        assert_eq!(
-            n.urls().iter().map(|u| &u.text).collect::<Vec<_>>(),
-            [&full, &full]
-        );
-        assert_eq!(n.lines[2], b"a\tb");
+        assert_eq!(text(&n), format!("See {short}"));
+        assert_eq!(n.urls()[0].text, short);
 
+        let long = format!("https://{}", "a".repeat(300));
         let mut n = note(b"");
         let prose = "two ".repeat(100);
         assert_eq!(
-            n.paste_terminal(&pasted(&format!("{full}\n{prose}"))),
+            n.paste_terminal(&pasted(&format!("{long}\n{prose}"))),
             Step::Done
         );
-        assert_eq!(n.urls()[0].text, full);
-        assert!(n.lines[1].is_empty());
-        assert!(n.lines[2..].iter().all(|l| l.len() <= MAX_LINE_CHARS));
+        assert_eq!(n.urls()[0].text, long);
+        assert_eq!(n.lines[0], long.as_bytes());
+        assert!(n.lines[1..].iter().all(|l| l.len() <= MARGIN));
         assert_eq!(
-            n.lines[2..]
+            n.lines[1..]
                 .iter()
                 .flatten()
                 .filter(|&&b| b == b'w')
                 .count(),
             100
         );
+
+        // A labeled link stays together when prose is wrapped at the margin.
+        let label = format!("[{}]", "l".repeat(20));
+        let url = format!("https://a.example/{}", "x".repeat(220));
+        let mut n = note(b"");
+        assert_eq!(
+            n.paste_terminal(&pasted(&format!("{label} {url} next word"))),
+            Step::Done
+        );
+        assert_eq!(text(&n), format!("{label} {url}\r\nnext word"));
+        let links = n.urls();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].label.as_ref().map(|l| l.text.as_str()),
+            Some("l".repeat(20).as_str())
+        );
+        assert_eq!(links[0].text, url);
     }
 
     #[test]
@@ -1521,7 +1733,10 @@ mod tests {
         let mut n = note(b"");
         keys(&mut n, "right right right");
         let long = format!("https://{}", "a".repeat(MAX_NOTE_BYTES));
-        assert_eq!(n.paste_long_url(long.as_bytes()), Step::NoteFull);
+        assert_eq!(
+            n.paste_terminal(&[long.as_bytes().to_vec()]),
+            Step::NoteFull
+        );
         assert_eq!(n.line_and_col(), (1, 4));
         assert!(!n.changed());
     }
@@ -1548,7 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_rows_do_not_lend_space_to_neighbors() {
+    fn imported_long_lines_grow_and_shrink_up_to_the_note_limit() {
         let mut split = note(&[b'q'; 300]);
         keys(&mut split, "end left enter");
         assert_eq!(split.lines[0].len(), 299);
@@ -1558,31 +1773,42 @@ mod tests {
             long.paste_text(&pasted("z"), Some((0, 0)..(0, 2))),
             Step::Done
         );
+        assert_eq!(long.lines[0].len(), 255);
         keys(&mut long, "end");
         assert_eq!(long.paste_text(&pasted("\n"), None), Step::Done);
         assert_eq!(long.lines[0].len(), 255);
-        let mut n = note(&[&[b'x'; 248][..], b"abcdefgh\r\n", &[b'y'; 248]].concat());
-        keys(&mut n, "end left del");
-        assert_eq!(&n.lines[0][248..], b"abcdefg");
+        let add = "y".repeat(100);
+        assert_eq!(long.paste_terminal(&[add.as_bytes().to_vec()]), Step::Done);
+        assert_eq!(long.lines[1].len(), 100);
+        // A line at the note's limit can shrink but not grow.
+        let mut full = note(&[b'x'; MAX_NOTE_BYTES]);
+        let options = Default::default();
         assert_eq!(
-            keys(&mut n, "down end a b")[2..],
-            [Step::LineFull, Step::LineFull]
-        );
-        assert_eq!(
-            n.replace(
-                (1, 247),
+            full.replace(
+                (0, 0),
                 Matcher {
-                    what: b"y",
-                    options: &Default::default()
+                    what: b"x",
+                    options: &options,
                 },
-                b"bb",
+                b"xx",
                 false
-            )
-            .0,
-            Step::LineFull
+            ),
+            (Step::NoteFull, 0)
         );
-        assert_eq!(n.paste(&[b"z".to_vec()]), Step::LineFull);
-        assert_eq!(n.lines[1].len(), 248);
+        assert_eq!(full.lines[0].len(), MAX_NOTE_BYTES);
+        assert_eq!(
+            full.replace(
+                (0, 0),
+                Matcher {
+                    what: b"x",
+                    options: &options,
+                },
+                b"",
+                false
+            ),
+            (Step::Done, 1)
+        );
+        assert_eq!(full.lines[0].len(), MAX_NOTE_BYTES - 1);
     }
 
     fn pasted(text: &str) -> Vec<Vec<u8>> {
@@ -1733,38 +1959,83 @@ mod tests {
         );
     }
 
-    /// A pasted URL longer than a line goes on lines of its own, cut so that it
-    /// is read as one, and one `a-bksp` takes it back.
+    /// A pasted URL longer than a line stays on one line and is read as one;
+    /// one `a-bksp` takes it back.
     #[test]
-    fn a_long_url_is_cut_into_lines() {
+    fn a_long_url_stays_on_one_line() {
         let long = format!("https://a.example/{}", "x".repeat(500));
         let mut lines = note(b"");
-        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
-        let sizes = |note: &Note| note.lines().iter().map(Vec::len).collect::<Vec<_>>();
-        assert_eq!(sizes(&lines), [248, 248, long.len() - 496]);
+        assert_eq!(
+            lines.paste_terminal(&[long.as_bytes().to_vec()]),
+            Step::Done
+        );
+        assert_eq!(lines.lines(), &[long.as_bytes().to_vec()]);
         assert_eq!(lines.urls().len(), 1);
         assert_eq!(lines.urls()[0].text, long);
-        assert_eq!(lines.line_and_col(), (3, long.len() - 496 + 1));
+        assert_eq!(lines.line_and_col(), (1, long.len() + 1));
         assert_eq!(keys(&mut lines, "a-bksp"), [Step::Done]);
         assert_eq!(text(&lines), "");
 
-        // In the middle of a line: what is before the cursor stays, what is
-        // after it follows on a line of its own.
+        // In the middle of a line it goes on a line of its own, so neither
+        // neighbor runs into the address.
         let mut lines = note(b"before after");
         keys(&mut lines, "c-f");
-        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
-        assert_eq!(sizes(&lines), [7, 248, 248, long.len() - 496, 5]);
-        assert_eq!(lines.lines()[0], b"before ");
-        assert_eq!(lines.lines()[4], b"after");
+        assert_eq!(
+            lines.paste_terminal(&[long.as_bytes().to_vec()]),
+            Step::Done
+        );
+        assert_eq!(text(&lines), format!("before \r\n{long}\r\nafter"));
         assert_eq!(lines.urls()[0].text, long);
         // At a line's start it goes before the line, at its end after it.
         let mut lines = note(b"text");
-        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
-        assert_eq!(sizes(&lines), [248, 248, long.len() - 496, 4]);
+        assert_eq!(
+            lines.paste_terminal(&[long.as_bytes().to_vec()]),
+            Step::Done
+        );
+        assert_eq!(text(&lines), format!("{long}\r\ntext"));
+        assert_eq!(lines.urls()[0].text, long);
         let mut lines = note(b"text");
         keys(&mut lines, "end");
-        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
-        assert_eq!(sizes(&lines), [4, 248, 248, long.len() - 496]);
+        assert_eq!(
+            lines.paste_terminal(&[long.as_bytes().to_vec()]),
+            Step::Done
+        );
+        assert_eq!(text(&lines), format!("text\r\n{long}"));
+        assert_eq!(lines.urls()[0].text, long);
+    }
+
+    #[test]
+    fn a_long_labelled_link_keeps_the_label_with_its_url() {
+        let url = format!("https://a.example/{}", "x".repeat(300));
+        let mut lines = note(b"");
+        assert_eq!(
+            lines.paste_terminal(&pasted(&format!("[long] {url}"))),
+            Step::Done
+        );
+        assert_eq!(text(&lines), format!("[long] {url}"));
+        let links = lines.urls();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].text, url);
+        assert_eq!(
+            links[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("long")
+        );
+
+        let label = format!("[{}]", "l".repeat(20));
+        let url = format!("https://a.example/{}", "x".repeat(220));
+        let mut lines = note(b"");
+        assert_eq!(
+            lines.paste_terminal(&pasted(&format!("{label} {url}"))),
+            Step::Done
+        );
+        assert_eq!(text(&lines), format!("{label} {url}"));
+        let links = lines.urls();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].text, url);
+        assert_eq!(
+            links[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("l".repeat(20).as_str())
+        );
     }
 
     /// A paste from the outline goes to the note's end, on a line of its own.
@@ -1784,20 +2055,18 @@ mod tests {
         let mut cut = note(b"start");
         assert_eq!(cut.paste_at_end(&pasted(words.trim_end())), (Step::Done, 3));
         assert_eq!(text(&cut).lines().count(), 4);
-        // A word too long for a line, or more than the note holds: nothing.
-        let mut full = vec![b'z'; 61];
-        for _ in 0..1023 {
-            full.extend_from_slice(b"\r\n");
-            full.extend_from_slice(&[b'z'; 62]);
-        }
-        let mut big = note(&full);
-        assert_eq!(big.paste_at_end(&pasted("ab")).0, Step::NoteFull);
-        assert_eq!(
-            big.paste_at_end(&pasted(&"w".repeat(249))).0,
-            Step::LineFull
-        );
-        assert_eq!(text(&big).len(), full.len());
+        // More than the note holds: nothing.
+        let mut big = note(&vec![b'z'; MAX_NOTE_BYTES - 2]);
+        assert_eq!(big.paste_at_end(&pasted("abc")).0, Step::NoteFull);
+        assert_eq!(text(&big).len(), MAX_NOTE_BYTES - 2);
         assert!(!big.changed());
+        // A word past 248 characters goes in whole.
+        let mut roomy = note(b"");
+        assert_eq!(
+            roomy.paste_at_end(&pasted(&"w".repeat(249))),
+            (Step::Done, 1)
+        );
+        assert_eq!(text(&roomy), "w".repeat(249));
         // Beyond what SKPlus's Notepad holds, it says so.
         let mut near = note(&[&[b'z'; 62][..]; 128].join(&b"\r\n"[..]));
         assert_eq!(near.paste_at_end(&pasted("abc")), (Step::BeyondSkplus, 1));
@@ -2012,10 +2281,6 @@ mod tests {
                 note.set_size(3, 9);
             }
             let mut typed = Vec::new();
-            // What the note may have grown to: each key adds a few characters at
-            // most (a tab the most), a paste its text and, where its lines are
-            // cut at the margin, the spaces each of them starts with.
-            let mut room = given.len();
             for _ in 0..300 {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
@@ -2030,9 +2295,7 @@ mod tests {
                     ];
                     typed.push("(a paste)");
                     note.paste(&pasted(PASTES[(seed >> 20) as usize % PASTES.len()]));
-                    room += 14 * (MAX_LINE_CHARS + 2);
                 }
-                room += 100;
                 let said = typed.join(" ");
                 assert!(
                     note.previous.0 < note.lines.len(),
@@ -2043,7 +2306,7 @@ mod tests {
                     "the cursor is below the note after {said}"
                 );
                 assert!(
-                    note.col <= MAX_LINE_CHARS,
+                    note.col <= MAX_NOTE_BYTES,
                     "the cursor is too far right after {said}"
                 );
                 assert!(
@@ -2056,8 +2319,11 @@ mod tests {
                 );
                 assert!(note.top <= note.row && note.left <= note.col, "{said}");
                 let longest = note.lines.iter().map(Vec::len).max().unwrap();
-                assert!(longest <= MAX_LINE_CHARS, "a line too long after {said}");
-                assert!(note.size() <= room, "it grew too fast after {said}");
+                assert!(longest <= MAX_NOTE_BYTES, "a line too long after {said}");
+                assert!(
+                    note.size() <= MAX_NOTE_BYTES,
+                    "it grew too fast after {said}"
+                );
             }
             let said = typed.join(" ");
             while keys(&mut note, "as-bksp") != [Step::NothingToRedo] {}

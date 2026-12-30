@@ -446,6 +446,15 @@ impl Editor {
         }
     }
 
+    /// The hidden URL of a concealed link holding a place, if any.
+    fn hidden_span_at(&self, place: Place) -> Option<Range<usize>> {
+        let line = match place.note {
+            Some(row) => self.note.as_ref()?.lines().get(row)?,
+            None => self.lines.get(place.head)?.text.as_slice(),
+        };
+        url::Conceal::of(line, self.reveal).hidden_around(place.at)
+    }
+
     pub(super) fn find_direction(&mut self, direction: Direction) -> Outcome {
         if self.current().is_none() {
             return Outcome::NoSearchText;
@@ -498,16 +507,33 @@ impl Editor {
         let Some(term) = &self.search.last_find else {
             return Outcome::NoSearchText;
         };
-        let source = if direction == Direction::Forward {
-            source.next()
-        } else {
-            source
-        };
         let options = &self.search.options;
-        let found = self.find_in(source, direction, |line, at| match term {
-            FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
-            FindTerm::Regex(term) => term.find(line, at, direction),
-        });
+        let found = loop {
+            let from = if direction == Direction::Forward {
+                source.next()
+            } else {
+                source
+            };
+            let found = self.find_in(from, direction, None, |line, at| match term {
+                FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
+                FindTerm::Regex(term) => term.find(line, at, direction),
+            });
+            match found.and_then(|place| self.hidden_span_at(place).map(|range| (place, range))) {
+                Some((place, range)) => {
+                    // A match in a hidden URL is not shown and cannot be
+                    // left by the same search: go past the whole link.
+                    source = Place {
+                        at: if direction == Direction::Forward {
+                            range.end.saturating_sub(1)
+                        } else {
+                            range.start
+                        },
+                        ..place
+                    };
+                }
+                None => break found,
+            }
+        };
         let (text, regex) = match term {
             FindTerm::Literal(what) => (crate::format::decode_bytes(what, "cp437"), false),
             FindTerm::Regex(term) => (term.pattern().to_owned(), true),
@@ -612,10 +638,8 @@ impl Editor {
         let range = self.note_range();
         if let Some(note) = &mut self.note {
             let result = note.paste_text(pasted, range);
-            match result {
-                Step::LineFull => return Outcome::NoteLineFull,
-                Step::NoteFull => return Outcome::NoteFull,
-                _ => {}
+            if result == Step::NoteFull {
+                return Outcome::NoteFull;
             }
             self.sync_open_note(false);
             self.finish_argument();

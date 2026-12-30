@@ -543,9 +543,6 @@ impl App {
             }
             Err(NotPasted::ReadOnly) => self.refuse_read_only(),
             Err(NotPasted::FieldFull(_)) => self.refuse("Paste too long"),
-            Err(NotPasted::LineFull) => self.refuse(format!(
-                "Not pasted: a word is longer than a note's line, {MAX_LINE_CHARS} characters"
-            )),
             Err(NotPasted::NoteFull) => {
                 self.refuse(format!("Not pasted: a note holds {MAX_NOTE_BYTES} bytes"))
             }
@@ -579,7 +576,10 @@ mod tests {
                 keys(&mut app, "s");
                 assert_eq!(app.ed.urls(), [url.as_str()], "{}", app.message);
                 let note = app.ed.current().unwrap().note.as_ref().unwrap();
-                let joined = String::from_utf8_lossy(note).replace("\r\n", "");
+                let joined = String::from_utf8_lossy(note)
+                    .split("\r\n")
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 assert_eq!(joined, text.replace("?q=1", ""));
                 keys(&mut app, "a-bksp");
                 assert!(app.ed.urls().is_empty());
@@ -619,10 +619,10 @@ mod tests {
     }
 
     #[test]
-    fn full_links_never_absorb_pasted_prose() {
+    fn long_pasted_links_stay_on_one_line_and_keep_prose() {
         for (i, start) in ["", "f9", "ins", "append", "cr"].into_iter().enumerate() {
             let (mut app, _scratch) = app(&format!("link-tail-{i}"));
-            let full = format!("https://{}", "x".repeat(240));
+            let full = format!("https://{}", "x".repeat(300));
             let batch = format!("{full}\ntail");
             match start {
                 "ins" => {
@@ -644,7 +644,10 @@ mod tests {
                     app.paste(&batch);
                 }
             }
-            assert_eq!(app.ed.urls(), [full], "{start}");
+            assert_eq!(app.ed.urls(), [full.as_str()], "{start}");
+            let note = app.ed.current().unwrap().note.as_ref().unwrap();
+            assert!(note.windows(full.len()).any(|w| w == full.as_bytes()));
+            assert!(note.windows(4).any(|w| w == b"tail"));
         }
     }
 
@@ -667,8 +670,8 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_does_not_join_a_link_and_the_next_word() {
-        for width in [248, 496] {
+    fn wrapping_does_not_join_a_long_link_and_the_next_word() {
+        for width in [300, 496] {
             let full = format!("https://{}", "x".repeat(width - 8));
             for (i, keys_before) in ["f9", ""].into_iter().enumerate() {
                 let (mut app, _scratch) = app(&format!("wrapped-link-{width}-{i}"));
@@ -689,10 +692,10 @@ mod tests {
     }
 
     #[test]
-    fn notes_separate_adjacent_links_in_both_paste_paths() {
+    fn adjacent_links_stay_separate_without_cutting() {
         for (i, session) in [true, false].into_iter().enumerate() {
             let (mut app, _scratch) = app(&format!("separate-links-{i}"));
-            let full = format!("https://{}", "x".repeat(240));
+            let full = format!("https://{}", "x".repeat(300));
             let batch = format!("{full}\nhttps://b.example");
             keys(&mut app, "f9");
             if session {

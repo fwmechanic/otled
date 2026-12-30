@@ -1,8 +1,7 @@
 //! Links in headlines and notes. A URL here is a web address, a `file://`
-//! address or a local path beginning with `/` or `~/`. A long URL can span
-//! several lines of a note.
+//! address or a local path beginning with `/` or `~/`. A URL cut into
+//! 248-byte lines by an older version can span several lines of a note.
 
-use crate::note::MAX_LINE_CHARS;
 use crate::outline::screen_char;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,13 +13,91 @@ const SCHEMES: [&[u8]; 3] = [b"http://", b"https://", b"file://"];
 /// What a local path starts with: at the root, or in the home folder.
 const PATHS: [&[u8]; 2] = [b"/", b"~/"];
 
+/// Older otled and SideKick Plus cut a URL longer than a note line into lines
+/// of 248 bytes. `urls` reads such a cut URL as one again.
+pub(crate) const LEGACY_CUT_LINE: usize = 248;
+
+/// The label written as `[label]` before a URL, with one or more spaces
+/// between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkLabel {
+    pub text: String,
+    /// The row and columns of the whole `[label]`, brackets included.
+    pub at: (usize, Range<usize>),
+}
+
 /// A URL found in a headline or note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     pub text: String,
     /// Where it is: the columns it has on each line it is on. More than one
-    /// line only for a URL that was cut (`cut`).
+    /// line only for a legacy URL cut at 248 bytes.
     pub parts: Vec<(usize, Range<usize>)>,
+    /// A `[label]` directly before it, if any.
+    pub label: Option<LinkLabel>,
+}
+
+/// The columns of the link targets (not their labels) in some lines, by row.
+pub fn target_spans<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Vec<Range<usize>>> {
+    let mut spans = vec![Vec::new(); lines.len()];
+    for (row, cols) in urls(lines).iter().flat_map(|url| url.parts.iter()) {
+        if let Some(at) = spans.get_mut(*row) {
+            at.push(cols.clone());
+        }
+    }
+    spans
+}
+
+impl Url {
+    /// Where the link is: its label's columns first, then its URL's.
+    pub fn spans(&self) -> Vec<(usize, Range<usize>)> {
+        self.label
+            .iter()
+            .map(|label| label.at.clone())
+            .chain(self.parts.iter().cloned())
+            .collect()
+    }
+
+    /// Whether the cursor at `row` and `col` is on the link's label or URL.
+    pub fn at(&self, row: usize, col: usize) -> bool {
+        self.label
+            .as_ref()
+            .is_some_and(|label| label.at.0 == row && label.at.1.contains(&col))
+            || self
+                .parts
+                .iter()
+                .any(|(at, cols)| *at == row && cols.contains(&col))
+    }
+}
+
+/// The label `[label]` immediately before a URL starting at `start`, if any.
+fn label_before(line: &[u8], row: usize, start: usize) -> Option<LinkLabel> {
+    let mut at = start;
+    while at > 0 && line[at - 1] == b' ' {
+        at -= 1;
+    }
+    // At least one space, and a closing bracket right before them.
+    if at == start || at == 0 || line[at - 1] != b']' {
+        return None;
+    }
+    let close = at - 1;
+    let open = (0..close).rev().find(|&at| line[at] == b'[')?;
+    if open > 0 && !line[open - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let label = &line[open + 1..close];
+    if label.is_empty()
+        || label
+            .iter()
+            .any(|&b| b == b'[' || b == b']' || b < b' ' || b == 0x7f)
+        || label.iter().all(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    Some(LinkLabel {
+        text: label.iter().copied().map(screen_char).collect(),
+        at: (row, open..close + 1),
+    })
 }
 
 /// The scheme a URL starts with at `at`, if one does. A URL does not start
@@ -121,12 +198,13 @@ pub(crate) fn filename_at(line: &[u8], col: usize) -> Option<String> {
 /// closes one that the URL itself opens. Whether a path names a file that
 /// exists is not looked at here: that is found out when it is opened.
 ///
-/// A URL that fills its line to the last column a line has goes on with the
-/// next line, up to that line's first space. That is how a URL longer than a
-/// line is kept (`cut`); a URL that just ends there takes the next line's
-/// first word with it.
+/// A URL cut into 248-byte lines by an older otled or SideKick Plus goes on
+/// with the next line, up to that line's first space. Only a line of exactly
+/// `LEGACY_CUT_LINE` bytes continues; a new line of another length does not,
+/// and a URL that just ends on a 248-byte line takes the next line's first
+/// word with it.
 pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
-    let mut found = Vec::new();
+    let mut found: Vec<Url> = Vec::new();
     let (mut row, mut col) = (0, 0);
     while row < lines.len() {
         let line = lines[row].as_ref();
@@ -134,13 +212,14 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
             (row, col) = (row + 1, 0);
             continue;
         };
+        let start_row = row;
         let mut parts = vec![(row, start..word_end(line, start))];
         // On through the lines it fills.
         loop {
             let (last, on) = parts.last().expect("it has a part");
             let line = lines[*last].as_ref();
             let next = lines.get(last + 1).map(AsRef::as_ref);
-            let full = on.end == line.len() && line.len() >= MAX_LINE_CHARS;
+            let full = on.end == line.len() && line.len() == LEGACY_CUT_LINE;
             match next.map(|next| word_end(next, 0)) {
                 Some(end) if full && end > 0 => parts.push((last + 1, 0..end)),
                 _ => break,
@@ -174,9 +253,22 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
         let (last, on) = parts.last().expect("it has a part");
         (row, col) = (*last, on.end);
         if text.len() > scheme {
+            let label = label_before(line, start_row, start);
+            if let Some(label) = &label {
+                // A URL written inside a label belongs to the label, not to
+                // the line as a second link.
+                found.retain(|url: &Url| {
+                    !url.parts.first().is_some_and(|(row, cols)| {
+                        *row == label.at.0
+                            && cols.start >= label.at.1.start
+                            && cols.start < label.at.1.end
+                    })
+                });
+            }
             found.push(Url {
                 text: text.iter().map(|&b| screen_char(b)).collect(),
                 parts,
+                label,
             });
         }
     }
@@ -208,88 +300,6 @@ fn address_end(mut text: &[u8]) -> usize {
         text = &text[..text.len() - 1];
     }
     text.len()
-}
-
-pub(crate) fn address_bytes(bytes: &[u8]) -> bool {
-    start_at(bytes, 0).is_some_and(|start| bytes.len() > start) && word_end(bytes, 0) == bytes.len()
-}
-
-pub(crate) fn full_link(lines: &[&[u8]]) -> bool {
-    let Some(last) = lines.last().filter(|line| line.len() >= MAX_LINE_CHARS) else {
-        return false;
-    };
-    urls(lines)
-        .last()
-        .and_then(|url| url.parts.last())
-        .is_some_and(|(row, cols)| {
-            *row + 1 == lines.len() && !last[cols.end..].iter().any(|&b| b <= b' ')
-        })
-}
-
-fn wide_word(word: &[u8]) -> bool {
-    // Keep the opening punctuation on the first row so the reader
-    // can recognize the matching closer on the last row.
-    word.len() >= MAX_LINE_CHARS
-        && next_start(word, 0).is_some_and(|(at, prefix)| {
-            at + prefix <= MAX_LINE_CHARS && word_end(word, at) > at + prefix
-        })
-}
-
-pub(crate) fn wide_address(bytes: &[u8]) -> bool {
-    bytes.split(u8::is_ascii_whitespace).any(wide_word)
-}
-
-/// Keep an unrelated next line separate from a full address. Chunks of
-/// one long address must stay adjacent to one another.
-pub(crate) fn append_line(lines: &mut Vec<Vec<u8>>, bytes: &[u8], mut full: bool) -> bool {
-    if bytes.len() < MAX_LINE_CHARS {
-        return append_prose(lines, bytes, full);
-    }
-    let words = || {
-        bytes
-            .split(u8::is_ascii_whitespace)
-            .filter(|w| !w.is_empty())
-    };
-    if words().next().is_some() && words().all(address_bytes) {
-        return words().fold(full, |before, address| append_link(lines, address, before));
-    }
-    // A long address embedded in prose needs its own physical rows too.
-    let mut start = 0;
-    let mut at = 0;
-    for word in bytes.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace()) {
-        if wide_word(word) {
-            if at > start {
-                full = append_prose(lines, &bytes[start..at], full);
-            }
-            full = append_link(lines, word, full);
-            start = at + word.len();
-        }
-        at += word.len();
-    }
-    if start < bytes.len() {
-        full = append_prose(lines, &bytes[start..], full);
-    }
-    full
-}
-
-fn append_prose(lines: &mut Vec<Vec<u8>>, bytes: &[u8], separate: bool) -> bool {
-    if separate && bytes.first().is_some_and(|&b| b > b' ') {
-        lines.push(Vec::new());
-    }
-    let full = full_link(&[bytes]);
-    lines.push(bytes.to_vec());
-    full
-}
-
-/// A full last row continues onto the next nonblank row in an OTL file.
-pub(crate) fn append_link(lines: &mut Vec<Vec<u8>>, link: &[u8], separate: bool) -> bool {
-    if separate {
-        lines.push(Vec::new());
-    }
-    lines.extend(cut(link));
-    lines
-        .last()
-        .is_some_and(|line| line.len() == MAX_LINE_CHARS)
 }
 
 /// The URLs in a note as the file holds it, its lines ending in CR LF.
@@ -351,6 +361,76 @@ pub fn is_url(text: &str) -> bool {
     let bytes = text.as_bytes();
     start_at(bytes, 0).is_some_and(|start| bytes.len() > start)
         && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A deterministic compact form of a web address for display: its host
+/// without `www.`, followed by the readable words of its path, or just the
+/// host when the path has none. Query and fragment are left out; local paths
+/// and non-web addresses are returned as written.
+pub fn compact(text: &str) -> String {
+    if !is_web(text) {
+        return text.to_owned();
+    }
+    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..authority_end];
+    let path = rest[authority_end..].strip_prefix('/').unwrap_or_default();
+    let host = if host
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("www."))
+    {
+        &host[4..]
+    } else {
+        host
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let mut words = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        let decoded = decode_path(segment);
+        let readable: String = decoded
+            .chars()
+            .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+            .collect();
+        let segment = readable.split_whitespace().collect::<Vec<_>>().join(" ");
+        if segment.is_empty() || segment.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        words.push(segment);
+    }
+    if words.is_empty() {
+        return host.to_owned();
+    }
+    format!("{host} · {}", words.join(" "))
+}
+
+/// Percent-escapes of printable ASCII in a path segment, read as the
+/// characters they stand for; others are left as written.
+fn decode_path(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = String::with_capacity(segment.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            if let [high, low, ..] = &bytes[at + 1..] {
+                if let (Some(high), Some(low)) = (digit(*high), digit(*low)) {
+                    let value = high * 16 + low;
+                    if (0x20..=0x7e).contains(&value) {
+                        out.push(char::from(value as u8));
+                        at += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = segment[at..].chars().next().expect("a character");
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
 }
 
 /// Whether a recognized link is a local path to expand before opening it.
@@ -465,13 +545,6 @@ pub fn pasted_queries(text: &str) -> impl Iterator<Item = (Range<usize>, Range<u
                 start + offset..end + offset,
             ))
         })
-}
-
-/// A URL as the lines a note can hold: cut after each `MAX_LINE_CHARS`
-/// characters, so that all its lines but the last are full and `urls` reads
-/// them as one again. SKPlus shows the same lines and leaves them as they are.
-pub fn cut(url: &[u8]) -> Vec<Vec<u8>> {
-    url.chunks(MAX_LINE_CHARS).map(<[u8]>::to_vec).collect()
 }
 
 #[cfg(test)]
@@ -657,6 +730,10 @@ mod tests {
         assert_eq!(found(&["https://a.example/x?"]), ["https://a.example/x?"]);
     }
 
+    fn cut(url: &[u8]) -> Vec<Vec<u8>> {
+        url.chunks(LEGACY_CUT_LINE).map(<[u8]>::to_vec).collect()
+    }
+
     #[test]
     fn a_url_cut_into_full_lines_is_read_as_one() {
         let long = format!("https://a.example/{}", "x".repeat(600));
@@ -664,33 +741,37 @@ mod tests {
         assert_eq!(
             lines.iter().map(Vec::len).collect::<Vec<_>>(),
             [
-                MAX_LINE_CHARS,
-                MAX_LINE_CHARS,
-                long.len() - 2 * MAX_LINE_CHARS
+                LEGACY_CUT_LINE,
+                LEGACY_CUT_LINE,
+                long.len() - 2 * LEGACY_CUT_LINE
             ]
         );
         let all = urls(&lines);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].text, long);
         assert_eq!(all[0].parts.len(), 3);
-        assert_eq!(all[0].parts[2], (2, 0..long.len() - 2 * MAX_LINE_CHARS));
+        assert_eq!(all[0].parts[2], (2, 0..long.len() - 2 * LEGACY_CUT_LINE));
 
         // Text before it on its first line, and text after it on its last.
         let mut note = vec![b"see ".to_vec(), b"more".to_vec()];
-        note[0].extend_from_slice(&long.as_bytes()[..MAX_LINE_CHARS - 4]);
-        note.insert(1, long.as_bytes()[MAX_LINE_CHARS - 4..].to_vec());
+        note[0].extend_from_slice(&long.as_bytes()[..LEGACY_CUT_LINE - 4]);
+        note.insert(1, long.as_bytes()[LEGACY_CUT_LINE - 4..].to_vec());
         note[1].extend_from_slice(b" and so on");
         assert_eq!(found_bytes(&note), std::slice::from_ref(&long));
 
-        // A line that is not full ends it, and so does a next line that
+        // A line that is not 248 bytes ends it, and so does a next line that
         // starts with a space or has nothing.
-        let short = &long[..MAX_LINE_CHARS - 1];
+        let short = &long[..LEGACY_CUT_LINE - 1];
         assert_eq!(found(&[short, "tail"]), [short]);
-        let full = &long[..MAX_LINE_CHARS];
+        let full = &long[..LEGACY_CUT_LINE];
         assert_eq!(found(&[full, " tail"]), [full]);
         assert_eq!(found(&[full, ""]), [full]);
         assert_eq!(found(&[full]), [full]);
-        // The cost: a URL that just fills its line takes the next word along.
+        // A new line longer than 248 bytes does not take the next one along.
+        let longer = format!("https://a.example/{}", "x".repeat(280));
+        assert_eq!(found(&[&longer, "tail"]), [longer]);
+        // The legacy cost: a URL that just fills a 248-byte line takes the
+        // next word along.
         assert_eq!(found(&[full, "tail end"]), [format!("{full}tail")]);
     }
 
@@ -718,5 +799,232 @@ mod tests {
         assert!(is_url("file:///etc/passwd") && is_url("/etc/passwd") && is_url("~/x"));
         assert!(!is_url("/") && !is_url("~/") && !is_url("file://") && !is_url("~x"));
         assert!(!is_url("/tmp/my file.txt") && !is_url("x/y"));
+    }
+
+    #[test]
+    fn a_bracketed_label_before_a_link_belongs_to_it() {
+        let links = urls(&["[My page] https://example.com/x"]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].text, "https://example.com/x");
+        assert_eq!(links[0].parts, [(0, 10..31)]);
+        let label = links[0].label.as_ref().expect("label");
+        assert_eq!(label.text, "My page");
+        assert_eq!(label.at, (0, 0..9));
+        assert_eq!(links[0].spans(), [(0, 0..9), (0, 10..31)]);
+        assert!(links[0].at(0, 0) && links[0].at(0, 8));
+        assert!(links[0].at(0, 10) && links[0].at(0, 30));
+        assert!(!links[0].at(0, 9));
+
+        // One or more spaces separate them; local paths work the same way.
+        let path = urls(&["[file] /tmp/a"]);
+        assert_eq!(
+            path[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("file")
+        );
+        assert_eq!(path[0].text, "/tmp/a");
+        let spaced = urls(&["[two]  https://a.example"]);
+        assert_eq!(
+            spaced[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("two")
+        );
+
+        // Without a space, as part of a word, empty, or with a bracket
+        // inside, it is no label.
+        for line in [
+            "[none]https://a.example",
+            "[a]https://a.example",
+            "x[label] https://a.example",
+            "[] https://a.example",
+            "[   ] https://a.example",
+            "[a[b]] https://a.example",
+        ] {
+            let links = urls(&[line]);
+            assert_eq!(links[0].text, "https://a.example", "{line}");
+            assert!(links[0].label.is_none(), "{line}");
+        }
+        assert!(urls(&["[path]/tmp/a"]).is_empty());
+        assert!(urls(&["[a] [b] https://a.example"])[0]
+            .label
+            .as_ref()
+            .is_some_and(|label| label.text == "b"));
+        // A URL inside a label belongs to the label, not to the line.
+        let inner = urls(&["[OpenAI /tmp/x] https://b.example"]);
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].text, "https://b.example");
+        assert_eq!(
+            inner[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("OpenAI /tmp/x")
+        );
+        assert!(inner[0].at(0, 8), "the path inside the label");
+        // A label in a note is on its own line before the URL.
+        let note = urls_in_note(b"before\r\n[one] https://a.example/x\r\nafter");
+        assert_eq!(
+            note[0].label.as_ref().map(|label| label.at.clone()),
+            Some((1, 0..5))
+        );
+        // A URL cut across lines keeps the label on its first line.
+        let long = format!("https://a.example/{}", "x".repeat(600));
+        let mut first = b"[long] ".to_vec();
+        first.extend_from_slice(&long.as_bytes()[..LEGACY_CUT_LINE - first.len()]);
+        let mut lines = vec![first];
+        lines.push(long.as_bytes()[LEGACY_CUT_LINE - 7..].to_vec());
+        let cut = urls(&lines);
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].text, long);
+        assert_eq!(
+            cut[0].label.as_ref().map(|label| label.text.as_str()),
+            Some("long")
+        );
+    }
+
+    #[test]
+    fn a_web_address_has_a_compact_display_form() {
+        assert_eq!(
+            compact("https://www.example.com/2024/03/interesting-article-about-linux?utm_source=x"),
+            "example.com · interesting article about linux"
+        );
+        assert_eq!(compact("http://example.com"), "example.com");
+        assert_eq!(compact("https://example.com/"), "example.com");
+        assert_eq!(
+            compact("https://example.com/a_b/c%20d/index.html"),
+            "example.com · a b c d index.html"
+        );
+        assert_eq!(
+            compact("HTTPS://WWW.Example.com/One#fragment"),
+            "Example.com · One"
+        );
+        // Local paths and non-web addresses are left as written.
+        for path in ["/tmp/file.txt", "~/notes/a.txt", "file:///tmp/a.txt"] {
+            assert_eq!(compact(path), path);
+        }
+        // Query and fragment are left out even when there is no path.
+        assert_eq!(compact("https://example.com?utm_source=x"), "example.com");
+        assert_eq!(compact("https://www.example.com#top"), "example.com");
+        assert_eq!(compact("https://example.com?next=/docs"), "example.com");
+    }
+}
+
+/// A line as otled shows it: a labeled link keeps `[label]` and hides the
+/// spaces and URL after it, unless every link is revealed. Source positions
+/// and display positions differ by the hidden bytes; the positions before a
+/// closing bracket and after the hidden URL are the only two around a link.
+#[derive(Debug, Clone)]
+pub struct Conceal {
+    display: Vec<u8>,
+    hidden: Vec<Range<usize>>,
+}
+
+impl Conceal {
+    pub fn of(line: &[u8], reveal: bool) -> Self {
+        let mut hidden = Vec::new();
+        if !reveal && line.contains(&b'[') {
+            for url in urls(&[line]) {
+                let Some(label) = &url.label else {
+                    continue;
+                };
+                if label.at.0 != 0 || url.parts.len() != 1 {
+                    continue;
+                }
+                let (row, cols) = &url.parts[0];
+                if *row == 0 && label.at.1.end <= cols.start {
+                    hidden.push(label.at.1.end..cols.end);
+                }
+            }
+            hidden.sort_by_key(|range| range.start);
+            // Keep disjoint, in order; links never overlap, but be safe.
+            let mut merged: Vec<Range<usize>> = Vec::new();
+            for range in hidden {
+                if let Some(last) = merged.last_mut() {
+                    if range.start <= last.end {
+                        last.end = last.end.max(range.end);
+                        continue;
+                    }
+                }
+                merged.push(range);
+            }
+            hidden = merged;
+        }
+        let mut display = Vec::with_capacity(line.len());
+        let mut at = 0;
+        for range in &hidden {
+            if range.start > at {
+                display.extend_from_slice(&line[at..range.start]);
+            }
+            at = at.max(range.end);
+        }
+        if at < line.len() {
+            display.extend_from_slice(&line[at..]);
+        }
+        Self { display, hidden }
+    }
+
+    pub fn display(&self) -> &[u8] {
+        &self.display
+    }
+
+    /// Source positions inside a hidden URL go to the place after the link.
+    pub fn normalize(&self, source: usize) -> usize {
+        for range in &self.hidden {
+            if range.start <= source && source < range.end {
+                return range.end;
+            }
+        }
+        source
+    }
+
+    /// Where a source position (or a virtual column beyond the line) shows.
+    pub fn to_display(&self, source: usize) -> usize {
+        let mut removed = 0;
+        for range in &self.hidden {
+            if source <= range.start {
+                break;
+            }
+            if source >= range.end {
+                removed += range.end - range.start;
+            } else {
+                return range.start - removed;
+            }
+        }
+        source.saturating_sub(removed)
+    }
+
+    /// The source position that a display position (or a virtual column beyond
+    /// the visible line) names.
+    pub fn to_source(&self, display: usize) -> usize {
+        let mut removed = 0;
+        for range in &self.hidden {
+            let boundary = range.start - removed;
+            if display < boundary {
+                break;
+            }
+            removed += range.end - range.start;
+        }
+        display + removed
+    }
+
+    /// A source range as the visible columns it has, if any.
+    pub fn map_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let start = self.to_display(range.start);
+        let end = self.to_display(range.end);
+        (start < end).then_some(start..end)
+    }
+
+    /// The hidden target range holding a source position, if one does.
+    pub fn hidden_around(&self, source: usize) -> Option<Range<usize>> {
+        self.hidden
+            .iter()
+            .find(|range| range.start <= source && source < range.end)
+            .cloned()
+    }
+
+    pub fn is_hidden(&self, source: usize) -> bool {
+        self.hidden
+            .iter()
+            .any(|range| range.start <= source && source < range.end)
+    }
+
+    /// Whether a hidden URL ends at this source position.
+    pub fn hides_end(&self, source: usize) -> bool {
+        self.hidden.iter().any(|range| range.end == source)
     }
 }

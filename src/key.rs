@@ -43,6 +43,8 @@ pub enum Base {
 pub struct KeyGroup {
     pub title: &'static str,
     pub commands: Vec<(String, &'static str)>,
+    /// Lines of behavior shown after the group's commands.
+    pub note: &'static str,
 }
 
 /// One press: a key and the modifiers held with it.

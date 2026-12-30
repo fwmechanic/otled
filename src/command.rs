@@ -132,6 +132,9 @@ commands! {
     Filters [NOARG] "a-f" "Filter headlines by their tags";
     FilterAgain [NOARG] "a-r" "Filter again";
     OpenTarget [NOARG, TEXTARG, NULLEOW, BOXSTR] "F2" "Open URL, file or WikiWord";
+    Unlink [NOARG] "a-u" "Unlink: keep label as plain text";
+    EditLink [NOARG] "a-e" "Edit hidden link URL";
+    RevealLinks [NOARG] "a-v" "Show/hide [label] URLs";
     Reverse [NOARG, BOXARG] "c-s" "Swap or reverse selection";
     OpenOutline [NOARG, TEXTARG, NULLEOW, BOXSTR] "c-o" "Open outline (list or Arg filename)";
     Save [NOARG, NULLARG_X3] "c-k d" "Save outline";
@@ -224,6 +227,8 @@ struct Row {
 }
 
 type Group = (&'static str, &'static [Command]);
+
+const LINKS_NOTE: &str = "Hidden link: [label] URL shows [label].\nleft/right skip URL; typing adds space.\nbksp/del keep link; a-u unlinks.\na-e edits URL; a-v reveals.";
 
 #[derive(Debug, Clone)]
 struct Map {
@@ -360,6 +365,7 @@ impl Map {
                 self.help.push(KeyGroup {
                     title: row.group,
                     commands: Vec::new(),
+                    note: if row.group == "Links" { LINKS_NOTE } else { "" },
                 });
             }
             let qualifier = if row.forms == [Form::NullArg3] {
@@ -644,7 +650,10 @@ impl Keymap {
     }
 }
 
-const LINKS: Group = ("Links", &[OpenTarget, Back, Forward]);
+const LINKS: Group = (
+    "Links",
+    &[OpenTarget, Unlink, EditLink, RevealLinks, Back, Forward],
+);
 const ARGUMENTS: Group = ("Arguments", &[Arg, LastText, ClipText]);
 const OTL_CLIPBOARD: Group = ("OTL text ↔ session clipboard", &[Copy, Cut, Insert]);
 const DESKTOP_CLIPBOARD: Group = ("Session clipboard ↔ desktop clipboard", &[Export, Import]);

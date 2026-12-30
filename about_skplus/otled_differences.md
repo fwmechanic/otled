@@ -546,15 +546,16 @@ the window shows the outline's own headlines, not copies.
   `note-wrap-short-then-long-word`, `note-wrap-wide-end-space`,
   `note-wrap-wide-end-space-text`). In otled the cursor stays behind the
   space, and the next word is cut off to a line of its own.
-- A note takes up to 65,535 bytes, which is all the file can hold. SKPlus's
-  Notepad holds 8192: it cuts a longer note to that when it opens the note's
-  window, and saves it so (`note-over-8192-bytes`). otled says so on the
-  status line when a key takes a note beyond 8192 bytes.
-- A line from a file is shown and kept as it is, whatever its length. SKPlus
-  breaks a line of 250 characters or more in two, saying "Line too long - CR
-  inserted". In otled such a line can lose text but not gain any.
-- A character that a line or the note has no room for is refused, and the
-  status line says why.
+- A note takes up to 131,071 bytes, the new `.otl` format's field limit.
+  SKPlus's Notepad holds 8192: it cuts a longer note to that when it opens
+  the note's window, and saves it so (`note-over-8192-bytes`). otled says so
+  on the status line when a key takes a note beyond 8192 bytes.
+- A note line has no separate character limit. SKPlus breaks a line of 250
+  characters or more in two, saying "Line too long - CR inserted", and caps
+  keyboard entry at 248. In otled a line can grow, shrink and be edited up
+  to the note's byte limit.
+- A character that the note has no room for is refused, and the status line
+  says why.
 - A note has an undo of otled's own in place of *Delete Undo Line*
   (`c-q l`), which is all that SKPlus's Notepad has and which takes back
   neither a deleted line, nor two lines joined, nor a paste. In a note's
@@ -615,11 +616,9 @@ headline or note line.
     open and the text it asks about in reverse video, with the same answers
     as in a headline.
   - A replacement in a note can change line length without wrapping at
-    the margin. If it would exceed the line limit (see below) or make the
-    note longer than 65,535 bytes, otled stops at that match without
-    replacing it. The status line says "Not replaced: a
-    line of a note holds 248 characters" or "Not replaced: a note holds
-    65535 bytes".
+    the margin. If it would make the note longer than 131,071 bytes, otled
+    stops at that match without replacing it. The status line says
+    "Not replaced: a note holds 131071 bytes".
   - A replacement in a note is a change that the note's undo takes back
     (`a-bksp`), one replacement at a time, also when the note's window was
     closed while it was made. The outline's undo takes back a replacement
@@ -752,13 +751,12 @@ a headline. Terminal paste works as follows.
   the pasted text, and what was after it follows.
 - In a note, a line that pasted text made longer than the margin is cut at
   its spaces, as typed text is, and a word is never cut: a web address stays
-  whole. The lines of a paste are not joined into paragraphs, and each keeps
-  the spaces it starts with.
-- A paste is taken whole or not at all. If a word is longer than a line of a
-  note can be, or the note would get too long, nothing is pasted and the
-  status line says why. Characters are taken as typed ones are (see "A
-  headline's text"), and a tab becomes spaces up to the next tab stop, eight
-  columns apart.
+  whole, and a labeled link stays with its URL. The lines of a paste are
+  not joined into paragraphs, and each keeps the spaces it starts with.
+- A paste is taken whole or not at all. If the note would get too long,
+  nothing is pasted and the status line says why. Characters are taken as
+  typed ones are (see "A headline's text"), and a tab becomes spaces up to
+  the next tab stop, eight columns apart.
 - A pasted character that is not in code page 437 goes in in its plain form:
   `"` for a quote of any other kind, `-` for a dash, `...` for the ellipsis,
   `EUR` for the euro sign, `s` for `š`; a space without width goes. One that
@@ -866,24 +864,25 @@ headline or note is ordinary text.
 - Stripping removes the `?` and query text and preserves any `#fragment`.
   A `?` inside a fragment, a file URL, or a local path is left alone.
   The last answer applies the paste. One undo takes it all back.
-- A URL longer than a line of a note, 248 characters, is pasted all the
-  same, where any other word that long is refused: when it goes into a note
-  it goes on lines of its own, cut after each 248 characters. A URL or local
-  path that fits in a headline is stored inline there, uncut. otled reads a
-  cut URL as one again, because a URL that fills its line to the last column
-  goes on with the next line, up to that line's first space. SKPlus shows the
-  same lines and leaves them as they are. A URL ending on a full line can run
-  into the first word on the next line. When a link goes into a note, otled
-  leaves a blank line when needed to separate it from the text that follows.
-  Address characters without an exact CP437 spelling are percent-encoded.
+- Long URLs and other unbroken words are not cut at 248 characters in new
+  pastes. A URL or local path stays on one line, inline in a headline if it
+  fits or in the note up to the note's byte limit. Notes written by older
+  otled or SKPlus may still have a URL cut after each 248 characters; otled
+  reads such a cut URL as one again when the line is exactly 248 bytes, the
+  URL reaches its end, and the next line starts with a word. SKPlus shows
+  such old cut lines as they are. A new line longer than 248 bytes never
+  joins the next line. Address characters without an exact CP437 spelling
+  are percent-encoded.
 
-## Long lines in imported notes
+## Long note lines
 
-New note lines take up to 248 characters (`note-line-248`). If a file
-already contains a longer line, otled lets the cursor, a selection and
-search reach the whole line. In `note-line-249` the cursor and visible
-text therefore differ from SKPlus. Editing can preserve or shorten such
-a line. Extra space on it never increases the allowance of another line.
+A note line has no separate character limit; a note holds up to 131,071
+bytes, the new `.otl` format's field limit. A file line of 248 characters
+is the same in both programs (`note-line-248`). If a file already contains
+a longer line, otled lets the cursor, a selection and search reach the whole
+line and lets editing preserve, shorten or grow it up to the note's byte
+limit. In `note-line-249` the cursor and visible text therefore differ from
+SKPlus, which caps a line at 248 characters.
 
 ## WikiWords
 

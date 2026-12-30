@@ -28,6 +28,7 @@ impl Editor {
         let field = match self.prompt()? {
             Prompt::Replace { text, with } => with.as_ref().unwrap_or(text),
             Prompt::Write { name, .. } => name,
+            Prompt::Link { field, .. } => field,
             Prompt::Options { .. } => return None,
         };
         if field.offered() {
@@ -54,6 +55,7 @@ impl Editor {
         let field = match &mut self.prompt {
             Some(Prompt::Replace { text, with }) => with.as_mut().unwrap_or(text),
             Some(Prompt::Write { name, .. }) => name,
+            Some(Prompt::Link { field, .. }) => field,
             _ => unreachable!("a bounded field"),
         };
         field.insert(&bytes[..room.min(bytes.len())]);
@@ -100,7 +102,6 @@ impl Editor {
             let step = note.paste_terminal(&pasted);
             self.sync_open_note(false);
             return match step {
-                Step::LineFull => Err(NotPasted::LineFull),
                 Step::NoteFull => Err(NotPasted::NoteFull),
                 step => Ok(Pasted::AtCursor {
                     beyond_skplus: step == Step::BeyondSkplus,
@@ -118,15 +119,12 @@ impl Editor {
             let before = lines.iter().take_while(|line| blank(line)).count();
             lines.drain(..before);
         }
-        // A line for the note; a URL too long for a line as the lines it is
-        // cut into.
+        // A line for the note.
         let into_note = |lines: &[&str]| -> Result<Vec<Vec<u8>>, NotPasted> {
-            let mut out = Vec::new();
-            let mut full = false;
-            for line in lines {
-                full = url::append_line(&mut out, &line_bytes(line.trim_end(), 0)?, full);
-            }
-            Ok(out)
+            lines
+                .iter()
+                .map(|line| line_bytes(line.trim_end(), 0))
+                .collect()
         };
         match lines[..] {
             [] | [""] => Ok(Pasted::Nothing),
@@ -159,6 +157,35 @@ impl Editor {
         }
     }
 
+    /// The references no-arg F2 offers: the open note's links when its window
+    /// is open; otherwise the cursor headline's links, or else its attached
+    /// note's links. Exact target strings are deduplicated, keeping the first
+    /// occurrence in document order.
+    pub fn openable_links(&self) -> Vec<String> {
+        let found = match (&self.note, self.lines.get(self.cur)) {
+            (Some(_), _) => self.urls(),
+            (None, Some(h)) => {
+                let headline: Vec<String> = url::urls(std::slice::from_ref(&h.text))
+                    .into_iter()
+                    .map(|url| url.text)
+                    .collect();
+                if headline.is_empty() {
+                    self.urls()
+                } else {
+                    headline
+                }
+            }
+            (None, None) => Vec::new(),
+        };
+        let mut links = Vec::with_capacity(found.len());
+        for link in found {
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+        links
+    }
+
     /// The URLs in the open note, or else in the note of the cursor's headline.
     pub fn urls(&self) -> Vec<String> {
         let found = match (&self.note, self.lines.get(self.cur)) {
@@ -169,7 +196,8 @@ impl Editor {
         found.into_iter().map(|url| url.text).collect()
     }
 
-    /// The URL under the cursor in the headline or the open note.
+    /// The URL under the cursor, or under its label, in the headline or the
+    /// open note.
     pub fn url_at_cursor(&self) -> Option<String> {
         if let Some(note) = &self.note {
             return note.url_at_cursor();
@@ -178,7 +206,7 @@ impl Editor {
         let col = self.pos();
         url::urls(&[line])
             .into_iter()
-            .find(|url| url.parts[0].1.contains(&col))
+            .find(|url| url.at(0, col))
             .map(|url| url.text)
     }
 
@@ -196,7 +224,6 @@ impl Editor {
         let (step, added) = note.paste_at_end(lines);
         h.note_history = note.take_history();
         let beyond_skplus = match step {
-            Step::LineFull => return Err(NotPasted::LineFull),
             Step::NoteFull => return Err(NotPasted::NoteFull),
             step => step == Step::BeyondSkplus,
         };
@@ -221,6 +248,7 @@ impl Editor {
 mod tests {
     use super::super::tests::*;
     use super::*;
+    use crate::note::MAX_NOTE_BYTES;
     /// A paste of one line goes into the headline's text at the cursor, as if
     /// typed.
     #[test]
@@ -425,16 +453,16 @@ mod tests {
             Err(NotPasted::NoteFull)
         );
         untouched(&ed);
-        // More than a note holds: 1009 lines of 63 characters, after the first.
-        let much = format!("{}\n", "m".repeat(63)).repeat(1010);
+        // More than a note holds: 2099 lines of 63 characters after the first.
+        let much = format!("{}\n", "m".repeat(63)).repeat(2100);
         assert_eq!(ed.paste(&much), Err(NotPasted::NoteFull));
         untouched(&ed);
         // A little less goes in, and is beyond what SKPlus holds.
-        let less = &much[..64 * 1000];
+        let less = &much[..64 * 2000];
         assert_eq!(
             ed.paste(less),
             Ok(Pasted::InNote {
-                lines: 999,
+                lines: 1999,
                 headline: true,
                 too_long: false,
                 beyond_skplus: true
@@ -475,11 +503,20 @@ mod tests {
         assert_eq!(note_of(&ed).unwrap(), "a       1\r\n        2b");
         // What cannot go in changes nothing.
         assert_eq!(ed.paste("x€"), Err(NotPasted::NoSuchChar('€')));
-        assert_eq!(ed.paste(&"w".repeat(250)), Err(NotPasted::LineFull));
-        assert_eq!(note_of(&ed).unwrap(), "a       1\r\n        2b");
+        let before = note_of(&ed).unwrap();
+        assert_eq!(
+            ed.paste(&"w".repeat(MAX_NOTE_BYTES + 1)),
+            Err(NotPasted::NoteFull)
+        );
+        assert_eq!(note_of(&ed).unwrap(), before);
         assert_eq!(ed.headlines()[0].text, b"h");
         // The note's window stays open.
         assert!(ed.note().is_some());
+        // A long unbroken word, URL or not, now goes in on one line.
+        keys(&mut ed, "c-pgdn end enter");
+        let word = "w".repeat(250);
+        assert_eq!(ed.paste(&word), Ok(IN_TEXT));
+        assert!(note_of(&ed).unwrap().ends_with(&word));
     }
     /// A headline whose note holds a URL says so on its row, `f2` asks for a
     /// URL to be opened, and the editor gives the URLs there are.
@@ -519,10 +556,10 @@ mod tests {
     }
 
     #[test]
-    fn pasted_links_stay_separate_after_a_full_url_line() {
+    fn pasted_links_stay_separate_without_cutting() {
         let mut ed = Editor::new();
         keys(&mut ed, "text:head");
-        let full = format!("https://{}", "x".repeat(MAX_LINE_CHARS - 8));
+        let full = format!("https://{}", "x".repeat(300));
         let other = "https://other.example";
         let pasted = ed.paste(&format!("{full}\n{full} {other}")).unwrap();
         assert!(matches!(
@@ -534,6 +571,8 @@ mod tests {
             }
         ));
         assert_eq!(ed.urls(), [full.as_str(), full.as_str(), other]);
+        let note = note_of(&ed).unwrap();
+        assert!(note.lines().any(|line| line == full));
         assert_eq!(ed.headlines()[0].text, b"head");
         keys(&mut ed, "a-bksp");
         assert!(ed.urls().is_empty());
@@ -582,20 +621,21 @@ mod tests {
         assert_eq!(ed.headlines()[0].text, b"https://a.example/x");
         assert_eq!(ed.urls(), ["http://b.example"]);
 
-        // A URL longer than the headline has room for goes into the note, cut
-        // into lines.
+        // A URL longer than the headline has room for goes into the note on
+        // one line.
         let mut ed = Editor::new();
         ed.lines[0].text = vec![b'x'; MAX_HEADLINE_CHARS - 2];
         keys(&mut ed, "end");
         let long = format!("https://c.example/{}", "x".repeat(500));
-        assert_eq!(ed.paste(&long), Ok(in_note(3, false, true)));
+        assert_eq!(ed.paste(&long), Ok(in_note(1, false, true)));
         assert_eq!(ed.urls(), [long.as_str()]);
+        assert_eq!(note_of(&ed).unwrap(), long);
         // And in an open note it goes at the cursor.
         keys(&mut ed, "f9 c-pgup");
-        assert_eq!(ed.paste(&long), Ok(IN_TEXT));
+        assert_eq!(ed.paste(&format!("{long} ")), Ok(IN_TEXT));
         assert_eq!(ed.urls().len(), 2);
-        // A word that long that is no URL is not pasted, as before.
-        assert_eq!(ed.paste(&"w".repeat(250)), Err(NotPasted::LineFull));
+        // A word that long that is no URL is pasted too.
+        assert_eq!(ed.paste(&"w".repeat(250)), Ok(IN_TEXT));
 
         // Read-only and notice handling follow ordinary pastes for URLs too.
         let mut ed = Editor::new();

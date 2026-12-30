@@ -6,7 +6,7 @@ use crossterm::event::{self, Event};
 use otl::command::{Command as EditorCommand, Form};
 use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
-use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
+use otl::note::{MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
     cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Notice, Outcome, Pasted,
     Portion, Prompt, Wiki, MARK_CLOSED, MARK_NOTE, MAX_HEADLINE_CHARS,
@@ -936,6 +936,9 @@ fn key_list_pages(
         for (keys, name) in &group.commands {
             lines.push((format!("  {keys:keys_width$}  {name}"), false));
         }
+        for note in group.note.lines() {
+            lines.push((format!(" {note}"), false));
+        }
         let column = columns.last().expect("there is a column");
         // An empty line parts it from the group above it in the column.
         let room = height.saturating_sub(column.len() + 1);
@@ -1728,9 +1731,6 @@ impl App {
             Outcome::Full => {
                 self.refuse(format!("A headline holds {MAX_HEADLINE_CHARS} characters"))
             }
-            Outcome::NoteLineFull => self.refuse(format!(
-                "A line of a note holds {MAX_LINE_CHARS} characters"
-            )),
             Outcome::NoteFull => self.refuse(format!("A note holds {MAX_NOTE_BYTES} bytes")),
             Outcome::NoteBeyondSkplus => self.say(format!(
                 "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
@@ -1740,9 +1740,6 @@ impl App {
             }
             Outcome::ReplaceFull => self.refuse(format!(
                 "Not replaced: a headline holds {MAX_HEADLINE_CHARS} characters"
-            )),
-            Outcome::ReplaceLineFull => self.refuse(format!(
-                "Not replaced: a line of a note holds {MAX_LINE_CHARS} characters"
             )),
             Outcome::ReplaceNoteFull => {
                 self.refuse(format!("Not replaced: a note holds {MAX_NOTE_BYTES} bytes"))
@@ -1970,8 +1967,11 @@ impl App {
         }
     }
 
-    /// F2 with Arg names an exact target. With NOARG, a reference under
-    /// the cursor has priority over the links in the headline's note.
+    /// F2 with Arg names an exact target. With NOARG, a reference under the
+    /// cursor has priority. Otherwise, while a note's window is open, only
+    /// the open note's links are offered and its headline's links are
+    /// ignored; in the outline, the cursor headline's links are offered, or
+    /// else its attached note's links.
     fn follow(&mut self, argument: Option<&str>) {
         let cursor = if argument.is_none() {
             self.ed
@@ -2009,9 +2009,9 @@ impl App {
             }
         }
         // Ordinary words need not be filenames. Only NOARG can fall back
-        // to the note, before offering to create an undefined WikiWord.
+        // to the offered links, before offering to create an undefined WikiWord.
         if argument.is_none() {
-            let mut urls = self.ed.urls();
+            let mut urls = self.ed.openable_links();
             match urls.len() {
                 0 => {}
                 1 => return self.open(&urls.remove(0)),
@@ -3097,7 +3097,7 @@ mod tests {
     fn a_list_of_keys_too_long_for_the_window_has_pages() {
         let (mut app, _scratch) = app("pages");
         keys(&mut app, "f1");
-        // 20 rows for the list, one column wide: six pages.
+        // 20 rows for the list, one column wide: seven pages.
         let mut seen = Vec::new();
         let turns = [
             (1, "pgdn"),
@@ -3106,12 +3106,13 @@ mod tests {
             (4, "pgdn"),
             (5, "pgdn"),
             (6, "pgdn"),
-            (6, "pgup"),
-            (5, "x"),
+            (7, "pgdn"),
+            (7, "pgup"),
+            (6, "x"),
         ];
         for (page, next) in turns {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
-            let said = format!("Keys, page {page} of 6: pgdn or pgup; any other key goes back");
+            let said = format!("Keys, page {page} of 7: pgdn or pgup; any other key goes back");
             assert!(rows[0].contains(&said), "{}", rows[0]);
             if seen.len() < page {
                 seen.push(rows[1..].join("\n"));
@@ -3119,7 +3120,7 @@ mod tests {
             keys(&mut app, next);
         }
         assert!(app.help.is_none());
-        // Between them the six pages have every command once.
+        // Between them the seven pages have every command once.
         let seen = seen.join("\n");
         for (keys, name) in app.ed.key_list().iter().flat_map(|group| &group.commands) {
             let lines = seen.lines().filter(|line| line.contains(name)).count();
@@ -3127,16 +3128,23 @@ mod tests {
         }
         // No page starts with an empty row or ends with a title.
         keys(&mut app, "f1");
-        for _ in 0..6 {
+        for _ in 0..7 {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
             assert_ne!(rows[1], "");
             let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
-            assert!(rows[last].starts_with("  "), "{}", rows[last]);
+            assert!(
+                !app.ed
+                    .key_list()
+                    .iter()
+                    .any(|group| rows[last].trim_end() == group.title),
+                "{}",
+                rows[last]
+            );
             keys(&mut app, "pgdn");
         }
         // On the first page pgup stays there, on the last pgdn does.
-        assert_eq!(app.help, Some(5));
-        keys(&mut app, "pgup pgup pgup pgup pgup pgup");
+        assert_eq!(app.help, Some(6));
+        keys(&mut app, "pgup pgup pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
     }
 
@@ -3155,7 +3163,19 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(section("Notes"), [note_key, "c-q w", "c-q z"]);
-            assert_eq!(section("Links"), ["F2", "a-left", "a-right"]);
+            assert_eq!(
+                section("Links"),
+                ["F2", "a-u", "a-e", "a-v", "a-left", "a-right"]
+            );
+            assert!(rows
+                .iter()
+                .any(|row| row.contains("Hidden link: [label] URL shows [label].")));
+            assert!(rows
+                .iter()
+                .any(|row| row.contains("a-e edits URL; a-v reveals.")));
+            assert!(!section("Notes")
+                .iter()
+                .any(|line| line.contains("Hidden link")));
             assert_eq!(section("Arguments"), ["kp-center, F10", "a-d", "a-y"]);
             assert_eq!(
                 section("OTL text ↔ session clipboard"),
@@ -3176,7 +3196,16 @@ mod tests {
             .rebind(View::Note, EditorCommand::Arg, &[Form::NoArg], "F6")
             .unwrap();
         keys(&mut app, "f9 f1");
-        let help = draw(&mut app, 80, 80).rows.join("\n");
+        let mut help = String::new();
+        loop {
+            let rows = draw(&mut app, 80, 80).rows;
+            help.push_str(&rows.join("\n"));
+            help.push('\n');
+            if app.help == Some(app.help_pages - 1) {
+                break;
+            }
+            keys(&mut app, "pgdn");
+        }
         assert!(help.contains("NULLARG+TEXTARG+BOXARG+STREAMARG kp-center, F10"));
         for (_, description) in app.ed.key_list().iter().flat_map(|group| &group.commands) {
             assert!(help.contains(description), "{description}");
@@ -3793,8 +3822,14 @@ mod tests {
         for _ in 0..300 {
             keys(&mut app, "x");
         }
-        assert_eq!(app.message, "A line of a note holds 248 characters");
-        assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
+        assert_eq!(app.message, "");
+        assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 300);
+        // A note at its byte limit refuses another typed character.
+        let (mut full, _scratch) = self::app("note-full-typed");
+        keys(&mut full, "f9");
+        full.paste(&"x".repeat(MAX_NOTE_BYTES));
+        keys(&mut full, "x");
+        assert_eq!(full.message, "A note holds 131071 bytes");
     }
 
     /// Export leaves the active outline alone. Declining an overwrite
@@ -4058,11 +4093,11 @@ mod tests {
             ),
             (
                 &"w".repeat(MAX_HEADLINE_CHARS + 1)[..],
-                "Not pasted: a note holds 65535 bytes",
+                "Not pasted: a note holds 131071 bytes",
             ),
             (
-                &"words and words\n".repeat(5000)[..],
-                "Not pasted: a note holds 65535 bytes",
+                &"words and words\n".repeat(10_000)[..],
+                "Not pasted: a note holds 131071 bytes",
             ),
         ] {
             app.paste(text);
@@ -4395,21 +4430,21 @@ mod tests {
         keys(&mut app, "a-bksp");
         assert_eq!(draw(&mut app, 64, 8).rows[1], "a middle");
 
-        // A replacement that the note's line has no room for is not made.
+        // A replacement can grow a note line past 248 characters.
         keys(&mut app, "esc c-pgdn f9");
-        let url = format!("https://a.example/{}", "x".repeat(230));
-        app.paste(&url);
+        let line = "x".repeat(248);
+        app.paste(&line);
         keys(&mut app, "esc c-q a x x x enter z z z z enter");
         assert!(draw(&mut app, 64, 8).rows[0].contains("Replace (Y/N/A/Q)?"));
         keys(&mut app, "y");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 100, 8);
-        let said = "═ Not replaced: a line of a note holds 248 characters ═";
-        assert!(rows[0].contains(said), "{}", rows[0]);
-        assert!(app.refused);
-        assert_eq!(rows[1], url[..100]);
-        assert_eq!(cursor, (18, 1));
+        assert!(draw(&mut app, 64, 8).rows[0].contains("Replace (Y/N/A/Q)?"));
+        keys(&mut app, "q");
+        let rows = draw(&mut app, 100, 8).rows;
+        assert!(rows[0].contains("Replaced in 1 place"), "{}", rows[0]);
+        assert!(!app.refused);
         let note = app.ed.current().and_then(|h| h.note.clone());
-        assert_eq!(note, Some(url.into_bytes()));
+        let expected = format!("zzzz{}", "x".repeat(245));
+        assert_eq!(note.as_deref(), Some(expected.as_bytes()));
 
         // Turning off Include Notes excludes note text.
         keys(
@@ -4547,9 +4582,10 @@ mod tests {
         }
     }
 
-    /// A URL's underline yields to Search Replace and to a selection.
+    /// Search Replace skips a link target, and a URL's underline yields to a
+    /// selection.
     #[test]
-    fn a_url_underline_yields_to_search_replace_and_selection() {
+    fn search_replace_skips_a_url_while_a_selection_yields_its_underline() {
         let (mut app, _scratch) = app("url-asked");
         let url = "https://a.example/x";
         keys(&mut app, "end space");
@@ -4559,22 +4595,20 @@ mod tests {
         let at = row.find(url).unwrap() as u16;
         let span = at..at + url.len() as u16;
 
-        // Search Replace asks about the start of the URL, which is its own
-        // style instead of underlined.
+        // Search Replace leaves link targets alone, so it finds nothing here.
         keys(&mut app, "c-q a h t t p s enter z enter");
-        assert!(draw(&mut app, 64, 6).rows[0].contains("Replace (Y/N/A/Q)?"));
+        assert!(draw(&mut app, 64, 6).rows[0].contains("Search string not found"));
+        assert_eq!(
+            app.ed.current().unwrap().text,
+            format!("A top {url}").as_bytes()
+        );
         let (buffer, _) = cells(&mut app, 64, 6);
-        let asked = at..at + 5;
-        for x in asked.clone() {
-            let cell = &buffer[(x, 1)];
-            assert!(cell.modifier.contains(Modifier::REVERSED));
-            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
-        }
-        for x in asked.end..span.end {
+        for x in span.clone() {
             let cell = &buffer[(x, 1)];
             assert!(cell.modifier.contains(Modifier::UNDERLINED));
         }
-        keys(&mut app, "q home");
+        keys(&mut app, "x home");
+        let asked = at..at + 5;
         let moves = format!("{}kp-center {}", "right ".repeat(6), "right ".repeat(5));
         keys(&mut app, &moves);
         let (buffer, _) = cells(&mut app, 64, 6);
@@ -4733,16 +4767,177 @@ mod tests {
     }
 
     #[test]
-    fn alt_u_is_unassigned_in_both_views_even_with_an_argument() {
+    fn a_labeled_link_opens_from_label_or_url_and_shows_its_compact_form() {
+        let (mut app, _scratch) = app("links-label");
+        let opened = opened(&mut app);
+        let target = "https://www.example.com/2024/03/interesting-article";
+        let syntax = format!("[My page] {target}");
+        keys(&mut app, "end");
+        app.paste(&format!(" {syntax}"));
+        // The cursor is just behind the label; the URL is hidden.
+        keys(&mut app, "left");
+        let drawn = draw(&mut app, 100, 6);
+        assert!(drawn.rows[0].contains("example.com · interesting article"));
+        let row = &drawn.rows[1];
+        let label_at = row.find("[My page]").expect("label");
+        assert!(!row.contains(target), "{row}");
+        let (buffer, _) = cells(&mut app, 100, 6);
+        for x in label_at..label_at + "[My page]".len() {
+            assert!(
+                buffer[(x as u16, 1)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED),
+                "label column {x}"
+            );
+        }
+        // F2 on the label opens the target.
+        keys(&mut app, "f2");
+        assert_eq!(*opened.borrow(), [target]);
+        keys(&mut app, "home");
+        for _ in 0.."A top ".len() {
+            keys(&mut app, "right");
+        }
+        keys(&mut app, "f2");
+        assert_eq!(*opened.borrow(), [target, target]);
+
+        // In a note too, with the compact form on the status line.
+        keys(&mut app, "f9");
+        app.paste("[My page] https://a.example/x");
+        keys(&mut app, "left");
+        let drawn = draw(&mut app, 100, 6);
+        assert!(drawn.rows[0].contains("a.example · x"));
+        let label_at = drawn.rows[1].find("[My page]").expect("note label");
+        assert!(!drawn.rows[1].contains("https://a.example/x"));
+        let (buffer, _) = cells(&mut app, 100, 6);
+        for x in label_at..label_at + "[My page]".len() {
+            assert!(
+                buffer[(x as u16, 1)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED),
+                "note label column {x}"
+            );
+        }
+        keys(&mut app, "home f2");
+        assert_eq!(*opened.borrow(), [target, target, "https://a.example/x"]);
+    }
+
+    #[test]
+    fn f2_prefers_one_headline_link_over_the_notes_links() {
+        let (mut app, _scratch) = app("f2-headline-link");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://head.example/one");
+        keys(&mut app, "f9");
+        app.paste("https://note.example/a\nhttps://note.example/b");
+        keys(&mut app, "esc");
+        assert_eq!(
+            app.ed.urls(),
+            ["https://note.example/a", "https://note.example/b"]
+        );
+        keys(&mut app, "home f2");
+        assert_eq!(*opened.borrow(), ["https://head.example/one"]);
+        assert!(app.choices.is_none());
+        assert!(!app.refused);
+    }
+
+    #[test]
+    fn f2_lists_multiple_headline_links_before_the_notes_links() {
+        let (mut app, _scratch) = app("f2-headline-links");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://head.example/a");
+        keys(&mut app, "space");
+        app.paste("https://head.example/b");
+        note_url(&mut app, "https://note.example/only");
+        keys(&mut app, "home f2");
+        assert!(opened.borrow().is_empty());
+        assert!(!app.refused);
+        let (items, _) = app.choices.as_ref().expect("a picker");
+        let listed: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                Listed::Url(url) => url.as_str(),
+                other => panic!("unexpected choice: {other:?}"),
+            })
+            .collect();
+        assert_eq!(listed, ["https://head.example/a", "https://head.example/b"]);
+        assert_eq!(draw(&mut app, 70, 6).rows[1], "  https://head.example/a");
+    }
+
+    #[test]
+    fn f2_ignores_headline_links_while_a_note_window_is_open() {
+        let (mut app, _scratch) = app("f2-open-note-no-link");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://head.example/one");
+        keys(&mut app, "f9 f2");
+        assert_eq!(app.message, "No link or file here");
+        assert!(app.refused);
+        assert!(app.ed.note().is_some());
+        assert!(opened.borrow().is_empty());
+        assert!(app.choices.is_none() && app.asking.is_none());
+    }
+
+    #[test]
+    fn f2_opens_the_note_link_while_a_note_window_is_open() {
+        let (mut app, _scratch) = app("f2-open-note-one-link");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://head.example/one");
+        keys(&mut app, "f9");
+        app.paste("see https://note.example/only");
+        keys(&mut app, "home f2");
+        assert_eq!(*opened.borrow(), ["https://note.example/only"]);
+        assert!(app.ed.note().is_some());
+        assert!(!app.refused);
+        assert!(app.choices.is_none());
+    }
+
+    #[test]
+    fn f2_lists_multiple_note_links_while_a_note_window_is_open() {
+        let (mut app, _scratch) = app("f2-open-note-links");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://head.example/one");
+        keys(&mut app, "f9");
+        app.paste("see https://note.example/a\nand https://note.example/b\nend");
+        keys(&mut app, "home f2");
+        assert!(opened.borrow().is_empty());
+        assert!(app.ed.note().is_some());
+        let (items, _) = app.choices.as_ref().expect("a picker");
+        let listed: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                Listed::Url(url) => url.as_str(),
+                _ => panic!("unexpected choice"),
+            })
+            .collect();
+        assert_eq!(listed, ["https://note.example/a", "https://note.example/b"]);
+    }
+
+    #[test]
+    fn f2_opens_a_duplicated_headline_link_once() {
+        let (mut app, _scratch) = app("f2-duplicate-headline-link");
+        let opened = opened(&mut app);
+        keys(&mut app, "end space");
+        app.paste("https://dup.example/x https://dup.example/x");
+        keys(&mut app, "home f2");
+        assert_eq!(*opened.borrow(), ["https://dup.example/x"]);
+        assert!(app.choices.is_none());
+        assert!(!app.refused);
+    }
+
+    #[test]
+    fn alt_j_is_unassigned_in_both_views_even_with_an_argument() {
         let (mut app, _scratch) = app("no-alt-u");
         note_url(&mut app, "https://example.org");
         for view in ["", "f9"] {
             keys(&mut app, view);
-            keys(&mut app, "a-t a-u");
-            assert_eq!(app.message, "a-u  unassigned");
-            keys(&mut app, "a-u");
+            keys(&mut app, "a-t a-j");
+            assert_eq!(app.message, "a-j  unassigned");
+            keys(&mut app, "a-j");
             assert!(app.message.contains("not a command"));
-            keys(&mut app, "f10 x a-u");
+            keys(&mut app, "f10 x a-j");
             assert!(app.refused && app.ed.argument_active());
             keys(&mut app, "esc");
         }

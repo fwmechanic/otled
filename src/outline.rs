@@ -14,8 +14,6 @@ use crate::format::{
 use crate::history::{Edit, History, Kept, Put};
 use crate::key::{Base, Key, KeyGroup};
 use crate::lost::Lost;
-#[cfg(test)]
-use crate::note::MAX_LINE_CHARS;
 use crate::note::{self, Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use crate::search;
 use crate::tag::{self, Clock, Filter};
@@ -349,6 +347,14 @@ pub enum Prompt {
     /// is to be written to. SKPlus's *Block Write to File* asks so for the
     /// name of a text file.
     Write { what: Portion, name: Field },
+    /// `a-e`: the target of the link at the cursor, in the headline (no
+    /// `row`) or in a note's line (`row`).
+    Link {
+        field: Field,
+        head: usize,
+        row: Option<usize>,
+        range: Range<usize>,
+    },
 }
 
 /// What the editor remembers of searching.
@@ -374,6 +380,36 @@ struct Search {
 enum FindTerm {
     Literal(Vec<u8>),
     Regex(RegexTerm),
+}
+
+/// A match of `find` at or after/before `from` that does not overlap any link
+/// target span when `skip` gives the match length.
+fn find_outside(
+    line: &[u8],
+    from: usize,
+    direction: Direction,
+    targets: &[Range<usize>],
+    skip: Option<usize>,
+    find: &impl Fn(&[u8], usize) -> Option<usize>,
+) -> Option<usize> {
+    let Some(len) = skip else {
+        return find(line, from);
+    };
+    let mut at = from;
+    loop {
+        let found = find(line, at)?;
+        let end = found.saturating_add(len);
+        if !targets
+            .iter()
+            .any(|span| found < span.end && span.start < end)
+        {
+            return Some(found);
+        }
+        match direction {
+            Direction::Forward => at = found + 1,
+            Direction::Backward => at = found,
+        }
+    }
 }
 
 /// What a *Search Replace* that has ended says: in how many places it
@@ -459,8 +495,6 @@ pub enum NotPasted {
     ReadOnly,
     /// It has a character that code page 437, and so an .OTL file, does not have.
     NoSuchChar(char),
-    /// A word of it is longer than a line of a note can be.
-    LineFull,
     /// The note would be longer than a note can be.
     NoteFull,
 }
@@ -559,17 +593,14 @@ pub enum Outcome {
     NoPlaceAhead,
     /// A character was typed and the headline has no room for it.
     Full,
-    /// A key in a note would have made a line longer than a line can be, or the
-    /// note longer than a note can be.
-    NoteLineFull,
+    /// A key in a note would have made the note longer than it can be.
     NoteFull,
     /// A key in a note made the note longer than SKPlus's Notepad holds.
     NoteBeyondSkplus,
     /// A character was typed that code page 437, and so an .OTL file, does not have.
     NoSuchChar(char),
-    /// *Search Replace* stopped in a note: the line, or the note, has no room
-    /// for the replacement.
-    ReplaceLineFull,
+    /// *Search Replace* stopped in a note: the note has no room for the
+    /// replacement.
     ReplaceNoteFull,
     /// *Search Replace* stopped: the headline has no room for the replacement.
     ReplaceFull,
@@ -1112,6 +1143,8 @@ pub struct Editor {
     unfit: bool,
     /// The filter that ran last, which `a-r` runs again.
     last_filter: Option<Filter>,
+    /// Show every link in full, or hide the URL after `[label]`.
+    reveal: bool,
 }
 
 /// SKPlus's window on DOSBox's 80x50 screen: the size the recordings were made at.
@@ -1277,6 +1310,7 @@ impl Editor {
             clock: None,
             unfit: false,
             last_filter: None,
+            reveal: false,
         };
         // SKPlus starts on the first headline, whichever one has the cursor's bit.
         // In an outline without headlines its cursor is in the window's corner.
@@ -1614,7 +1648,6 @@ impl Editor {
         match self.do_paste(text) {
             Err(NotPasted::ReadOnly) => Outcome::ReadOnly,
             Err(NotPasted::NoSuchChar(c)) => Outcome::NoSuchChar(c),
-            Err(NotPasted::LineFull) => Outcome::NoteLineFull,
             Err(NotPasted::FieldFull(_)) => Outcome::Full,
             Err(NotPasted::NoteFull) => Outcome::NoteFull,
             Ok(Pasted::AtCursor {
@@ -1865,7 +1898,12 @@ impl Editor {
 
     /// The cursor's column in the window.
     pub fn cursor_col(&self) -> usize {
-        self.col - self.left
+        if self.lines.is_empty() {
+            return self.col.saturating_sub(self.left);
+        }
+        let conceal = url::Conceal::of(self.text(), self.reveal);
+        let display = self.text_col(self.cur) + conceal.to_display(self.pos());
+        display.saturating_sub(self.left)
     }
 
     /// The cursor's line among those that show, from 1, and its level, from 1: what
@@ -1920,7 +1958,8 @@ impl Editor {
             cells[start - 1] = MARK_CURRENT;
             cursor_mark = Some(start - 1);
         }
-        cells.extend(h.text.iter().map(|&b| screen_char(b)));
+        let conceal = url::Conceal::of(&h.text, self.reveal);
+        cells.extend(conceal.display().iter().map(|&b| screen_char(b)));
         let text: String = cells.into_iter().skip(self.left).take(self.cols).collect();
         let shown = |col: usize| col.checked_sub(self.left).filter(|&col| col < self.cols);
         // A WikiWord is a link if a headline begins with it, but not where
@@ -1928,30 +1967,33 @@ impl Editor {
         let own = wiki::name_at(&h.text);
         let found = url::urls(&[&h.text]);
         let (mut links, mut unmade) = (Vec::new(), Vec::new());
-        for (_, at) in wiki::outside_links(&[&h.text], &found) {
-            if Some(&at) == own.as_ref() {
+        for (_, word) in wiki::outside_links(&[&h.text], &found) {
+            if Some(&word) == own.as_ref() {
                 continue;
             }
+            let Some(at) = conceal.map_range(word.clone()) else {
+                continue;
+            };
             let Some(cols) = window_span(start + at.start..start + at.end, self.left, self.cols)
             else {
                 continue;
             };
-            match names.contains(&h.text[at]) {
+            match names.contains(&h.text[word]) {
                 true => links.push(cols),
                 false => unmade.push(cols),
             }
         }
         let target = own
             .filter(|name| aim == Some(&h.text[name.clone()]))
+            .and_then(|name| conceal.map_range(name))
             .and_then(|name| {
                 window_span(start + name.start..start + name.end, self.left, self.cols)
             });
         let urls: Vec<Range<usize>> = found
-            .into_iter()
-            .flat_map(|url| url.parts)
-            .filter_map(|(_, at)| {
-                window_span(start + at.start..start + at.end, self.left, self.cols)
-            })
+            .iter()
+            .flat_map(|url| url.spans())
+            .filter_map(|(_, at)| conceal.map_range(at))
+            .filter_map(|at| window_span(start + at.start..start + at.end, self.left, self.cols))
             .collect();
         // In a filter's view a tag shows what the filter makes of it now,
         // and one that it does not ask about shows as any text.
@@ -1969,11 +2011,11 @@ impl Editor {
                 .filter(|child| child.level == h.level + 1)
                 .all(|child| tag::tags(&child.text).iter().any(tag::Tag::is_done));
         for tag in all {
-            let Some(cols) = window_span(
-                start + tag.at.start..start + tag.at.end,
-                self.left,
-                self.cols,
-            ) else {
+            let Some(at) = conceal.map_range(tag.at.clone()) else {
+                continue;
+            };
+            let Some(cols) = window_span(start + at.start..start + at.end, self.left, self.cols)
+            else {
                 continue;
             };
             // A word inside a tag is the tag's.
@@ -1991,25 +2033,19 @@ impl Editor {
         }
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
-                let from = start + run.at.at;
-                window_span(
-                    from..from + self.search.replace_text.len(),
-                    self.left,
-                    self.cols,
-                )
+                conceal
+                    .map_range(run.at.at..run.at.at + self.search.replace_text.len())
+                    .and_then(|at| {
+                        window_span(start + at.start..start + at.end, self.left, self.cols)
+                    })
             }
             _ => None,
         };
         let selected = (i == self.cur && self.note.is_none())
             .then(|| self.argument_selection())
             .flatten()
-            .and_then(|range| {
-                window_span(
-                    start + range.start.at..start + range.end.at,
-                    self.left,
-                    self.cols,
-                )
-            });
+            .and_then(|range| conceal.map_range(range.start.at..range.end.at))
+            .and_then(|at| window_span(start + at.start..start + at.end, self.left, self.cols));
         Row {
             text: text.trim_end().to_string(),
             current: i == self.cur,
@@ -3233,6 +3269,10 @@ impl Editor {
             }
             Undo | Redo if self.read_only => Outcome::ReadOnly,
             SearchReplace | SearchOptions => self.run(command),
+            Unlink | EditLink | RevealLinks => {
+                self.run(command);
+                Outcome::Done
+            }
             _ if self.note.is_some() => self.note_edit(Input::Run(command)),
             Undo => self.undo(),
             Redo => self.redo(),
@@ -3285,8 +3325,28 @@ impl Editor {
             Command::DeleteChar => self.delete_char(),
             Command::DeletePreviousWord => {
                 let at = self.pos().min(self.text().len());
-                let from = crate::word::previous(self.text(), at).unwrap_or(0);
-                if from < at {
+                let line = self.text().to_vec();
+                let conceal = url::Conceal::of(&line, self.reveal);
+                let mut from = crate::word::previous(conceal.display(), conceal.to_display(at))
+                    .map(|pos| conceal.to_source(pos))
+                    .unwrap_or(0);
+                if conceal.is_hidden(at.saturating_sub(1)) {
+                    if let Some(label) = url::urls(&[&line]).iter().find_map(|u| {
+                        let label = u.label.as_ref()?;
+                        (u.parts.len() == 1 && u.parts[0].1.end == at).then_some(label)
+                    }) {
+                        let end = label.at.1.start;
+                        from = crate::word::previous(&line, end).unwrap_or(0);
+                        if from < end && !conceal.is_hidden(from) {
+                            self.change(|text| {
+                                text.drain(from..end);
+                            });
+                            self.set_pos(from);
+                        }
+                    }
+                    return Outcome::Done;
+                }
+                if from < at && !conceal.is_hidden(from) && !line[from..at].contains(&b'[') {
                     self.change(|text| {
                         text.drain(from..at);
                     });
@@ -3315,6 +3375,66 @@ impl Editor {
             Command::Promote => self.promote(),
             Command::Demote => self.demote(),
             Command::MoveUp | Command::MoveDown => self.move_sibling(command),
+            Command::RevealLinks => {
+                self.reveal = !self.reveal;
+                if let Some(note) = &mut self.note {
+                    note.set_reveal(self.reveal);
+                } else if !self.lines.is_empty() {
+                    self.set_pos(self.pos());
+                }
+            }
+            Command::Unlink => {
+                if let Some(note) = &mut self.note {
+                    note.unlink_at_cursor();
+                } else if !self.lines.is_empty() {
+                    let line = self.lines[self.cur].text.clone();
+                    if let Some((label, range)) = url::urls(&[&line]).into_iter().find_map(|u| {
+                        if !u.at(0, self.pos()) || u.parts.len() != 1 {
+                            return None;
+                        }
+                        Some((u.label?, u.parts[0].1.clone()))
+                    }) {
+                        let open = label.at.1.start;
+                        let close = label.at.1.end - 1;
+                        let end = range.end;
+                        self.change(|text| {
+                            text.drain(close..end);
+                            text.remove(open);
+                        });
+                        self.set_pos(open);
+                    }
+                }
+            }
+            Command::EditLink => {
+                if let Some(note) = &self.note {
+                    if let Some((row, u)) = note.link_at_cursor() {
+                        let range = u.parts[0].1.clone();
+                        self.prompt = Some(Prompt::Link {
+                            field: Field::offer(u.text.as_bytes()),
+                            head: self.cur,
+                            row: Some(row),
+                            range,
+                        });
+                    }
+                } else if !self.lines.is_empty() {
+                    let line = self.lines[self.cur].text.clone();
+                    if let Some((u, range)) = url::urls(&[&line])
+                        .into_iter()
+                        .find(|u| u.at(0, self.pos()) && u.parts.len() == 1)
+                        .map(|u| {
+                            let range = u.parts[0].1.clone();
+                            (u, range)
+                        })
+                    {
+                        self.prompt = Some(Prompt::Link {
+                            field: Field::offer(u.text.as_bytes()),
+                            head: self.cur,
+                            row: None,
+                            range,
+                        });
+                    }
+                }
+            }
             Command::Note => self.open_note(),
             Command::PreviousNote => self.other_note(false),
             Command::NextNote => self.other_note(true),
@@ -3358,6 +3478,32 @@ impl Editor {
             return Outcome::Done; // closed, and nothing has happened
         }
         let outcome = match &mut prompt {
+            Prompt::Link {
+                field,
+                head,
+                row,
+                range,
+            } if enter => {
+                let target: String = field.text.iter().map(|&b| screen_char(b)).collect();
+                if !url::is_url(&target) || target.bytes().any(|b| b.is_ascii_whitespace()) {
+                    self.prompt = Some(prompt);
+                    return Outcome::Done;
+                }
+                let bytes = field.text.clone();
+                let (head, row, range) = (*head, *row, range.clone());
+                if let Some(row) = row {
+                    if let Some(note) = &mut self.note {
+                        note.replace_link_target(row, range, &bytes);
+                    }
+                } else if head < self.lines.len() && range.end <= self.lines[head].text.len() {
+                    self.lines[head].text.splice(range, bytes);
+                    self.changed = true;
+                    if head == self.cur {
+                        self.set_pos(self.pos());
+                    }
+                }
+                return Outcome::Done;
+            }
             Prompt::Replace { text, with: None } if enter => {
                 if text.text.is_empty() {
                     return Outcome::Done;
@@ -3388,7 +3534,8 @@ impl Editor {
                 text: field,
                 with: None,
             }
-            | Prompt::Write { name: field, .. } => field.key(key, MAX_PROMPT_CHARS),
+            | Prompt::Write { name: field, .. }
+            | Prompt::Link { field, .. } => field.key(key, MAX_PROMPT_CHARS),
             Prompt::Replace {
                 with: Some(field), ..
             } => field.key(key, MAX_PROMPT_CHARS),
@@ -3421,9 +3568,12 @@ impl Editor {
     }
 
     fn find_replacement_from(&self, from: Place) -> Option<Place> {
-        self.find_in(from, Direction::Forward, |line, at| {
-            search::find(line, &self.search.replace_text, at, &self.search.options)
-        })
+        self.find_in(
+            from,
+            Direction::Forward,
+            Some(self.search.replace_text.len()),
+            |line, at| search::find(line, &self.search.replace_text, at, &self.search.options),
+        )
     }
 
     /// The current hoist defines the scope of Find and Replace. Search each
@@ -3433,6 +3583,7 @@ impl Editor {
         &self,
         from: Place,
         direction: Direction,
+        skip: Option<usize>,
         find: impl Fn(&[u8], usize) -> Option<usize>,
     ) -> Option<Place> {
         let options = &self.search.options;
@@ -3452,11 +3603,19 @@ impl Editor {
                     Some(_) if forward => return None,
                     _ => edge,
                 };
-                find(&h.text, at).map(|at| Place::text(i, at))
+                let at = match skip {
+                    None => find(&h.text, at)?,
+                    Some(_) => {
+                        let targets = url::target_spans(std::slice::from_ref(&h.text));
+                        find_outside(&h.text, at, direction, &targets[0], skip, &find)?
+                    }
+                };
+                Some(Place::text(i, at))
             };
             let note = || {
                 let note = h.note.as_deref().filter(|_| options.notes)?;
                 let lines = note::lines_of(note);
+                let targets = skip.map(|_| url::target_spans(&lines));
                 let at = match start {
                     Some(from) => match from.note {
                         Some(row) => Some((row, from.at)),
@@ -3474,7 +3633,12 @@ impl Editor {
                     let col = at
                         .filter(|&(row, _)| row == line)
                         .map_or(edge, |(_, col)| col);
-                    let at = find(lines[line], col)?;
+                    let at = match &targets {
+                        None => find(lines[line], col)?,
+                        Some(targets) => {
+                            find_outside(lines[line], col, direction, &targets[line], skip, &find)?
+                        }
+                    };
                     Some(Place {
                         head: i,
                         note: Some(line),
@@ -3696,11 +3860,13 @@ impl Editor {
         };
         self.changed |= Self::sync_note(h, &note);
         match was_open {
-            true => self.note = Some(note),
+            true => {
+                note.set_reveal(self.reveal);
+                self.note = Some(note);
+            }
             false => h.note_history = note.take_history(),
         }
         let error = match step {
-            Step::LineFull => Outcome::ReplaceLineFull,
             Step::NoteFull => Outcome::ReplaceNoteFull,
             _ if count == 0 => Outcome::Done,
             _ => return Ok((end, count)),
@@ -3972,7 +4138,9 @@ impl Editor {
     /// one if it has none.
     fn open_note(&mut self) {
         let h = &mut self.lines[self.cur];
-        self.note = Some(h.take_note(self.note_rows, self.note_cols));
+        let mut note = h.take_note(self.note_rows, self.note_cols);
+        note.set_reveal(self.reveal);
+        self.note = Some(note);
         self.note_visit = self.note_visit.wrapping_add(1);
         self.search.in_note = false;
     }
@@ -4049,7 +4217,6 @@ impl Editor {
         match step {
             Step::ReadOnly => Outcome::ReadOnly,
             Step::Done => Outcome::Done,
-            Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
             Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
             Step::NothingToUndo => Outcome::NothingToUndo,
@@ -4322,13 +4489,19 @@ impl Editor {
         if !self.lines.is_empty() {
             self.col = self.col_on(self.cur);
         }
+        let col = if self.lines.is_empty() {
+            self.col
+        } else {
+            let conceal = url::Conceal::of(self.text(), self.reveal);
+            self.text_col(self.cur) + conceal.to_display(self.pos())
+        };
         let last = self.cols - 2;
-        if self.col <= last {
+        if col <= last {
             self.left = 0;
-        } else if self.col > self.left + last {
-            self.left = self.col - last;
-        } else if self.col < self.left + 2 {
-            self.left = self.col - 2;
+        } else if col > self.left + last {
+            self.left = col - last;
+        } else if col < self.left + 2 {
+            self.left = col - 2;
         }
     }
 
@@ -4344,7 +4517,16 @@ impl Editor {
     }
 
     fn set_pos(&mut self, pos: usize) {
+        let pos = url::Conceal::of(self.text(), self.reveal).normalize(pos);
         self.col = self.text_col(self.cur) + pos;
+    }
+
+    fn conceal(&self) -> url::Conceal {
+        url::Conceal::of(self.text(), self.reveal)
+    }
+
+    fn display_pos(&self) -> usize {
+        self.conceal().to_display(self.pos())
     }
 
     /// Change the text of the cursor's headline. Spaces at the end of what
@@ -4364,24 +4546,30 @@ impl Editor {
     }
 
     fn previous_char(&mut self) {
-        if self.pos() > 0 {
-            self.col -= 1;
-        }
+        let conceal = self.conceal();
+        let display = conceal.to_display(self.pos()).saturating_sub(1);
+        self.set_pos(conceal.to_source(display));
     }
 
     fn next_char(&mut self) {
         if self.pos() < self.lines[self.cur].limit() {
-            self.col += 1;
+            let conceal = self.conceal();
+            let display = conceal.to_display(self.pos()) + 1;
+            self.set_pos(conceal.to_source(display));
         }
     }
 
     /// The start of the word the cursor is in or after.
     fn previous_word(&mut self) {
-        self.set_pos(crate::word::previous(self.text(), self.pos()).unwrap_or(0));
+        let conceal = self.conceal();
+        let pos = crate::word::previous(conceal.display(), self.display_pos()).unwrap_or(0);
+        self.set_pos(conceal.to_source(pos));
     }
 
     fn next_word(&mut self) {
-        self.set_pos(crate::word::next(self.text(), self.pos()));
+        let conceal = self.conceal();
+        let pos = crate::word::next(conceal.display(), self.display_pos());
+        self.set_pos(conceal.to_source(pos));
     }
 
     /// A typed character. Past the end of the text, the gap is filled with spaces.
@@ -4406,13 +4594,21 @@ impl Editor {
         if pos >= MAX_HEADLINE_CHARS || len >= MAX_HEADLINE_CHARS {
             return Outcome::Full;
         }
+        let after_link = self.conceal().hides_end(pos);
+        let mut advance = 1;
         self.change(|text| {
             if pos > len {
                 text.resize(pos, b' ');
             }
-            text.insert(pos, byte);
+            if after_link && byte != b' ' && pos <= text.len() {
+                text.insert(pos, b' ');
+                text.insert(pos + 1, byte);
+                advance = 2;
+            } else {
+                text.insert(pos, byte);
+            }
         });
-        self.col += 1;
+        self.col += advance;
         Outcome::Done
     }
 
@@ -4428,11 +4624,54 @@ impl Editor {
             self.join_previous();
             return;
         }
-        if pos <= len {
-            self.change(|text| {
-                text.remove(pos - 1);
-            });
+        if pos > len {
+            self.col -= 1;
+            return;
         }
+        let line = self.text().to_vec();
+        let conceal = url::Conceal::of(&line, self.reveal);
+        let links = url::urls(&[&line]);
+        if let Some(link) = links.iter().find(|u| {
+            u.label
+                .as_ref()
+                .is_some_and(|label| label.at.1.end == pos + 1 && label.text.chars().count() == 1)
+        }) {
+            let start = link.label.as_ref().unwrap().at.1.start;
+            let end = link.parts[0].1.start;
+            self.change(|text| {
+                text.drain(start..end);
+            });
+            self.set_pos(start);
+            return;
+        }
+        if let Some(label) = links.iter().find_map(|u| {
+            let label = u.label.as_ref()?;
+            (u.parts.len() == 1 && (u.parts[0].1.end == pos || label.at.1.start + 1 == pos))
+                .then_some(label)
+        }) {
+            let open = label.at.1.start;
+            let mut at = open.saturating_sub(1);
+            if open > 0 && line.get(at).is_some_and(u8::is_ascii_whitespace) {
+                if at > 0 && !line[at - 1].is_ascii_whitespace() {
+                    at -= 1;
+                } else if at == 0 {
+                    return;
+                }
+            }
+            if open > 0 && !conceal.is_hidden(at) {
+                self.change(|text| {
+                    text.remove(at);
+                });
+                self.set_pos(pos - 1);
+            }
+            return;
+        }
+        if conceal.is_hidden(pos - 1) {
+            return;
+        }
+        self.change(|text| {
+            text.remove(pos - 1);
+        });
         self.col -= 1;
     }
 
@@ -4440,11 +4679,44 @@ impl Editor {
     /// join the next headline to this one either, though the handbook says so.
     fn delete_char(&mut self) {
         let (pos, len) = (self.pos(), self.text().len());
-        if pos < len {
-            self.change(|text| {
-                text.remove(pos);
-            });
+        if pos >= len {
+            return;
         }
+        let line = self.text().to_vec();
+        let conceal = url::Conceal::of(&line, self.reveal);
+        let links = url::urls(&[&line]);
+        if let Some(link) = links.iter().find(|u| {
+            u.label.as_ref().is_some_and(|label| {
+                u.parts.len() == 1 && (label.at.1.start == pos || label.at.1.end - 1 == pos)
+            })
+        }) {
+            let end = link.parts[0].1.end;
+            if end < len {
+                self.change(|text| {
+                    text.remove(end);
+                });
+            }
+            return;
+        }
+        if let Some(link) = links.iter().find(|u| {
+            u.label
+                .as_ref()
+                .is_some_and(|label| label.at.1.start + 1 == pos && label.text.chars().count() == 1)
+        }) {
+            let start = link.label.as_ref().unwrap().at.1.start;
+            let end = link.parts[0].1.start;
+            self.change(|text| {
+                text.drain(start..end);
+            });
+            self.set_pos(start);
+            return;
+        }
+        if conceal.is_hidden(pos) {
+            return;
+        }
+        self.change(|text| {
+            text.remove(pos);
+        });
     }
 
     /// *Delete Word*. On a space: the spaces from the cursor on. On anything
@@ -4462,6 +4734,16 @@ impl Editor {
             }
             return;
         }
+        let conceal = url::Conceal::of(text, self.reveal);
+        if conceal.is_hidden(pos)
+            || url::urls(&[text]).iter().any(|u| {
+                u.label
+                    .as_ref()
+                    .is_some_and(|label| label.at.1.start == pos || label.at.1.end - 1 == pos)
+            })
+        {
+            return;
+        }
         let mut end = pos + 1;
         if text[pos] == b' ' {
             while end < text.len() && text[end] == b' ' {
@@ -4474,6 +4756,9 @@ impl Editor {
             if end < text.len() && text[end] == b' ' {
                 end += 1;
             }
+        }
+        if conceal.is_hidden(end.saturating_sub(1)) {
+            return;
         }
         self.change(|text| {
             text.drain(pos..end);
@@ -6127,6 +6412,31 @@ mod tests {
         assert_eq!(place(&ed), (0, Some(0), 4));
     }
 
+    /// Replacements stay out of link targets, in headlines and notes, while
+    /// labels and surrounding prose are still replaced.
+    #[test]
+    fn a_replacement_leaves_link_targets_alone() {
+        let text = b"apple [apple] https://a.example/apple apple";
+        let mut ed = Editor::new();
+        ed.lines[0].text = text.to_vec();
+        ed.lines[0].note = Some(text.to_vec());
+        // A replacement whose length changes shifts the later target spans.
+        keys(&mut ed, "c-q a text:apple enter text:plums enter");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(6)]);
+        let want = b"plums [plums] https://a.example/apple plums";
+        assert_eq!(ed.lines[0].text, want);
+        assert_eq!(note_text(&ed, 0), String::from_utf8(want.to_vec()).unwrap());
+        // A match that starts in prose and reaches into the target is skipped.
+        let mut ed = Editor::new();
+        ed.lines[0].text = b"see [label] https://a.example/x".to_vec();
+        keys(
+            &mut ed,
+            "c-q a text:label] space text:https enter text:no enter",
+        );
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Done]);
+        assert_eq!(ed.lines[0].text, b"see [label] https://a.example/x");
+    }
+
     /// *Search Replace* in a note asks with the note's window open and tells
     /// the place; the note's undo takes a replacement back.
     #[test]
@@ -6291,33 +6601,29 @@ mod tests {
         assert!(ed.window()[0].asked.is_some());
     }
 
-    /// A replacement that a note's line, or the note, has no room for is not
-    /// made, and the command ends at the place.
+    /// A replacement can grow a note line past 248 characters.
     #[test]
-    fn a_replacement_that_a_note_has_no_room_for() {
+    fn a_replacement_can_grow_a_note_line_past_248() {
         let mut ed = noted_apples();
-        let line = format!("{}ab ab", "x".repeat(MAX_LINE_CHARS - 6));
+        let line = format!("{}ab ab", "x".repeat(242));
         ed.lines[0].note = Some(format!("ab\r\n{line}").into_bytes());
         keys(&mut ed, "c-q a text:b enter text:cd enter");
         assert_eq!(ed.note_asked(), Some((0, 1..2)));
-        // The answer A replaces until a place has no room.
-        assert_eq!(keys(&mut ed, "a"), [Outcome::ReplaceLineFull]);
-        // What was replaced before it stays, and the cursor is on the place.
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(3)]);
         assert_eq!(
             note_text(&ed, 0),
-            format!("acd\r\n{}acd ab", "x".repeat(MAX_LINE_CHARS - 6))
+            format!("acd\r\n{}acd acd", "x".repeat(242))
         );
-        assert_eq!(place(&ed), (0, Some(1), MAX_LINE_CHARS - 1));
-        assert!(ed.notice().is_none());
-        // At the question, the answer Y says so and ends the command.
-        keys(&mut ed, "esc c-q a enter enter");
-        assert_eq!(ed.notice(), Some(Notice::Replace));
-        assert_eq!(keys(&mut ed, "y"), [Outcome::ReplaceLineFull]);
-        assert!(ed.notice().is_none());
-        assert_eq!(keys(&mut ed, "down"), [Outcome::Done]);
-        // The note as a whole: 65,535 bytes are all it holds.
+    }
+
+    /// A replacement that the note as a whole has no room for is not made,
+    /// and the command ends at the place.
+    #[test]
+    fn a_replacement_that_a_note_has_no_room_for() {
+        // The note as a whole: MAX_NOTE_BYTES are all it holds.
         let mut ed = noted_apples();
-        let lines = vec!["y".repeat(98); 655];
+        let mut lines = vec!["y".repeat(98); 1310];
+        lines.last_mut().unwrap().push_str(&"z".repeat(36));
         let note = format!("{}\r\nabcdefghijklmn apple", lines.join("\r\n"));
         assert_eq!(note.len(), MAX_NOTE_BYTES - 15);
         ed.lines[1].note = Some(note.clone().into_bytes());
@@ -6426,6 +6732,125 @@ mod tests {
     /// A replacement that the headline has no room for is not made, and the
     /// command stops there (SKPlus cuts the headline off instead).
     #[test]
+    fn a_labelled_link_hides_its_url_and_keeps_the_label_editable() {
+        let mut ed = Editor::new();
+        let url = "https://a.example/x";
+        let raw = format!("Read [article] {url} today");
+        ed.lines[0].text = raw.clone().into_bytes();
+        assert!(ed.window()[0].text.ends_with("Read [article] today"));
+        assert!(!ed.window()[0].text.contains("https://"));
+        // The cursor goes from just before `]` to just after the URL, with no
+        // stop inside it; the display column is the same either way.
+        ed.set_pos(13);
+        assert_eq!(ed.cursor_col(), 3 + 13);
+        keys(&mut ed, "right");
+        assert_eq!(ed.pos(), 15 + url.len());
+        assert_eq!(ed.cursor_col(), 3 + 14);
+        keys(&mut ed, "left");
+        assert_eq!(ed.pos(), 13);
+        // Typing just after a concealed link adds a separator so its URL is
+        // not extended.
+        ed.set_pos(15 + url.len());
+        keys(&mut ed, "text:Z");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            format!("Read [article] {url} Z today")
+        );
+        assert!(ed.window()[0].text.ends_with("Read [article] Z today"));
+        // Backspace just after the link keeps the link and removes the
+        // visible space before its label.
+        let mut ed = Editor::new();
+        ed.lines[0].text = raw.clone().into_bytes();
+        ed.set_pos(15 + url.len());
+        keys(&mut ed, "bksp");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            format!("Rea [article] {url} today")
+        );
+        assert!(ed.window()[0].text.ends_with("Rea [article] today"));
+        // Emptying a one-character label leaves the URL as plain text.
+        let mut ed = Editor::new();
+        ed.lines[0].text = format!("Read [x] {url}").into_bytes();
+        ed.set_pos(7);
+        keys(&mut ed, "bksp");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            format!("Read {url}")
+        );
+        assert!(!ed.lines[0].text.contains(&b'['));
+        // `a-u` leaves the label as plain text.
+        let mut ed = Editor::new();
+        ed.lines[0].text = raw.clone().into_bytes();
+        ed.set_pos(8);
+        keys(&mut ed, "a-u");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            "Read article today"
+        );
+        // `a-e` edits the target, and `a-v` reveals and hides URLs.
+        let mut ed = Editor::new();
+        ed.lines[0].text = raw.clone().into_bytes();
+        ed.set_pos(8);
+        keys(&mut ed, "a-e");
+        assert!(matches!(ed.prompt(), Some(Prompt::Link { .. })));
+        keys(&mut ed, "text:https://b.example/y enter");
+        assert_eq!(
+            String::from_utf8(ed.lines[0].text.clone()).unwrap(),
+            "Read [article] https://b.example/y today"
+        );
+        assert!(ed.window()[0].text.ends_with("Read [article] today"));
+        keys(&mut ed, "a-v");
+        assert!(ed.window()[0]
+            .text
+            .ends_with("Read [article] https://b.example/y today"));
+        keys(&mut ed, "a-v");
+        assert!(ed.window()[0].text.ends_with("Read [article] today"));
+    }
+
+    #[test]
+    fn a_note_hides_labelled_link_urls_and_edits_them_with_its_keys() {
+        let mut ed = Editor::new();
+        let url = "https://a.example/x";
+        ed.lines[0].note = Some(format!("Read [article] {url} today").into_bytes());
+        keys(&mut ed, "f9");
+        assert_eq!(ed.note().unwrap().window()[0], "Read [article] today");
+        // Left from after the link goes to before `]`, not into the URL.
+        keys(&mut ed, "end");
+        let before = ed.note().unwrap().place();
+        keys(&mut ed, "home");
+        for _ in 0..14 {
+            keys(&mut ed, "right");
+        }
+        assert_eq!(ed.note().unwrap().place(), (0, 15 + url.len()));
+        keys(&mut ed, "left");
+        assert_eq!(ed.note().unwrap().place(), (0, 13));
+        keys(&mut ed, "a-u");
+        assert_eq!(ed.note().unwrap().lines()[0], b"Read article today");
+        // The undo of the note takes the link back.
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            ed.note().unwrap().lines()[0],
+            format!("Read [article] {url} today").as_bytes()
+        );
+        keys(&mut ed, "home");
+        for _ in 0..8 {
+            keys(&mut ed, "right");
+        }
+        keys(&mut ed, "a-e text:https://b.example/y enter");
+        assert_eq!(
+            ed.note().unwrap().lines()[0],
+            b"Read [article] https://b.example/y today"
+        );
+        assert_eq!(ed.note().unwrap().window()[0], "Read [article] today");
+        keys(&mut ed, "a-v");
+        assert_eq!(
+            ed.note().unwrap().window()[0],
+            "Read [article] https://b.example/y today"
+        );
+        let _ = before;
+    }
+
+    #[test]
     fn a_replacement_must_fit() {
         let mut ed = Editor::new();
         ed.lines[0].text = "ab "
@@ -6528,10 +6953,10 @@ mod tests {
         assert!(!ed.changed());
         // Insert uses the internal clipboard in both views.
         let mut ed = editor("view-close-all");
-        assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
+        assert!(matches!(keys(&mut ed, "a-j")[..], [Outcome::Unknown(_)]));
         assert_eq!(keys(&mut ed, "ins"), [Outcome::EmptyClipboard]);
         keys(&mut ed, "f9");
-        assert!(matches!(keys(&mut ed, "a-v")[..], [Outcome::Unknown(_)]));
+        assert!(matches!(keys(&mut ed, "a-j")[..], [Outcome::Unknown(_)]));
         assert_eq!(keys(&mut ed, "ins"), [Outcome::EmptyClipboard]);
     }
 
@@ -9489,7 +9914,7 @@ mod tests {
     #[test]
     fn arg_end_reaches_the_end_of_an_imported_note_line() {
         let mut ed = Editor::new();
-        let long = vec![b'x'; MAX_LINE_CHARS + 8];
+        let long = vec![b'x'; 300];
         ed.lines[0].note = Some(long.clone());
         keys(&mut ed, "f9 f10 end esc f10 left del");
         assert_eq!(ed.note().unwrap().place(), (0, long.len() - 1));
@@ -9531,14 +9956,18 @@ mod tests {
     }
 
     #[test]
-    fn selection_delete_refuses_read_only_and_an_overlong_join_without_losing_the_range() {
+    fn selection_delete_joins_long_note_lines_and_refuses_read_only() {
         let mut ed = Editor::new();
         keys(&mut ed, "text:abc");
-        ed.lines[0].note = Some([vec![b'x'; MAX_LINE_CHARS], b"\r\ny".to_vec()].concat());
+        let long = vec![b'x'; 300];
+        ed.lines[0].note = Some([long.clone(), b"\r\ny".to_vec()].concat());
         keys(&mut ed, "f9 end f10 right");
         let before = ed.to_otl().unwrap();
-        assert_eq!(keys(&mut ed, "del"), [Outcome::NoteLineFull]);
-        assert_eq!(ed.argument_form(), Form::StreamArg);
+        assert_eq!(keys(&mut ed, "del"), [Outcome::Done]);
+        let mut joined = long;
+        joined.push(b'y');
+        assert_eq!(ed.note().unwrap().lines(), &[joined]);
+        keys(&mut ed, "a-bksp");
         assert_eq!(ed.to_otl().unwrap(), before);
         let mut viewer = Editor::open(Some(&before), true).unwrap();
         for view in ["", "f9"] {
@@ -9769,16 +10198,16 @@ mod tests {
     #[test]
     fn reversing_beyond_the_normal_note_margin_keeps_the_cursor() {
         let mut ed = Editor::new();
-        let mut long = vec![b'x'; MAX_LINE_CHARS + 2];
+        let mut long = vec![b'x'; 300];
         long.extend(b"ab");
         ed.lines[0].note = Some(long.clone());
         keys(&mut ed, "f9 f10 text:ab f3 c-s");
-        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 2));
+        assert_eq!(ed.note().unwrap().place(), (0, 300));
         assert!(ed.note().unwrap().lines()[0].ends_with(b"ba"));
         keys(&mut ed, "a-bksp");
         assert_eq!(ed.note().unwrap().lines()[0], long);
         keys(&mut ed, "as-bksp");
-        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 2));
+        assert_eq!(ed.note().unwrap().place(), (0, 300));
     }
 
     #[test]
@@ -9948,6 +10377,43 @@ mod tests {
     }
 
     #[test]
+    fn find_skips_matches_inside_hidden_link_urls() {
+        let mut ed = Editor::new();
+        ed.lines[0].text = b"two [label] https://a.example/two".to_vec();
+        keys(&mut ed, "end f10 text:two f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 0));
+        assert_eq!(
+            keys(&mut ed, "f4"),
+            [Outcome::Find {
+                direction: Direction::Backward,
+                text: "two".into(),
+                regex: false,
+                found: false,
+            }]
+        );
+        // Forward too: from before the link to the visible word after it.
+        let mut ed = Editor::new();
+        ed.lines[0].text = b"[label] https://a.example/two two".to_vec();
+        keys(&mut ed, "home f10 text:two f3");
+        assert_eq!(
+            ed.cursor_place(),
+            Place::text(0, ed.lines[0].text.len() - 3)
+        );
+        // In a note as well.
+        let mut ed = Editor::new();
+        ed.lines[0].note = Some(b"two [label] https://a.example/two".to_vec());
+        keys(&mut ed, "f9 end f10 text:two f4");
+        assert_eq!(ed.note().unwrap().place(), (0, 0));
+        // Revealed links can be searched in, and left again.
+        let mut ed = Editor::new();
+        ed.lines[0].text = b"two [label] https://a.example/two".to_vec();
+        keys(&mut ed, "a-v end f10 text:two f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 30));
+        keys(&mut ed, "f4");
+        assert_eq!(ed.cursor_place(), Place::text(0, 0));
+    }
+
+    #[test]
     fn doubled_arg_saves_a_regex_for_find_in_both_directions() {
         let mut ed = Editor::new();
         ed.paste("é AC a?").unwrap();
@@ -9993,10 +10459,10 @@ mod tests {
         let mut ed = Editor::new();
         ed.paste("source").unwrap();
         keys(&mut ed, "home f10 right kp+");
-        ed.lines[0].note = Some(vec![b'x'; MAX_LINE_CHARS]);
+        ed.lines[0].note = Some(vec![b'x'; MAX_NOTE_BYTES]);
         keys(&mut ed, "f9");
-        assert_eq!(keys(&mut ed, "ins"), [Outcome::NoteLineFull]);
-        assert_eq!(ed.note().unwrap().lines()[0], [b'x'; MAX_LINE_CHARS]);
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::NoteFull]);
+        assert_eq!(ed.note().unwrap().lines()[0], [b'x'; MAX_NOTE_BYTES]);
         keys(&mut ed, "esc");
         ed.read_only = true;
         assert_eq!(
@@ -10013,24 +10479,27 @@ mod tests {
     }
 
     #[test]
-    fn imported_long_note_lines_are_searchable_without_relaxing_paste_limits() {
+    fn imported_long_note_lines_are_searchable_and_can_grow_past_248() {
         let mut ed = Editor::new();
         ed.paste("source").unwrap();
         keys(&mut ed, "home f10 right kp+");
-        let mut note = vec![b'x'; MAX_LINE_CHARS + 8];
+        let first = 300;
+        let second = 400;
+        let mut note = vec![b'x'; first];
         note.extend_from_slice(b"t t\r\n");
-        note.extend(std::iter::repeat_n(b'y', MAX_LINE_CHARS));
+        note.extend(std::iter::repeat_n(b'y', second));
         note.extend_from_slice(b"\r\nshort");
-        ed.lines[0].note = Some(note.clone());
+        ed.lines[0].note = Some(note);
         keys(&mut ed, "f9 f10 t f3");
-        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 8));
+        assert_eq!(ed.note().unwrap().place(), (0, first));
         keys(&mut ed, "f3");
-        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 10));
+        assert_eq!(ed.note().unwrap().place(), (0, first + 2));
         keys(&mut ed, "f4");
-        assert_eq!(ed.note().unwrap().place(), (0, MAX_LINE_CHARS + 8));
+        assert_eq!(ed.note().unwrap().place(), (0, first));
         ed.note.as_mut().unwrap().go_to(1, 0);
-        assert_eq!(keys(&mut ed, "ins"), [Outcome::NoteLineFull]);
-        assert_eq!(ed.note().unwrap().bytes(), Some(note));
+        assert_eq!(keys(&mut ed, "ins"), [Outcome::PastedText]);
+        assert_eq!(ed.note().unwrap().lines()[1].len(), second + 1);
+        assert_eq!(&ed.note().unwrap().lines()[1][..1], b"s");
         ed.note.as_mut().unwrap().go_to(2, 20);
         assert_eq!(ed.note().unwrap().line_and_col(), (3, 21));
     }

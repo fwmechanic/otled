@@ -117,9 +117,9 @@ longer.
   empty does otled leave a blank headline to type on.
 * `f9` or `kp*` opens the current headline's note or starts a new one.
   `esc` closes it. Closing a new note while it is still empty leaves
-  the headline unchanged. New note lines hold up to 248 characters.
-  If an imported line is longer, you can navigate and select all of it,
-  edit it in place or shorten it. It cannot grow any longer.
+  the headline unchanged. A note holds up to 131071 bytes, the `.otl`
+  format's field limit. Note lines have no separate limit; unbroken words
+  and URLs stay on one line up to the note's byte limit.
 * Use `pgup` and `pgdn` to move by screen. Typing always inserts.
 
 == Text arguments and selection
@@ -206,11 +206,12 @@ Neither command pastes into a headline or note. Both work in a read-only session
 * To paste directly, use your terminal's paste shortcut. A single line goes
   into the headline if it fits and into its note otherwise. Multiple lines
   go into the note. On an empty headline the first nonblank line becomes the
-  headline if it fits, and the remaining lines go into the note. URLs and
-  local paths paste this way too, so they can sit inline in a headline. In
-  an open note, the text goes at the cursor. In an Arg field, a terminal
-  paste inserts the first nonblank line. Terminal paste leaves the session
-  clipboard intact.
+  headline if it fits, and the remaining lines go into the note. In a note,
+  pasted prose wraps at the margin at spaces; long words and URLs stay on
+  one line up to the note's byte limit. URLs and local paths paste this way
+  too, so they can sit inline in a headline. In an open note, the text goes
+  at the cursor. In an Arg field, a terminal paste inserts the first
+  nonblank line. Terminal paste leaves the session clipboard intact.
 * In the Search Replace and export filename prompts, `c-v` and terminal
   paste insert the first nonblank line into the field. If it is too long,
   otled shows how many characters fit. Press `t` to insert just that many.
@@ -408,11 +409,13 @@ Each match stays within a single headline or a single line of a note.
   It offers the last search and replacement texts you entered with `c-q a`.
   Search Replace matches literally, including when the text contains `?`.
   Press `y` to replace one match, `n` to skip it, `a` to replace this and
-  all remaining matches, or `q` to stop. Each `y` is one outline undo step.
+  all remaining matches, or `q` to stop.   Each `y` is one outline undo step.
   Each `a` groups all its replacements into one outline undo step, even
   across branches. If a note is open, close it with `esc` before using `a-bksp`
   to undo the whole batch. Inside the note, `a-bksp` undoes one
-  replacement at a time.
+  replacement at a time. A replacement never touches a link's target text
+  (a URL or local path); link labels and surrounding prose are replaced
+  normally.
 * `c-q o` offers *Ignore Case*, *Global Search*, *Include Notes* and *Whole Words
   Only*. Global Search starts Replace at the first headline in scope
   when the outline is in view. With it off, or from an open note,
@@ -428,17 +431,33 @@ The address can appear anywhere in the note. A URL or path can also be in a
 headline's text; then `f2` opens the one under the cursor. URLs and local
 paths are underlined in headlines and notes.
 
+Write a link with a label as `[label]` followed by one or more spaces and the
+URL or path, for example `[My page] https://example.com/page`. The label may
+contain spaces but not brackets. In headlines and notes otled shows `[My page]`
+with the spaces and URL hidden; the brackets stay visible and the label is
+edited in place. `f2` opens the URL from the label, and `a-v` toggles showing
+and hiding link URLs. `a-u` unlinks the label, leaving its text plain, and
+`a-e` edits the target in a prompt. Left and Right skip the hidden URL; typing
+just after a link inserts a space so it does not extend the URL. With nothing
+else to say, the status line shows a compact form of a web address under the
+cursor, such as `example.com · page`; the address in the text is left as
+written.
+
 Press *F2* in a headline or an open note. The first match wins.
 
-. Open the URL under the cursor, including a path beginning with `/` or `~/`.
+. Open the URL under the cursor, including a path beginning with `/` or `~/`,
+  or the URL of a `[label]` under the cursor.
 . Follow a reference to a defined WikiWord.
 . Open an existing file or directory under the cursor. Relative paths start
   in the outline's directory. Quote filenames containing spaces. If the final
   path component contains a shell wildcard (`*`, `?`, or `[...]`) and the
   literal path does not exist, its parent directory opens instead when that is
   a directory; wildcards in intermediate components do not resolve.
-. Open the link in the current headline's note. If there are several,
-  choose one with the arrow keys and press `enter` to open or `c-c` to copy.
+. Open the link in the current headline when in the outline: a single link
+  opens; several are offered in a list with the arrow keys and `enter` to
+  open or `c-c` to copy. If the headline has none, its attached note's links
+  are tried. While a note is open, its links are used and its headline's
+  links are ignored.
 . Offer to create a headline for an undefined WikiWord at the cursor.
 
 To specify a target directly, press Arg, type or select a URL, path, or
@@ -455,11 +474,12 @@ outlines inside otled.
   several lines follow the normal multiline paste rules; in an open note
   the paste goes at the cursor. Links in prose stay with the text. otled
   percent-encodes characters outside CP437 in web and file URLs. A long link
-  or path that fits in a headline stays there uncut. When text goes into a
-  note (including a line that does not fit a headline and is routed to the
-  note), otled cuts long links at 248 characters and inserts a blank line
-  when needed to separate the end of a full line from the text that follows.
-  Copying or cutting a wrapped link from a note keeps it as one address.
+  or path stays on one line, inline in a headline if it fits or in the note
+  up to the note's byte limit. Prose in a note wraps at the margin at
+  spaces, and a labeled link stays together across a wrap. Notes written
+  by older otled or SKPlus that cut a URL at 248-character line ends are
+  still read as one address. Copying or cutting a link from a note keeps it
+  as one address.
 * This works with `ins` and direct terminal paste. After importing with
   `c-v`, press `ins` to paste. The session clipboard keeps the original.
 

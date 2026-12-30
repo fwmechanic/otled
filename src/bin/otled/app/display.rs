@@ -503,6 +503,7 @@ impl App {
                 with: Some(field), ..
             }) => Some(("Replace with:", field)),
             Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
+            Some(Prompt::Link { field, .. }) => Some(("Link target:", field)),
             Some(Prompt::Options { .. }) => None,
             None if self.help.is_none() => {
                 let asks = match self.ed.argument_count() {
@@ -542,6 +543,7 @@ impl App {
                 let asks = if width < before + len(asks) + 8 {
                     match prompt {
                         Some(Prompt::Write { .. }) => "File:",
+                        Some(Prompt::Link { .. }) => "Link:",
                         Some(Prompt::Replace { with: None, .. }) => "Find:",
                         Some(Prompt::Replace { .. }) => "With:",
                         _ => asks,
@@ -659,11 +661,21 @@ impl App {
                 (text, false)
             }
             // With nothing else to say, what the time tag at the cursor is
-            // worth at this moment.
+            // worth, or a compact reading of the link it is on.
             (None, None, None, None) if self.message.is_empty() && !listed => {
                 match &self.autosave.warning {
                     Some(warning) => (warning.chars().take(width).collect(), true),
-                    None => (self.ed.tag_at_cursor().unwrap_or_default(), false),
+                    None => {
+                        let detail = self.ed.tag_at_cursor().or_else(|| {
+                            let url = self.ed.url_at_cursor()?;
+                            let compact = url::compact(&url);
+                            (compact != url).then_some(compact)
+                        });
+                        (
+                            detail.unwrap_or_default().chars().take(width).collect(),
+                            false,
+                        )
+                    }
                 }
             }
             (None, None, None, None) => {

@@ -53,7 +53,7 @@ pub(crate) fn outside_links<L: AsRef<[u8]>>(
     lines: &[L],
     urls: &[url::Url],
 ) -> Vec<(usize, Range<usize>)> {
-    let mut parts = urls.iter().flat_map(|url| &url.parts).peekable();
+    let mut parts = urls.iter().flat_map(url::Url::spans).peekable();
     let mut in_url = |row, word: &Range<usize>| {
         while parts
             .peek()
@@ -90,10 +90,7 @@ pub fn name_at(text: &[u8]) -> Option<Range<usize>> {
     if !is_wiki(&text[start..end]) {
         return None;
     }
-    if url::urls(&[text])
-        .iter()
-        .any(|link| link.parts[0].1.contains(&start))
-    {
+    if url::urls(&[text]).iter().any(|link| link.at(0, start)) {
         return None;
     }
     Some(start..end)
@@ -134,10 +131,20 @@ mod tests {
             found("see https://github.com/OpenAI/API and OpenAI"),
             ["OpenAI"]
         );
+        // A label before a link is part of that link too.
+        assert_eq!(
+            found("[OpenAI] https://a.example/API and OpenAI"),
+            ["OpenAI"]
+        );
+        assert_eq!(name(b"[OpenAI] https://a.example/API"), None);
         assert_eq!(found("in ~/SKPLUS/NOTES.OTL or /tmp/XY but A/BcC"), ["BcC"]);
-        // In a note, a URL cut into full lines is one URL still.
+        // In a note, a legacy URL cut into 248-byte lines is one URL still.
         let long = format!("https://a.example/{}", "Xy".repeat(200));
-        let mut lines = url::cut(long.as_bytes());
+        let mut lines: Vec<Vec<u8>> = long
+            .as_bytes()
+            .chunks(url::LEGACY_CUT_LINE)
+            .map(<[u8]>::to_vec)
+            .collect();
         assert!(lines.len() > 1);
         lines.push(b"and XyY".to_vec());
         let last = lines.len() - 1;
