@@ -547,6 +547,131 @@ pub fn pasted_queries(text: &str) -> impl Iterator<Item = (Range<usize>, Range<u
         })
 }
 
+/// A line as otled shows it: a labeled link keeps `[label]` and hides the
+/// spaces and URL after it, unless every link is revealed. Source positions
+/// and display positions differ by the hidden bytes; the positions before a
+/// closing bracket and after the hidden URL are the only two around a link.
+#[derive(Debug, Clone)]
+pub struct Conceal {
+    display: Vec<u8>,
+    hidden: Vec<Range<usize>>,
+}
+
+impl Conceal {
+    pub fn of(line: &[u8], reveal: bool) -> Self {
+        let mut hidden = Vec::new();
+        if !reveal && line.contains(&b'[') {
+            for url in urls(&[line]) {
+                let Some(label) = &url.label else {
+                    continue;
+                };
+                if label.at.0 != 0 || url.parts.len() != 1 {
+                    continue;
+                }
+                let (row, cols) = &url.parts[0];
+                if *row == 0 && label.at.1.end <= cols.start {
+                    hidden.push(label.at.1.end..cols.end);
+                }
+            }
+            hidden.sort_by_key(|range| range.start);
+            // Keep disjoint, in order; links never overlap, but be safe.
+            let mut merged: Vec<Range<usize>> = Vec::new();
+            for range in hidden {
+                if let Some(last) = merged.last_mut() {
+                    if range.start <= last.end {
+                        last.end = last.end.max(range.end);
+                        continue;
+                    }
+                }
+                merged.push(range);
+            }
+            hidden = merged;
+        }
+        let mut display = Vec::with_capacity(line.len());
+        let mut at = 0;
+        for range in &hidden {
+            if range.start > at {
+                display.extend_from_slice(&line[at..range.start]);
+            }
+            at = at.max(range.end);
+        }
+        if at < line.len() {
+            display.extend_from_slice(&line[at..]);
+        }
+        Self { display, hidden }
+    }
+
+    pub fn display(&self) -> &[u8] {
+        &self.display
+    }
+
+    /// Source positions inside a hidden URL go to the place after the link.
+    pub fn normalize(&self, source: usize) -> usize {
+        for range in &self.hidden {
+            if range.start <= source && source < range.end {
+                return range.end;
+            }
+        }
+        source
+    }
+
+    /// Where a source position (or a virtual column beyond the line) shows.
+    pub fn to_display(&self, source: usize) -> usize {
+        let mut removed = 0;
+        for range in &self.hidden {
+            if source <= range.start {
+                break;
+            }
+            if source >= range.end {
+                removed += range.end - range.start;
+            } else {
+                return range.start - removed;
+            }
+        }
+        source.saturating_sub(removed)
+    }
+
+    /// The source position that a display position (or a virtual column beyond
+    /// the visible line) names.
+    pub fn to_source(&self, display: usize) -> usize {
+        let mut removed = 0;
+        for range in &self.hidden {
+            let boundary = range.start - removed;
+            if display < boundary {
+                break;
+            }
+            removed += range.end - range.start;
+        }
+        display + removed
+    }
+
+    /// A source range as the visible columns it has, if any.
+    pub fn map_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let start = self.to_display(range.start);
+        let end = self.to_display(range.end);
+        (start < end).then_some(start..end)
+    }
+
+    /// The hidden target range holding a source position, if one does.
+    pub fn hidden_around(&self, source: usize) -> Option<Range<usize>> {
+        self.hidden
+            .iter()
+            .find(|range| range.start <= source && source < range.end)
+            .cloned()
+    }
+
+    pub fn is_hidden(&self, source: usize) -> bool {
+        self.hidden
+            .iter()
+            .any(|range| range.start <= source && source < range.end)
+    }
+
+    /// Whether a hidden URL ends at this source position.
+    pub fn hides_end(&self, source: usize) -> bool {
+        self.hidden.iter().any(|range| range.end == source)
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::single_range_in_vec_init,
@@ -901,130 +1026,5 @@ mod tests {
         assert_eq!(compact("https://example.com?utm_source=x"), "example.com");
         assert_eq!(compact("https://www.example.com#top"), "example.com");
         assert_eq!(compact("https://example.com?next=/docs"), "example.com");
-    }
-}
-
-/// A line as otled shows it: a labeled link keeps `[label]` and hides the
-/// spaces and URL after it, unless every link is revealed. Source positions
-/// and display positions differ by the hidden bytes; the positions before a
-/// closing bracket and after the hidden URL are the only two around a link.
-#[derive(Debug, Clone)]
-pub struct Conceal {
-    display: Vec<u8>,
-    hidden: Vec<Range<usize>>,
-}
-
-impl Conceal {
-    pub fn of(line: &[u8], reveal: bool) -> Self {
-        let mut hidden = Vec::new();
-        if !reveal && line.contains(&b'[') {
-            for url in urls(&[line]) {
-                let Some(label) = &url.label else {
-                    continue;
-                };
-                if label.at.0 != 0 || url.parts.len() != 1 {
-                    continue;
-                }
-                let (row, cols) = &url.parts[0];
-                if *row == 0 && label.at.1.end <= cols.start {
-                    hidden.push(label.at.1.end..cols.end);
-                }
-            }
-            hidden.sort_by_key(|range| range.start);
-            // Keep disjoint, in order; links never overlap, but be safe.
-            let mut merged: Vec<Range<usize>> = Vec::new();
-            for range in hidden {
-                if let Some(last) = merged.last_mut() {
-                    if range.start <= last.end {
-                        last.end = last.end.max(range.end);
-                        continue;
-                    }
-                }
-                merged.push(range);
-            }
-            hidden = merged;
-        }
-        let mut display = Vec::with_capacity(line.len());
-        let mut at = 0;
-        for range in &hidden {
-            if range.start > at {
-                display.extend_from_slice(&line[at..range.start]);
-            }
-            at = at.max(range.end);
-        }
-        if at < line.len() {
-            display.extend_from_slice(&line[at..]);
-        }
-        Self { display, hidden }
-    }
-
-    pub fn display(&self) -> &[u8] {
-        &self.display
-    }
-
-    /// Source positions inside a hidden URL go to the place after the link.
-    pub fn normalize(&self, source: usize) -> usize {
-        for range in &self.hidden {
-            if range.start <= source && source < range.end {
-                return range.end;
-            }
-        }
-        source
-    }
-
-    /// Where a source position (or a virtual column beyond the line) shows.
-    pub fn to_display(&self, source: usize) -> usize {
-        let mut removed = 0;
-        for range in &self.hidden {
-            if source <= range.start {
-                break;
-            }
-            if source >= range.end {
-                removed += range.end - range.start;
-            } else {
-                return range.start - removed;
-            }
-        }
-        source.saturating_sub(removed)
-    }
-
-    /// The source position that a display position (or a virtual column beyond
-    /// the visible line) names.
-    pub fn to_source(&self, display: usize) -> usize {
-        let mut removed = 0;
-        for range in &self.hidden {
-            let boundary = range.start - removed;
-            if display < boundary {
-                break;
-            }
-            removed += range.end - range.start;
-        }
-        display + removed
-    }
-
-    /// A source range as the visible columns it has, if any.
-    pub fn map_range(&self, range: Range<usize>) -> Option<Range<usize>> {
-        let start = self.to_display(range.start);
-        let end = self.to_display(range.end);
-        (start < end).then_some(start..end)
-    }
-
-    /// The hidden target range holding a source position, if one does.
-    pub fn hidden_around(&self, source: usize) -> Option<Range<usize>> {
-        self.hidden
-            .iter()
-            .find(|range| range.start <= source && source < range.end)
-            .cloned()
-    }
-
-    pub fn is_hidden(&self, source: usize) -> bool {
-        self.hidden
-            .iter()
-            .any(|range| range.start <= source && source < range.end)
-    }
-
-    /// Whether a hidden URL ends at this source position.
-    pub fn hides_end(&self, source: usize) -> bool {
-        self.hidden.iter().any(|range| range.end == source)
     }
 }
