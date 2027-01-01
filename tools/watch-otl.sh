@@ -44,13 +44,14 @@ have diff        || die "Missing 'diff'"
 have flock      || die "Missing 'flock' (util-linux)"
 
 # -------- otl binary --------
-supports_note_omission() {
-  # An empty outline. An older otl treats --canon-no-notes as a file name.
-  printf '\x1a\x93\x1a\x1a' | "$1" --canon-no-notes - >/dev/null 2>&1
+supports_watcher() {
+  # Empty version 1 outline. Legacy-only releases also knew --canon-no-notes.
+  printf '\x1a\x95\x01\x01\x00\x00\x00\x00\x00\xff\xff\xff\xff' |
+    "$1" --canon-no-notes - >/dev/null 2>&1
 }
-if have otl && supports_note_omission otl; then OTL=otl
-elif [ -x ./target/release/otl ] && supports_note_omission ./target/release/otl; then OTL=./target/release/otl
-else die "The watcher needs an otl with --canon-no-notes. Run make build."; fi
+if have otl && supports_watcher otl; then OTL=otl
+elif [ -x ./target/release/otl ] && supports_watcher ./target/release/otl; then OTL=./target/release/otl
+else die "The watcher needs an otl with new-format support and --canon-no-notes. Run make build."; fi
 
 # The archive always holds the full canonical text. Reject options that
 # would mix in another output format or leave out the note bodies.

@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -13,15 +13,17 @@ use otl::format::{invalid, legacy_to_new};
 mod legacy;
 
 fn convert_file(path: &Path) -> io::Result<PathBuf> {
-    let bytes =
-        fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    let mode = fs::metadata(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?
-        .permissions()
-        .mode()
-        & 0o777;
-    let converted = legacy_to_new(&bytes)
+    let source = fs::File::open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    convert_open(path, source)
+}
+
+fn convert_open(path: &Path, mut source: fs::File) -> io::Result<PathBuf> {
+    let error = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes).map_err(error)?;
+    let mode = source.metadata().map_err(error)?.permissions().mode() & 0o777;
+    let converted = legacy_to_new(&bytes).map_err(error)?;
     let target = path.with_extension("otl");
     let mut file = OpenOptions::new()
         .write(true)
@@ -161,6 +163,26 @@ mod tests {
         let target = convert_file(&source).unwrap();
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn replacement_cannot_supply_permissions_for_the_original_bytes() {
+        let dir = support::scratch("convert-replaced");
+        let path = dir.join("private.OTL");
+        let bytes = legacy_file();
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let source = fs::File::open(&path).unwrap();
+        fs::rename(&path, dir.join("previous")).unwrap();
+        fs::write(&path, b"public").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let target = convert_open(&path, source).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), legacy_to_new(&bytes).unwrap());
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

@@ -1270,6 +1270,58 @@ mod tests {
         }
     }
 
+    // A converted sibling can live beside its source and either file
+    // can be renamed. Only legacy files need the closing section marker.
+    #[derive(Debug, PartialEq)]
+    enum Roundtrip {
+        Converted,
+        AlreadyNew,
+        Unfinished,
+    }
+
+    fn roundtrip_source(buf: &[u8]) -> io::Result<Roundtrip> {
+        let outline = match parse_otl(buf, "cp437") {
+            Ok(outline) => outline,
+            Err(_) if !has_otl_magic(buf) && buf.last() != Some(&SECTION_END) => {
+                return Ok(Roundtrip::Unfinished)
+            }
+            Err(e) => return Err(e),
+        };
+        if !outline.legacy {
+            return Ok(Roundtrip::AlreadyNew);
+        }
+        let converted = legacy_to_new(buf)?;
+        let new = parse_otl(&converted, "cp437")?;
+        if new.legacy
+            || !new.anomalies.is_empty()
+            || content_essence(&new.recs) != content_essence(&outline.recs)
+        {
+            return Err(invalid("conversion changed records"));
+        }
+        let tree = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437")?;
+        if !editor_agrees(&converted, &tree) {
+            return Err(invalid("editor and decoder disagree"));
+        }
+        let again = parse_otl(&tree, "cp437")?;
+        if content_essence(&again.recs) != content_essence(&outline.recs) {
+            return Err(invalid("new writer changed records"));
+        }
+        Ok(Roundtrip::Converted)
+    }
+
+    #[test]
+    fn roundtrip_recognizes_a_converted_sibling_by_its_header() {
+        let legacy = include_bytes!("../testdata/skplus_features.OTL");
+        let new = legacy_to_new(legacy).unwrap();
+        assert_eq!(roundtrip_source(legacy).unwrap(), Roundtrip::Converted);
+        assert_eq!(roundtrip_source(&new).unwrap(), Roundtrip::AlreadyNew);
+        assert_eq!(
+            roundtrip_source(&legacy[..legacy.len() - 1]).unwrap(),
+            Roundtrip::Unfinished
+        );
+        assert!(roundtrip_source(&new[..new.len() - 1]).is_err());
+    }
+
     // Round-trip real files from a directory you specify via env var.
     // Usage:
     //   OTL_SRC_RO_DIR=/path/to/your/otl cargo test roundtrip_real_dir -- --ignored --nocapture
@@ -1325,7 +1377,7 @@ mod tests {
         );
 
         let mut failures = Vec::<String>::new();
-        let (mut converted_ok, mut unfinished) = (0, 0);
+        let (mut converted_ok, mut already_new, mut unfinished) = (0, 0, 0);
         println!("Found {} .OTL files; converting...", files.len());
 
         for path in files {
@@ -1337,67 +1389,16 @@ mod tests {
                     continue;
                 }
             };
-            let parsed = parse_otl(&buf, "cp437");
-            if buf.last() != Some(&SECTION_END) {
-                match parsed {
-                    Err(_) => unfinished += 1,
-                    Ok(_) => failures.push(format!("{pretty}: no closing 1A, yet it parsed")),
-                }
-                continue;
+            match roundtrip_source(&buf) {
+                Ok(Roundtrip::Converted) => converted_ok += 1,
+                Ok(Roundtrip::AlreadyNew) => already_new += 1,
+                Ok(Roundtrip::Unfinished) => unfinished += 1,
+                Err(e) => failures.push(format!("{pretty}: {e}")),
             }
-            let outline = match parsed {
-                Ok(outline) => outline,
-                Err(e) => {
-                    failures.push(format!("{pretty}: parse failed: {e}"));
-                    continue;
-                }
-            };
-            if !outline.legacy || !outline.anomalies.is_empty() {
-                failures.push(format!("{pretty}: {:?}", outline.anomalies));
-                continue;
-            }
-
-            let converted = match legacy_to_new(&buf) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    failures.push(format!("{pretty}: conversion failed: {e}"));
-                    continue;
-                }
-            };
-            let converted_outline = match parse_otl(&converted, "cp437") {
-                Ok(outline) if !outline.legacy && outline.anomalies.is_empty() => outline,
-                Ok(outline) => {
-                    failures.push(format!(
-                        "{pretty}: converted anomalies {:?}",
-                        outline.anomalies
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    failures.push(format!("{pretty}: converted parse failed: {e}"));
-                    continue;
-                }
-            };
-            if content_essence(&converted_outline.recs) != content_essence(&outline.recs) {
-                failures.push(format!("{pretty}: conversion changed records"));
-                continue;
-            }
-
-            let buf2 = serialize_tree_to_otl(&build_tree(&outline.recs), "cp437").unwrap();
-            if !editor_agrees(&converted, &buf2) {
-                failures.push(format!("{pretty}: editor and decoder disagree"));
-                continue;
-            }
-            let again = parse_otl(&buf2, "cp437").unwrap();
-            if content_essence(&again.recs) != content_essence(&outline.recs) {
-                failures.push(format!("{pretty}: new writer changed records"));
-                continue;
-            }
-            converted_ok += 1;
         }
 
         println!(
-            "{converted_ok} converted and round-tripped, {unfinished} unfinished writes rejected, {} failed",
+            "{converted_ok} converted and round-tripped, {already_new} already new, {unfinished} unfinished writes rejected, {} failed",
             failures.len()
         );
         assert!(failures.is_empty(), "{:#?}", failures);

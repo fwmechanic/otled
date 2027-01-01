@@ -47,6 +47,36 @@ fn watcher(temp: &Path) -> (PathBuf, impl Fn(&Path) -> Command) {
 }
 
 #[test]
+fn watcher_skips_a_legacy_only_decoder_on_path() {
+    let temp = support::scratch("watch-decoder");
+    let (events, watch) = watcher(&temp);
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tools"),
+        temp.join("tools"),
+    )
+    .unwrap();
+    fs::create_dir_all(temp.join("target/release")).unwrap();
+    let old = temp.join("bin/otl");
+    fs::rename(&old, temp.join("target/release/otl")).unwrap();
+    fs::write(&old, "#!/bin/bash\n[[ $(head -c 2) == $'\\x1a\\x93' ]]\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(events, "#!/bin/bash\nexit 0\n").unwrap();
+    let file = temp.join("work.otl");
+    let bytes = outline("new format");
+    fs::write(&file, &bytes).unwrap();
+    let run = watch(&file).current_dir(&temp).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        fs::read(temp.join(".otl-watch/work.otl.bin")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn archives_new_files_and_equal_length_note_edits_once() {
     let temp = support::scratch("watch");
     let dir = temp.join("my outlines");

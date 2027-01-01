@@ -1,6 +1,6 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
-use crate::file::{is_outline, open_keylog, shown_filename, shown_path, OutlineFile, Save};
+use crate::file::{open_keylog, shown_filename, shown_path, OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::command::{Command as EditorCommand, Form};
@@ -2060,9 +2060,7 @@ impl App {
                 Ok(path) => path,
                 Err(e) => return self.refuse(format!("Cannot open {name}: {e}")),
             };
-            if !is_outline(&path) {
-                return self.refuse("Expected an .otl file");
-            }
+            // The suffix filters the picker. An explicit path is checked by Editor::open.
             return self.save(AfterSave::Switch(path), false);
         }
         match self.file.other_outlines() {
@@ -6864,6 +6862,28 @@ mod tests {
         app.paste(scratch.path.to_str().unwrap());
         keys(&mut app, "c-o");
         assert_eq!(app.file.folder(), scratch.dir.as_ref());
+    }
+
+    #[test]
+    fn explicit_outline_names_use_the_format_even_with_another_extension() {
+        let (mut app, scratch) = app("switch-extension");
+        fs::write(
+            scratch.dir.join("old.OTL"),
+            include_bytes!("../../../testdata/skplus_features.OTL"),
+        )
+        .unwrap();
+        keys(&mut app, "f10");
+        app.paste("old.OTL");
+        keys(&mut app, "c-o");
+        assert!(app.refused && app.message.contains("otl-convert"));
+        for name in ["other.OTL", "custom.data"] {
+            keys(&mut app, "c-k w");
+            app.paste(name);
+            keys(&mut app, "enter f10");
+            app.paste(name);
+            keys(&mut app, "c-o");
+            assert_eq!(app.name, scratch.dir.join(name).to_str().unwrap());
+        }
     }
 
     #[test]
