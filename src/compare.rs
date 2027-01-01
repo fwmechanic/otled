@@ -50,6 +50,10 @@ pub struct Step {
 /// common are not two states of one outline, and the search would take long.
 const MOST_TO_PAIR: usize = 40_000;
 
+// Limit the expensive part of comparing long titles across all gaps to
+// the work of one pair at the field limit. Cheap bounds still apply.
+const LONG_TITLE_CELLS: u64 = (crate::format::MAX_FIELD_BYTES as u64).pow(2);
+
 /// The two versions as one outline, in order: each headline of the old one
 /// and each of the new one is in exactly one step that is its place.
 pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
@@ -90,6 +94,7 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
         pairs = refine(&pairs, old, new, &moved_to, &moved_from, |h| &h.text);
     }
 
+    let mut cells = LONG_TITLE_CELLS;
     let mut steps = Vec::with_capacity(old.len().max(new.len()));
     let (mut i, mut j) = (0, 0);
     let end = (old.len(), new.len());
@@ -117,7 +122,10 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
             // Find the next similar title once. Emitting one arrival at
             // a time and searching again would exceed the pairing budget.
             let paired = if pair {
-                (j..pj).find(|&n| moved_from[n].is_none() && alike(&old[o].text, &new[n].text))
+                (j..pj).find(|&n| {
+                    moved_from[n].is_none()
+                        && alike_with_budget(&old[o].text, &new[n].text, &mut cells)
+                })
             } else {
                 None
             };
@@ -222,7 +230,7 @@ const LONG_TEXT_HEURISTIC: usize = 254;
 
 /// Two texts are much alike: what they have in common, in order, is at least
 /// six tenths of the two together.
-fn alike(a: &[u8], b: &[u8]) -> bool {
+fn alike_with_budget(a: &[u8], b: &[u8], cells: &mut u64) -> bool {
     let needed = |common: usize| 10 * 2 * common >= 6 * (a.len() + b.len());
     // The shorter text is the most they can have in common.
     if a.is_empty() || b.is_empty() || !needed(a.len().min(b.len())) {
@@ -234,15 +242,19 @@ fn alike(a: &[u8], b: &[u8]) -> bool {
         return true;
     }
     let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
-    // Imported titles have no length cap. Before comparing a long pair
-    // in order, rule out pairs without enough common bytes in any order.
+    // For long titles, bound the common subsequence by counting matches
+    // in any order (upper bound) and matching a prefix in order (lower).
     if a.len().max(b.len()) > LONG_TEXT_HEURISTIC {
         let mut counts = [0usize; 256];
         for &byte in a {
             counts[usize::from(byte)] += 1;
         }
         let mut possible = matched;
+        let mut prefix = 0;
         for &byte in b {
+            if a.get(prefix) == Some(&byte) {
+                prefix += 1;
+            }
             let left = &mut counts[usize::from(byte)];
             if *left > 0 {
                 *left -= 1;
@@ -252,8 +264,50 @@ fn alike(a: &[u8], b: &[u8]) -> bool {
         if !needed(possible) {
             return false;
         }
+        if needed(matched + prefix) {
+            return true;
+        }
+        let Some(left) = cells.checked_sub(a.len() as u64 * b.len() as u64) else {
+            return false;
+        };
+        *cells = left;
+        return needed(matched + common_bytes(a, b));
     }
     needed(matched + lengths(a.iter(), b.iter())[b.len()] as usize)
+}
+
+/// Longest common subsequence of two byte strings, 64 columns at a time.
+/// In each row of the usual lengths table, a column increases the length
+/// by zero or one. Store just those increases as bits. For the next row,
+/// each increase can move left to the first matching byte after the
+/// previous increase (and one more can appear at the end).
+fn common_bytes(a: &[u8], b: &[u8]) -> usize {
+    let (rows, columns) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let words = columns.len().div_ceil(64);
+    let mut masks = vec![0u64; 256 * words];
+    for (i, &byte) in columns.iter().enumerate() {
+        masks[usize::from(byte) * words + i / 64] |= 1 << (i % 64);
+    }
+    let mut increases = vec![0u64; words];
+    for &byte in rows {
+        let start = usize::from(byte) * words;
+        let mut carry = 1;
+        let mut borrow = false;
+        for (word, &matches) in increases.iter_mut().zip(&masks[start..]) {
+            // Subtracting a one at each interval's start clears its
+            // first set bit. Shift and subtract across word boundaries.
+            let candidates = *word | matches;
+            let starts = (*word << 1) | carry;
+            carry = *word >> 63;
+            let (difference, next) = candidates.borrowing_sub(starts, borrow);
+            borrow = next;
+            *word = candidates & !difference;
+        }
+    }
+    increases
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum()
 }
 
 /// How many headlines a save added, took away and changed.
@@ -417,6 +471,22 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    fn alike(a: &[u8], b: &[u8]) -> bool {
+        let mut cells = LONG_TITLE_CELLS;
+        alike_with_budget(a, b, &mut cells)
+    }
+
+    #[test]
+    fn long_titles_share_a_budget_only_for_the_expensive_search() {
+        let a = [b"x".repeat(100), b"y".repeat(300)].concat();
+        let b = [b"y".repeat(300), b"x".repeat(100)].concat();
+        let mut cells = 400 * 400;
+        assert!(alike_with_budget(&a, &b, &mut cells));
+        assert_eq!(cells, 0);
+        assert!(!alike_with_budget(&a, &b, &mut cells));
+        assert!(alike_with_budget(&b, &a, &mut cells));
+    }
+
     /// The longest common subsequence's length, from the whole table.
     fn longest(a: &[u8], b: &[u8]) -> usize {
         let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
@@ -477,6 +547,32 @@ mod tests {
         b.copy_from_slice(&a);
         b[10_000] = b'b';
         assert!(alike(&a, &b));
+    }
+
+    #[test]
+    fn byte_subsequences_match_the_full_table_across_word_boundaries() {
+        for n in [0, 1, 63, 64, 65, 127, 128, 129, 257, 330] {
+            let a: Vec<_> = (0..n).map(|i| (i * 13 % 17) as u8).collect();
+            for b in [
+                a.clone(),
+                a.iter().rev().copied().collect(),
+                vec![0xff; 300],
+                (0..301).map(|i| (i * 5 % 17) as u8).collect(),
+            ] {
+                let common = longest(&a, &b);
+                assert_eq!(common_bytes(&a, &b), common);
+                assert_eq!(
+                    alike(&a, &b),
+                    common != 0 && 20 * common >= 6 * (a.len() + b.len())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_titles_at_the_field_limit() {
+        let repeats = crate::format::MAX_FIELD_BYTES / 2;
+        assert!(alike(&b"ab".repeat(repeats), &b"ba".repeat(repeats)));
     }
 
     #[test]

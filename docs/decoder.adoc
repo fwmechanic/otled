@@ -31,7 +31,10 @@ legacy files directly and names this converter.
 * `make diff PREV=prev.otl CURR=curr.otl` (`otl --diff OLD NEW`) shows the
   two versions as one outline. The marks are `<` moved away, `>` moved here,
   `~` changed text, level or note, `-` gone, and `+` new. For repeated
-  titles, notes and levels break ties. The comparison ignores the cursor,
+  titles, notes and levels break ties. To bound comparison time, diff and
+  history may report a changed title as a removal and an addition when
+  many titles differ or several long titles need detailed comparison.
+  The comparison ignores the cursor,
   folding and block marks. When the bytes differ but the headlines,
   levels and notes match, the CLI reports no content change. Use
   `--canon` to inspect individual record fields.
