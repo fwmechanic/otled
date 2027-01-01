@@ -438,7 +438,9 @@ with the spaces and URL hidden; the brackets stay visible and the label is
 edited in place. `f2` opens the URL from the label, and `a-v` toggles showing
 and hiding link URLs. `a-u` unlinks the label, leaving its text plain, and
 `a-e` edits the target in a prompt. Left and Right skip the hidden URL; typing
-just after a link inserts a space so it does not extend the URL. With nothing
+or pasting just after a link inserts a space when needed to keep the URL
+separate. Delete at either bracket or just after the link skips the separator
+and deletes the next character of prose. With nothing
 else to say, the status line shows a compact form of a web address under the
 cursor, such as `example.com · page`; the address in the text is left as
 written.

@@ -672,6 +672,140 @@ impl Conceal {
     }
 }
 
+/// A nonblank insertion directly after a hidden target needs its own
+/// separator, even if a space already follows the insertion point.
+pub(crate) fn needs_separator(line: &[u8], reveal: bool, pos: usize, added: &[u8]) -> bool {
+    !reveal
+        && added.first().is_some_and(|b| !b.is_ascii_whitespace())
+        && line.contains(&b'[')
+        && Conceal::of(line, false).hides_end(pos)
+}
+
+/// Which byte(s) Delete or Backspace removes and where the cursor lands.
+/// At a concealed bracket, act on surrounding prose. Never remove the
+/// only space separating the target from the next word.
+pub(crate) fn character_deletion(
+    line: &[u8],
+    pos: usize,
+    back: bool,
+    reveal: bool,
+) -> Option<(Range<usize>, usize)> {
+    let mut at = pos - usize::from(back);
+    let cursor = at;
+    if !reveal && line.contains(&b'[') {
+        let links = urls(&[line]);
+        for link in &links {
+            let Some(label) = &link.label else { continue };
+            let cols = &label.at.1;
+            let target = &link.parts[0].1;
+            if cols.len() == 3 && at == cols.start + 1 {
+                return Some((cols.start..target.start, cols.start));
+            }
+            if back && (pos == target.end || at == cols.start) {
+                at = cols.start.checked_sub(1)?;
+                if line[at].is_ascii_whitespace() && at > 0 && !line[at - 1].is_ascii_whitespace() {
+                    at -= 1;
+                }
+                if at == 0 && line[at].is_ascii_whitespace() {
+                    return None;
+                }
+                break;
+            }
+            if !back && (pos == cols.start || pos + 1 == cols.end || pos == target.end) {
+                at = target.end;
+                if line.get(at).is_some_and(u8::is_ascii_whitespace)
+                    && line.get(at + 1).is_some_and(|b| !b.is_ascii_whitespace())
+                {
+                    at += 1;
+                }
+                break;
+            }
+        }
+        for link in &links {
+            let Some(label) = &link.label else { continue };
+            let end = link.parts[0].1.end;
+            if at == label.at.1.start || (label.at.1.end..end).contains(&at) {
+                return None;
+            }
+            if at == end && line.get(at + 1).is_some_and(|b| !b.is_ascii_whitespace()) {
+                // Backspace from the next word can step over its separator.
+                return Some((at..at, at));
+            }
+        }
+    }
+    (at < line.len()).then_some((at..at + 1, cursor))
+}
+
+/// At either bracket or just past the target, Ctrl+Delete acts on the
+/// next word. Stop at another label and leave the URL separator intact.
+pub(crate) fn word_after_link(line: &[u8], pos: usize, reveal: bool) -> Option<Range<usize>> {
+    if reveal || !line.contains(&b'[') {
+        return None;
+    }
+    let links = urls(&[line]);
+    let end = links.iter().find_map(|link| {
+        let cols = &link.label.as_ref()?.at.1;
+        let end = link.parts[0].1.end;
+        (pos == cols.start || pos + 1 == cols.end || pos == end).then_some(end)
+    })?;
+    let mut start = end;
+    while start < line.len() && line[start] == b' ' {
+        start += 1;
+    }
+    if start == line.len() {
+        return Some(end..start);
+    }
+    if links.iter().any(|link| {
+        link.label
+            .as_ref()
+            .is_some_and(|label| label.at.1.start == start)
+    }) {
+        return Some(start..start);
+    }
+    let mut to = start + 1;
+    while to < line.len() && line[to].is_ascii_alphanumeric() {
+        to += 1;
+    }
+    // If the URL ends in prose punctuation, keep the space after it.
+    if start > end && line.get(to) == Some(&b' ') {
+        to += 1;
+    }
+    Some(start..to)
+}
+
+/// Ctrl+Backspace skips a concealed link at the cursor and leaves its
+/// leading space. An ordinary '[' has no special meaning.
+pub(crate) fn previous_word_deletion(
+    line: &[u8],
+    pos: usize,
+    reveal: bool,
+) -> Option<Range<usize>> {
+    let mut end = pos.min(line.len());
+    let concealed = !reveal && line.contains(&b'[');
+    let links = if concealed { urls(&[line]) } else { Vec::new() };
+    for link in &links {
+        let Some(label) = &link.label else { continue };
+        let open = label.at.1.start;
+        if end == open || end == open + 1 || end == link.parts[0].1.end {
+            end = open;
+            while end > 0 && line[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            break;
+        }
+    }
+    let start = crate::word::previous(line, end).unwrap_or(0);
+    if links.iter().any(|link| {
+        link.label.as_ref().is_some_and(|label| {
+            (start..end).contains(&label.at.1.start)
+                || (start < link.parts[0].1.end && end > label.at.1.end)
+        })
+    }) {
+        return None;
+    }
+    Some(start..end)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::single_range_in_vec_init,

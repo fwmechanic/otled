@@ -129,18 +129,11 @@ impl Editor {
         match lines[..] {
             [] | [""] => Ok(Pasted::Nothing),
             [line] => {
-                let (pos, len) = (self.pos(), self.text().len());
+                let pos = self.pos();
                 let pasted = line_bytes(line, pos)?;
-                if pos.max(len) + pasted.len() > MAX_HEADLINE_CHARS {
+                if !self.insert_text(pos..pos, &pasted) {
                     return self.paste_into_note(&into_note(&lines)?, None, true);
                 }
-                self.change(|text| {
-                    if pos > text.len() {
-                        text.resize(pos, b' ');
-                    }
-                    text.splice(pos..pos, pasted.iter().copied());
-                });
-                self.col += pasted.len();
                 Ok(Pasted::AtCursor {
                     beyond_skplus: false,
                 })
@@ -199,15 +192,16 @@ impl Editor {
     /// The URL under the cursor, or under its label, in the headline or the
     /// open note.
     pub fn url_at_cursor(&self) -> Option<String> {
+        self.link_at_cursor().map(|link| link.text)
+    }
+
+    pub(super) fn link_at_cursor(&self) -> Option<url::Url> {
         if let Some(note) = &self.note {
-            return note.url_at_cursor();
+            return note.link_at_cursor();
         }
         let line = &self.current()?.text;
         let col = self.pos();
-        url::urls(&[line])
-            .into_iter()
-            .find(|url| url.at(0, col))
-            .map(|url| url.text)
+        url::urls(&[line]).into_iter().find(|url| url.at(0, col))
     }
 
     /// Pasted lines go to the end of the note of the cursor's headline, and

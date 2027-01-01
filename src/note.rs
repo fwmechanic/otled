@@ -156,53 +156,17 @@ impl Note {
         self.col = conceal.normalize(conceal.to_source(display));
     }
 
+    /// Link commands replace a range of the current line as one note edit.
+    pub(crate) fn replace_link(&mut self, range: Range<usize>, with: &[u8], cursor: usize) -> Step {
+        self.edited = false;
+        self.history.key();
+        self.change(|note| {
+            note.lines[note.row].splice(range, with.iter().copied());
+            note.col = cursor;
+        })
+    }
+
     /// Reverse replaces a span of the current line without moving the cursor.
-    /// The row and link under the cursor, if any.
-    pub(crate) fn link_at_cursor(&self) -> Option<(usize, Url)> {
-        self.urls()
-            .into_iter()
-            .find(|u| u.at(self.row, self.col) && u.parts.len() == 1)
-            .map(|u| (self.row, u))
-    }
-
-    /// Remove a labeled link's brackets and URL, leaving its label as text.
-    pub(crate) fn unlink_at_cursor(&mut self) -> bool {
-        let Some((label, part)) = self.urls().into_iter().find_map(|u| {
-            if !u.at(self.row, self.col) || u.parts.len() != 1 {
-                return None;
-            }
-            Some((u.label?, u.parts[0].1.clone()))
-        }) else {
-            return false;
-        };
-        let open = label.at.1.start;
-        let close = label.at.1.end - 1;
-        let end = part.end;
-        self.change(|note| {
-            let line = &mut note.lines[note.row];
-            line.drain(close..end);
-            line.remove(open);
-            note.col = open;
-        });
-        true
-    }
-
-    /// Replace the URL of a labeled link, keeping its label and cursor.
-    pub(crate) fn replace_link_target(
-        &mut self,
-        row: usize,
-        range: Range<usize>,
-        with: &[u8],
-    ) -> bool {
-        if row >= self.lines.len() || range.end > self.lines[row].len() || with.is_empty() {
-            return false;
-        }
-        self.change(|note| {
-            note.lines[row].splice(range, with.iter().copied());
-        });
-        true
-    }
-
     pub(crate) fn overwrite(&mut self, start: usize, with: &[u8]) {
         self.edited = false;
         self.history.key();
@@ -437,10 +401,13 @@ impl Note {
 
     /// The URL the cursor is on, if it is on one or on its label.
     pub fn url_at_cursor(&self) -> Option<String> {
+        self.link_at_cursor().map(|link| link.text)
+    }
+
+    pub(crate) fn link_at_cursor(&self) -> Option<Url> {
         self.urls()
             .into_iter()
             .find(|url| url.at(self.row, self.col))
-            .map(|url| url.text)
     }
 
     /// The WikiWord that the cursor is in or right behind, if it is at one
@@ -732,28 +699,13 @@ impl Note {
             Command::DeletePreviousChar => self.delete_before(),
             Command::DeleteChar => self.delete(),
             Command::DeletePreviousWord => {
-                let line = self.lines[self.row].clone();
-                let at = self.col.min(line.len());
-                let conceal = self.conceal(self.row);
-                if let Some(open) = url::urls(&[&line]).iter().find_map(|u| {
-                    if u.parts.len() != 1 {
-                        return None;
-                    }
-                    let label = u.label.as_ref()?;
-                    (label.at.1.start == at || label.at.1.start + 1 == at || u.parts[0].1.end == at)
-                        .then_some(label.at.1.start)
-                }) {
-                    self.delete_word_before_link(open);
-                    return;
-                }
-                let from = crate::word::previous(&line, at).unwrap_or(0);
-                if from < at
-                    && !conceal.is_hidden(from)
-                    && !conceal.is_hidden(at.saturating_sub(1))
-                    && !line[from..at].contains(&b'[')
+                let line = &self.lines[self.row];
+                let pos = self.col.min(line.len());
+                if let Some(range) =
+                    url::previous_word_deletion(line, pos, self.reveal).filter(|r| !r.is_empty())
                 {
-                    self.delete_from(from, at);
-                    self.col = from;
+                    self.col = pos - range.len();
+                    self.delete_from(range.start, range.end);
                 }
             }
             Command::DeleteWord => self.delete_word(),
@@ -852,7 +804,7 @@ impl Note {
     /// that happens every time.
     fn put(&mut self, byte: u8) -> Result<(), Step> {
         let col = self.col;
-        let after_link = self.conceal(self.row).hides_end(col);
+        let after_link = url::needs_separator(&self.lines[self.row], self.reveal, col, &[byte]);
         let line = &mut self.lines[self.row];
         if byte == b' ' && col >= line.len() {
             self.col += 1;
@@ -861,7 +813,7 @@ impl Note {
         if col > line.len() {
             line.resize(col, b' ');
         }
-        if after_link && byte != b' ' && col <= line.len() {
+        if after_link {
             // A letter typed just after a concealed link must not extend its
             // URL; a space separates the new text from the link.
             line.insert(col, b' ');
@@ -970,10 +922,22 @@ impl Note {
             let mut lines = pasted.to_vec();
             let mut head = note.lines[first][..start.min(note.lines[first].len())].to_vec();
             head.resize(start, b' ');
+            let next = if deleting {
+                note.lines[last].get(end..).unwrap_or_default()
+            } else {
+                &lines[0]
+            };
+            if url::needs_separator(&note.lines[first], note.reveal, start, next) {
+                head.push(b' ');
+            }
             head.extend_from_slice(&lines[0]);
             lines[0] = head;
             let back = lines.last_mut().expect("clipboard has at least one line");
-            let cursor = (first + pasted.len() - 1, back.len());
+            let suffix = back.len();
+            let cursor = (
+                first + pasted.len() - 1,
+                if deleting { start } else { suffix },
+            );
             back.extend_from_slice(&note.lines[last][end.min(note.lines[last].len())..]);
             if deleting && tail == 0 {
                 // Keep the cursor at the cut, just as Delete does. A line
@@ -984,7 +948,7 @@ impl Note {
             note.lines.splice(first..=last, lines);
             note.previous = match note.previous {
                 (row, col) if row > last => (cursor.0 + (row - last), col),
-                (row, col) if row == last && col >= end => (cursor.0, cursor.1 + (col - end)),
+                (row, col) if row == last && col >= end => (cursor.0, suffix + (col - end)),
                 before if before < range.start => before,
                 _ => range.start,
             };
@@ -1017,6 +981,7 @@ impl Note {
             return Ok(());
         };
         let row = self.row;
+        let separate = url::needs_separator(&self.lines[row], self.reveal, self.col, &pasted[0]);
         let line = &mut self.lines[row];
         if self.col > line.len() && pasted.iter().any(|p| !p.is_empty()) {
             line.resize(self.col, b' ');
@@ -1045,6 +1010,9 @@ impl Note {
                 }
             } else {
                 let mut text = if i == 0 { head.clone() } else { Vec::new() };
+                if i == 0 && separate {
+                    text.push(b' ');
+                }
                 text.extend_from_slice(piece);
                 // The cursor's place: behind the last piece.
                 let mark = (i == last).then_some(text.len());
@@ -1125,59 +1093,13 @@ impl Note {
         }
         if self.col == 0 {
             if self.row > 0 {
-                let line = self.lines.remove(self.row);
-                self.line_out(self.row, true);
                 self.row -= 1;
                 self.col = self.lines[self.row].len();
-                self.lines[self.row].extend(line);
+                self.join_next();
             }
             return;
         }
-        let pos = self.col;
-        let line = self.lines[self.row].clone();
-        let conceal = self.conceal(self.row);
-        let links = url::urls(&[&line]);
-        // Before the closing bracket with only one label character left:
-        // remove the whole label syntax, leaving the URL as it was.
-        if let Some(link) = links.iter().find(|u| {
-            u.label
-                .as_ref()
-                .is_some_and(|label| label.at.1.end == pos + 1 && label.text.chars().count() == 1)
-        }) {
-            let start = link.label.as_ref().unwrap().at.1.start;
-            let end = link.parts[0].1.start;
-            self.delete_from(start, end);
-            self.col = start;
-            return;
-        }
-        // Just after `[` or after the concealed URL: keep the link, act on
-        // the visible character before its label.
-        if let Some(label) = links.iter().find_map(|u| {
-            let label = u.label.as_ref()?;
-            (u.parts.len() == 1 && (u.parts[0].1.end == pos || label.at.1.start + 1 == pos))
-                .then_some(label)
-        }) {
-            let open = label.at.1.start;
-            let mut at = open.saturating_sub(1);
-            if open > 0 && line.get(at).is_some_and(u8::is_ascii_whitespace) {
-                if at > 0 && !line[at - 1].is_ascii_whitespace() {
-                    at -= 1;
-                } else if at == 0 {
-                    return;
-                }
-            }
-            if open > 0 && !conceal.is_hidden(at) {
-                self.delete_from(at, at + 1);
-                self.col = pos.saturating_sub(1);
-            }
-            return;
-        }
-        let from = pos - 1;
-        if conceal.is_hidden(from) {
-            return;
-        }
-        self.delete_from(from, pos);
-        self.col = from;
+        self.delete_character(true);
     }
 
     /// `del`. At the end of a line or beyond it the next line joins this one at
@@ -1188,45 +1110,16 @@ impl Note {
             self.join_next();
             return;
         }
-        let pos = self.col;
-        let line = self.lines[self.row].clone();
-        let conceal = self.conceal(self.row);
-        let links = url::urls(&[&line]);
-        if let Some(link) = links.iter().find(|u| {
-            u.label.as_ref().is_some_and(|label| {
-                u.parts.len() == 1 && (label.at.1.start == pos || label.at.1.end - 1 == pos)
-            })
-        }) {
-            // Before `[` or before `]`: keep the link, remove the visible
-            // character after its URL.
-            let end = link.parts[0].1.end;
-            if end < len {
-                let at = if line[end].is_ascii_whitespace()
-                    && line.get(end + 1).is_some_and(|b| !b.is_ascii_whitespace())
-                {
-                    end + 1
-                } else {
-                    end
-                };
-                self.delete_from(at, at + 1);
-            }
-            return;
+        self.delete_character(false);
+    }
+
+    fn delete_character(&mut self, back: bool) {
+        if let Some((range, cursor)) =
+            url::character_deletion(&self.lines[self.row], self.col, back, self.reveal)
+        {
+            self.delete_from(range.start, range.end);
+            self.col = cursor;
         }
-        if let Some(link) = links.iter().find(|u| {
-            u.label
-                .as_ref()
-                .is_some_and(|label| label.at.1.start + 1 == pos && label.text.chars().count() == 1)
-        }) {
-            let start = link.label.as_ref().unwrap().at.1.start;
-            let end = link.parts[0].1.start;
-            self.delete_from(start, end);
-            self.col = start;
-            return;
-        }
-        if conceal.is_hidden(pos) {
-            return;
-        }
-        self.delete_from(pos, pos + 1);
     }
 
     /// Take characters out of the cursor's line.
@@ -1246,63 +1139,10 @@ impl Note {
         self.line_out(self.row + 1, true);
         let line = &mut self.lines[self.row];
         if !next.is_empty() {
-            line.resize(self.col, b' ');
+            let separate = url::needs_separator(line, self.reveal, self.col, &next);
+            line.resize(self.col + usize::from(separate), b' ');
         }
         line.extend(next);
-    }
-
-    /// *Delete Word*. On a space: the spaces from the cursor on. On anything else: that
-    /// character, the letters and digits right after it, and the spaces that
-    /// follow (in a headline only one of them goes). At the end of a line or
-    /// beyond it the next line joins this one.
-    /// Delete the visible word after a link, keeping the space that separates
-    /// it from the link's URL.
-    fn delete_word_after_link(&mut self, end: usize) {
-        let line = &self.lines[self.row];
-        let mut start = end;
-        while start < line.len() && line[start] == b' ' {
-            start += 1;
-        }
-        if start < line.len() {
-            let mut to = start + 1;
-            if line[start] != b' ' {
-                while to < line.len() && line[to].is_ascii_alphanumeric() {
-                    to += 1;
-                }
-                if to < line.len() && line[to] == b' ' {
-                    to += 1;
-                }
-            }
-            self.delete_from(start, to);
-        } else if end < line.len() {
-            // Only trailing spaces after the link: safe to remove them.
-            self.delete_from(end, line.len());
-        }
-    }
-
-    /// Delete the visible word before a link without taking the whitespace
-    /// that makes its label a label.
-    fn delete_word_before_link(&mut self, open: usize) {
-        let line = self.lines[self.row].clone();
-        let mut word_end = open;
-        while word_end > 0 && line[word_end - 1].is_ascii_whitespace() {
-            word_end -= 1;
-        }
-        if word_end == 0 {
-            return;
-        }
-        let start = crate::word::previous(&line, word_end).unwrap_or(0);
-        if start >= word_end {
-            return;
-        }
-        let removed = word_end - start;
-        let cursor = self.col;
-        self.delete_from(start, word_end);
-        self.col = if cursor >= word_end {
-            cursor - removed
-        } else {
-            start
-        };
     }
 
     /// *Delete Word*. On a space: the spaces from the cursor on. On anything else: that
@@ -1316,18 +1156,11 @@ impl Note {
             self.join_next();
             return;
         }
-        let conceal = self.conceal(self.row);
-        if let Some(end) = url::urls(&[line]).into_iter().find_map(|u| {
-            if u.parts.len() != 1 {
-                return None;
-            }
-            let label = u.label?;
-            (label.at.1.start == pos || label.at.1.end - 1 == pos || u.parts[0].1.end == pos)
-                .then_some(u.parts[0].1.end)
-        }) {
-            self.delete_word_after_link(end);
+        if let Some(range) = url::word_after_link(line, pos, self.reveal) {
+            self.delete_from(range.start, range.end);
             return;
         }
+        let conceal = self.conceal(self.row);
         if conceal.is_hidden(pos) {
             return;
         }
@@ -1896,6 +1729,19 @@ mod tests {
 
     /// A paste goes in at the cursor: its first line behind what is before the
     /// cursor, what was after the cursor behind its last.
+    #[test]
+    fn keeping_a_link_separator_preserves_the_previous_position_in_the_suffix() {
+        let mut n = note(b"[x] /file next");
+        n.previous = (0, 12);
+        n.go_to(0, 9);
+        assert_eq!(
+            n.paste_text(&[Vec::new()], Some((0, 9)..(0, 10))),
+            Step::Done
+        );
+        assert_eq!(n.previous, (0, 12));
+        assert_eq!(n.place(), (0, 9));
+    }
+
     #[test]
     fn a_paste_goes_in_at_the_cursor() {
         let mut lines = note(b"alpha omega\r\nlast");

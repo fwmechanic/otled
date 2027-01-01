@@ -454,15 +454,6 @@ impl Editor {
         }
     }
 
-    /// The hidden URL of a concealed link holding a place, if any.
-    fn hidden_span_at(&self, place: Place) -> Option<Range<usize>> {
-        let line = match place.note {
-            Some(row) => self.note.as_ref()?.lines().get(row)?,
-            None => self.lines.get(place.head)?.text.as_slice(),
-        };
-        url::Conceal::of(line, self.reveal).hidden_around(place.at)
-    }
-
     pub(super) fn find_direction(&mut self, direction: Direction) -> Outcome {
         if self.current().is_none() {
             return Outcome::NoSearchText;
@@ -516,32 +507,27 @@ impl Editor {
             return Outcome::NoSearchText;
         };
         let options = &self.search.options;
-        let found = loop {
-            let from = if direction == Direction::Forward {
-                source.next()
-            } else {
-                source
-            };
-            let found = self.find_in(from, direction, None, |line, at| match term {
+        let from = if direction == Direction::Forward {
+            source.next()
+        } else {
+            source
+        };
+        let found = self.find_in(from, direction, None, |line, at| {
+            let find = |at| match term {
                 FindTerm::Literal(what) => Matcher { what, options }.find(line, at, direction),
                 FindTerm::Regex(term) => term.find(line, at, direction),
-            });
-            match found.and_then(|place| self.hidden_span_at(place).map(|range| (place, range))) {
-                Some((place, range)) => {
-                    // A match in a hidden URL is not shown and cannot be
-                    // left by the same search: go past the whole link.
-                    source = Place {
-                        at: if direction == Direction::Forward {
-                            range.end.saturating_sub(1)
-                        } else {
-                            range.start
-                        },
-                        ..place
-                    };
-                }
-                None => break found,
+            };
+            let mut pos = find(at)?;
+            // Check the line being searched, including notes that aren't open.
+            let conceal = url::Conceal::of(line, self.reveal);
+            while let Some(range) = conceal.hidden_around(pos) {
+                pos = find(match direction {
+                    Direction::Forward => range.end,
+                    Direction::Backward => range.start,
+                })?;
             }
-        };
+            Some(pos)
+        });
         let (text, regex) = match term {
             FindTerm::Literal(what) => (crate::format::decode_bytes(what, "cp437"), false),
             FindTerm::Regex(term) => (term.pattern().to_owned(), true),
@@ -575,7 +561,7 @@ impl Editor {
         (start < end).then_some((Place { at: start, ..at }, &line[start..end]))
     }
 
-    fn argument_line(&self, at: Place) -> &[u8] {
+    pub(super) fn argument_line(&self, at: Place) -> &[u8] {
         match self.note.as_ref().zip(at.note) {
             Some((note, row)) => &note.lines()[row],
             None => self.text(),
@@ -665,17 +651,9 @@ impl Editor {
         };
         let pos = self.pos();
         let range = selection.map_or(pos..pos, |range| range.start.at..range.end.at);
-        let len = self.text().len().max(range.end) - range.len() + part.len();
-        if len > self.lines[self.cur].limit() {
+        if !self.insert_text(range, &part.clone()) {
             return Outcome::Full;
         }
-        let part = part.clone();
-        let behind = range.start + part.len();
-        self.change(|text| {
-            text.resize(text.len().max(range.end), b' ');
-            text.splice(range, part);
-        });
-        self.set_pos(behind);
         // A cut or replacement edited the date itself. Its old positions
         // are invalid, and the replacement is a single undo step.
         self.argument = None;
